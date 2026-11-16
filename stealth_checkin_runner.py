@@ -10831,22 +10831,24 @@ def extract_captcha_token(raw_text: str) -> str:
 def _vision_models() -> list[str]:
     """Resolve the ordered vision-model chain (primary first, then fallbacks).
 
-    Why a chain: the mangoqwq gateway's multimodal route for `glm-5.3-flash` /
-    `glm-5.3` intermittently hangs for 60s+ (2026-10-29 实证: 3/3 attempts timed out,
-    jianzhile 验证码环境全线失败), while `gemini-3.8-flash` answers the same image
-    in ~4s. Falling back keeps captcha sites alive when a single upstream degrades.
+    Why a chain: single upstream degrades without warning — 2026-11-14/15/16
+    连续三天 jianzhile 3/3 全败，日志显示每次 gemini-3.8-flash 首选超时、
+    fallback (sensenova/grok) 识别准确率只有 ~1/3。2026-11-16 换主模型为
+    `glm-5.3-flash`（同网关，验证码场景准确率更高），兜底 `deepseek-v4-flash`。
+    2026-10-29 曾实证 glm-5.3-flash 多模态路由偶发挂 60s+，故保留调用级
+    16s deadline——卡死时及时切到兜底而不是拖死站点预算。
     """
-    primary = os.getenv("DAILY_CHECKIN_VISION_MODEL", "gemini-3.8-flash").strip()
+    primary = os.getenv("DAILY_CHECKIN_VISION_MODEL", "glm-5.3-flash").strip()
     fallback_raw = os.getenv(
         "DAILY_CHECKIN_VISION_FALLBACK_MODELS",
-        "sensenova-6.8-flash-lite,grok-4.7",
+        "deepseek-v4-flash",
     )
     chain: list[str] = []
     for m in [primary, *fallback_raw.split(",")]:
         m = m.strip()
         if m and m not in chain:
             chain.append(m)
-    return chain or ["gemini-3.8-flash"]
+    return chain or ["glm-5.3-flash"]
 
 
 def _vision_call_deadline() -> float:
@@ -10864,12 +10866,12 @@ def _vision_call_deadline() -> float:
 
 
 def solve_captcha_with_vision(image_bytes: bytes, timeout: float = 10.0) -> str:
-    """Use system-level vision LLM (gemini-3.8-flash via new-api) to solve alphanumeric CAPTCHA.
+    """Use system-level vision LLM (glm-5.3-flash via new-api) to solve alphanumeric CAPTCHA.
 
     Notes & Configuration:
     - Host: configurable via DAILY_CHECKIN_VISION_API_BASE or system_config
     - Key: configurable via DAILY_CHECKIN_VISION_API_KEY or system_config('vision_api_key')
-    - Model: gemini-3.8-flash (configurable via DAILY_CHECKIN_VISION_MODEL)
+    - Model: glm-5.3-flash (configurable via DAILY_CHECKIN_VISION_MODEL)
     - Fallbacks: configurable via DAILY_CHECKIN_VISION_FALLBACK_MODELS
     - Total budget: DAILY_CHECKIN_VISION_CALL_DEADLINE (default 16s) bounds the whole
       chain so the caller's own captcha retry loop still fits inside the site timeout.
