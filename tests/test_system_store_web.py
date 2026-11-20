@@ -2144,10 +2144,21 @@ class SiteConfigUpdateApiTests(unittest.TestCase):
         resp = self.conn.getresponse()
         self.assertEqual(resp.status, 400)
 
-        # Nonexistent site
-        self.conn.request("POST", "/api/sites/delete", json.dumps({"name": "not-exists-999"}).encode(), headers)
+        # Nonexistent site, strict mode (ignore_missing=False) → still 400
+        self.conn.request(
+            "POST", "/api/sites/delete",
+            json.dumps({"name": "not-exists-999", "ignore_missing": False}).encode(), headers,
+        )
         resp = self.conn.getresponse()
         self.assertEqual(resp.status, 400)
+
+        # Nonexistent site, default (idempotent since 2026-11-15 job #189
+        # incident: replica echo lag causes re-clicks) → 200 tombstone
+        self.conn.request("POST", "/api/sites/delete", json.dumps({"name": "not-exists-999"}).encode(), headers)
+        resp = self.conn.getresponse()
+        self.assertEqual(resp.status, 200)
+        data = json.loads(resp.read())
+        self.assertTrue(data.get("ok"))
 
     def test_api_ai_latest_endpoint(self):
         # Query when no inspection exists
@@ -2422,6 +2433,23 @@ class DispatchUiContractTests(unittest.TestCase):
     def test_manual_complete_handles_dispatch_queue_response(self):
         self.assertIn('res.queued && res.mode === "remote"', self.app_js)
         self.assertIn("已发布手动完成指令至节点", self.app_js)
+
+    def test_site_delete_optimistic_hide_and_revert(self):
+        """删除交互与手动完成同款：受理即乐观隐藏卡片（作业 #189 卡片滞留
+        根因），节点作业失败时回滚显示，终态后清除 overlay 让权威副本接管。"""
+        self.assertIn("optimisticDeleteTask", self.app_js)
+        self.assertIn("applyOptimisticDeletes", self.app_js)
+        self.assertIn("clearOptimisticDelete", self.app_js)
+        # load() 每次替换 state 后都要重新应用删除隐藏，否则卡片闪回
+        self.assertIn("applyOptimisticDeletes();", self.app_js)
+        self.assertGreaterEqual(
+            self.app_js.count("applyOptimisticDeletes();"), 2,
+            "applyOptimisticDeletes 必须在 load() 与 optimisticDeleteTask 两处调用",
+        )
+        # 失败回滚 + 成功确认锚点
+        self.assertIn("waitForSiteGone", self.app_js)
+        self.assertIn("已从节点", self.app_js)
+        self.assertIn("节点删除失败", self.app_js)
 
     def test_queue_view_renders_dispatch_node_bar(self):
         self.assertIn('id="dispatch-node-bar"', self.index_html)
@@ -2869,7 +2897,7 @@ class DispatchRemoteWebTests(unittest.TestCase):
         self.assertEqual(data["node"], "win")
         job = self.app.dispatch.get_job(data["job_id"])
         self.assertEqual(job["kind"], "delete_site")
-        self.assertEqual(job["payload"], {"site": "hiyo", "ignore_missing": False})
+        self.assertEqual(job["payload"], {"site": "hiyo", "ignore_missing": True})
 
     def test_node_callback_requires_token(self):
         status, data = self.request_json("POST", "/api/dispatch/result", {"job_id": 1, "status": "done"})

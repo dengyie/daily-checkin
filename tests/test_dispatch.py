@@ -198,17 +198,49 @@ class DeliveryWorkerTests(unittest.TestCase):
         self.store.add_node("mac", "http://10.144.144.100:9777")
         job_id = self.store.enqueue("all", node="mac")
         worker = DeliveryWorker(
-            self.store, deliver_fn=lambda *a: False, max_attempts=3, start_worker=False,
+            self.store, deliver_fn=lambda *a: (False, "tunnel down"), max_attempts=3, start_worker=False,
             retry_backoff=False,
         )
         self.assertEqual(worker.sweep(), 0)
         job = self.store.get_job(job_id)
         self.assertEqual(job["status"], "queued")
         self.assertEqual(job["delivery_attempts"], 1)
+        # 2026-11-17: the failure reason is surfaced on the job row so the
+        # panel queue view shows why the job is stuck instead of an empty
+        # message next to a growing attempts counter.
+        self.assertEqual(job["message"], "tunnel down")
         # Exhaust attempts → auto-failed with delivery_failed.
         for _ in range(2):
             worker.sweep()
-        self.assertEqual(self.store.get_job(job_id)["status"], "failed")
+        final = self.store.get_job(job_id)
+        self.assertEqual(final["status"], "failed")
+        self.assertIn("delivery_failed", final["message"])
+
+    def test_sweep_success_clears_stale_failure_hint(self):
+        self.store.add_node("mac", "http://10.144.144.100:9777")
+        job_id = self.store.enqueue("all", node="mac")
+        self.store.record_delivery_message(job_id, "tunnel down")
+        flip = {"fail_first": True}
+
+        def fake_deliver(job, node, timeout_s):
+            if flip["fail_first"]:
+                flip["fail_first"] = False
+                return (False, "tunnel down")
+            return (True, "")
+
+        worker = DeliveryWorker(self.store, deliver_fn=fake_deliver, start_worker=False)
+        self.assertEqual(worker.sweep(), 0)
+        self.assertEqual(self.store.get_job(job_id)["message"], "tunnel down")
+        # Bypass the 30s first-retry backoff before the successful pass.
+        last = (datetime.now() - timedelta(seconds=31)).strftime("%Y-%m-%dT%H:%M:%S")
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE dispatch_jobs SET last_delivery_at=? WHERE id=?", (last, job_id)
+            )
+        self.assertEqual(worker.sweep(), 1)
+        job = self.store.get_job(job_id)
+        self.assertEqual(job["status"], "running")
+        self.assertEqual(job["message"], "", "successful push must clear the stale failure hint")
 
     def test_sweep_backs_off_failing_push(self):
         """A repeatedly failing push is retried with exponential backoff
@@ -459,9 +491,9 @@ class DeliverHttpTests(unittest.TestCase):
 
     def test_deliver_http_accepts_202_with_token_and_payload(self):
         worker = self._worker()
-        self.assertTrue(
-            worker._deliver_http(self._job(), self._node(f"http://127.0.0.1:{self.server.server_port}"), 5.0)
-        )
+        ok, reason = worker._deliver_http(self._job(), self._node(f"http://127.0.0.1:{self.server.server_port}"), 5.0)
+        self.assertTrue(ok)
+        self.assertEqual(reason, "")
         self.assertEqual(len(self.received), 1)
         req = self.received[0]
         self.assertEqual(req["path"], "/dispatch")
@@ -473,16 +505,22 @@ class DeliverHttpTests(unittest.TestCase):
     def test_deliver_http_503_busy_is_retry_not_crash(self):
         self.status_map["/dispatch"] = 503
         worker = self._worker()
-        self.assertFalse(worker._deliver_http(self._job(), self._node(f"http://127.0.0.1:{self.server.server_port}"), 5.0))
+        ok, reason = worker._deliver_http(self._job(), self._node(f"http://127.0.0.1:{self.server.server_port}"), 5.0)
+        self.assertFalse(ok)
+        self.assertIn("503", reason)
 
     def test_deliver_http_unreachable_returns_false(self):
         worker = self._worker()
         # Port is free (nothing listening) → connection refused/timeout → False.
-        self.assertFalse(worker._deliver_http(self._job(), self._node("http://127.0.0.1:1"), 1.0))
+        ok, reason = worker._deliver_http(self._job(), self._node("http://127.0.0.1:1"), 1.0)
+        self.assertFalse(ok)
+        self.assertTrue(reason, "unreachable delivery must carry a failure hint")
 
     def test_deliver_http_empty_base_url_is_false(self):
         worker = self._worker()
-        self.assertFalse(worker._deliver_http(self._job(), self._node(""), 1.0))
+        ok, reason = worker._deliver_http(self._job(), self._node(""), 1.0)
+        self.assertFalse(ok)
+        self.assertIn("base_url", reason)
 
 
 class DispatchCliTests(unittest.TestCase):

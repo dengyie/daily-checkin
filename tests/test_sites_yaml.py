@@ -1222,6 +1222,290 @@ class TestSitesYaml(unittest.TestCase):
         # 专用通道按 sk- API key 鉴权,账密文件必须登记(key 在第二行)
         self.assertIsNotNone(get_account_credential("howtofix"))
 
+    def test_yaml_registers_iodevo_entry(self):
+        """iodevo(api.iodevo.com) 2026-11-16 接入:标准 LinuxDO OAuth + New API 站
+        (v1.0.0-rc.49, checkin_enabled=true, linuxdo_oauth=true),
+        newapi_profile 通道,/profile,prefer_catalog_url,无自定义选择器。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "iodevo"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 iodevo 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://api.iodevo.com/profile")
+        self.assertEqual(a.login_url, "")
+        # 标准 New API 默认前端:走通用「签到/已签到」判定,无需自定义选择器
+        self.assertIn("签到", " ".join(a.sign_selectors))
+        self.assertIn("已签到", " ".join(a.already_selectors))
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("iodevo", "https://api.iodevo.com/profile")
+        self.assertEqual(resolved.url, "https://api.iodevo.com/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "iodevo"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 iodevo")
+        self.assertEqual(builtin_entry.kind, "newapi_profile")
+        self.assertEqual(builtin_entry.url, "https://api.iodevo.com/profile")
+        # LinuxDO OAuth 站:不应登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("iodevo"))
+
+    def test_yaml_registers_arcane_entry(self):
+        """arcane(ai.arcane-cloud.cn) 2026-11-16 接入:标准 LinuxDO OAuth + New API 站
+        (v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true),
+        newapi_profile 通道,/profile,prefer_catalog_url,无自定义选择器。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "arcane"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 arcane 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://ai.arcane-cloud.cn/profile")
+        self.assertEqual(a.login_url, "")
+        self.assertIn("签到", " ".join(a.sign_selectors))
+        self.assertIn("已签到", " ".join(a.already_selectors))
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("arcane", "https://ai.arcane-cloud.cn/profile")
+        self.assertEqual(resolved.url, "https://ai.arcane-cloud.cn/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "arcane"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 arcane")
+        self.assertEqual(builtin_entry.kind, "newapi_profile")
+        self.assertEqual(builtin_entry.url, "https://ai.arcane-cloud.cn/profile")
+        # LinuxDO OAuth 站:不应登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("arcane"))
+
+    def test_yaml_registers_teleapi_pool_entry(self):
+        """teleapi-pool(ai01.teleapi.top/ipcheck/pool) 2026-11-16 接入:单独三方
+        页面(蹬蹬堂订阅共享池·虾蹬验真,非 New API),LinuxDO 登录,kind=browser。
+        签到按键「签到 +5 虾仁」,按用户要求仅匹配该按钮点击,不测真机签到。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "teleapi-pool"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 teleapi-pool 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://ai01.teleapi.top/ipcheck/pool")
+        self.assertTrue(a.prefer_catalog_url)
+        # 签到按键锚定「签到 +5 虾仁」(用户明确要求仅匹配该按钮点击)
+        self.assertIn("签到 +5 虾仁", " ".join(a.sign_selectors))
+        resolved = resolve_site("teleapi-pool", "https://ai01.teleapi.top/ipcheck/pool")
+        self.assertEqual(resolved.url, "https://ai01.teleapi.top/ipcheck/pool")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "teleapi-pool"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 teleapi-pool")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://ai01.teleapi.top/ipcheck/pool")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # LinuxDO 登录:不登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("teleapi-pool"))
+
+    def test_yaml_registers_freeapi_entry(self):
+        """freeapi(露娜 / freeapi.site) 2026-11-17 接入:自研 Vue 3 SPA、非 New API
+        (/api/status 404,/api/v1/user/checkin 未登录 401),/checkin 走通用
+        browser 通道;文案 立即签到 / 今日已签到。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "freeapi"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 freeapi 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://freeapi.site/checkin")
+        self.assertTrue(a.prefer_catalog_url)
+        # 未签态按钮文案来自线上 bundle 的 checkin.checkinButton
+        self.assertIn("立即签到", " ".join(a.sign_selectors))
+        # 已签态按钮消失,只能靠文案命中,否则复跑会落 no_button
+        self.assertIn("今日已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("freeapi", "https://freeapi.site/checkin")
+        self.assertEqual(resolved.url, "https://freeapi.site/checkin")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "freeapi"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 freeapi")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://freeapi.site/checkin")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # 站点自带登录态(共享 9222 已登录 dengyietech):不登记账密
+        self.assertIsNone(get_account_credential("freeapi"))
+
+    def test_yaml_registers_doleapi_entry(self):
+        """doleapi(DoleAPI 模拟 Token 市场 / doleapi.cc.cd:20321) 2026-11-17 接入:
+        自研 SPA、非 New API(/api/status 404),LinuxDO OAuth,共享 9222 会话
+        已登录;/market 走通用 browser 通道;签到按钮 #checkinBtn,已签态
+        toast「今天已签到」。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "doleapi"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 doleapi 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://doleapi.cc.cd:20321/market")
+        self.assertTrue(a.prefer_catalog_url)
+        # 未签态按钮来自 market.js 的 #checkinBtn(签到领 1,000 词元币)
+        self.assertIn("#checkinBtn", " ".join(a.sign_selectors))
+        # 已签态按钮仍在但禁用,必须命中「今天已签到」文案防重复点按
+        self.assertIn("今天已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("doleapi", "https://doleapi.cc.cd:20321/market")
+        self.assertEqual(resolved.url, "https://doleapi.cc.cd:20321/market")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "doleapi"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 doleapi")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://doleapi.cc.cd:20321/market")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # LinuxDO OAuth 登录态在共享 9222 浏览器:不登记账密
+        self.assertIsNone(get_account_credential("doleapi"))
+
+    def test_yaml_registers_linggan10s_entry(self):
+        """linggan10s(灵感10s / free.linggan10s.com) 2026-11-18 接入:自研 SPA、
+        非 New API(/api/status 返回 index.html),业务 API 在独立源,前端自带
+        auth_token 调接口;/welfare 走通用 browser 通道;未签「立即签到」,
+        已签按钮 disabled 且文案「今日已签到」。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "linggan10s"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 linggan10s 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://free.linggan10s.com/welfare")
+        self.assertTrue(a.prefer_catalog_url)
+        # 未签态按钮文案来自线上 bundle 的 welfare 组件
+        self.assertIn("立即签到", " ".join(a.sign_selectors))
+        # 已签态按钮保留但 disabled,必须命中「今日已签到」防重复点按
+        self.assertIn("今日已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("linggan10s", "https://free.linggan10s.com/welfare")
+        self.assertEqual(resolved.url, "https://free.linggan10s.com/welfare")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "linggan10s"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 linggan10s")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://free.linggan10s.com/welfare")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # LinuxDO OAuth 登录态在共享 9222 浏览器:不登记账密
+        self.assertIsNone(get_account_credential("linggan10s"))
+
+    def test_yaml_registers_minekuai_entry(self):
+        """minekuai(麦块云 / minekuai.cn) 2026-11-19 接入:自研 SPA,签到在
+        /membership 会员中心「每日签到」卡;未签 button.ck-go「签到 +N 鱼币」,
+        已签变「今日已签到 +N」且 aria-disabled=true;已签卡 hint「今天已签到」。
+        共享 9222 手机号会话已登录,不登记账密。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "minekuai"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 minekuai 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://minekuai.cn/membership")
+        self.assertTrue(a.prefer_catalog_url)
+        # 未签态按钮:ck-go「签到 +N 鱼币」;排除已签态文案防复点
+        self.assertIn('button.ck-go:has-text("签到")', " ".join(a.sign_selectors))
+        # 已签态:「今日已签到 +N」aria-disabled=true + hint「今天已签到」
+        self.assertIn('button.ck-go:has-text("今日已签到")', " ".join(a.already_selectors))
+        self.assertIn("今天已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("minekuai", "https://minekuai.cn/membership")
+        self.assertEqual(resolved.url, "https://minekuai.cn/membership")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "minekuai"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 minekuai")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://minekuai.cn/membership")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # 手机号登录态在共享 9222 浏览器:不登记账密
+        self.assertIsNone(get_account_credential("minekuai"))
+
+    def test_yaml_registers_yeelo_v2_entry(self):
+        """yeelo 2026-11-19 迁移新站 demo.yeelo.fun:改版后已签态按钮文案不变
+        (仍「今日签到」)但 disabled,无「今天已签到」文本;already 必须用
+        :disabled 伪类,文本类 selector 在 enabled 未签态会假 ALREADY
+        (2026-11-19 共享 9222 实证)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "yeelo"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 yeelo 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://demo.yeelo.fun/admin/user-info")
+        self.assertTrue(a.prefer_catalog_url)
+        # 未签态 CTA:排除 disabled 按钮(已签态文案不变,enabled 才可点)
+        self.assertIn('button:has-text("今日签到"):not(:disabled)', " ".join(a.sign_selectors))
+        # 已签态:disabled 伪类命中,禁止任何文本类 already
+        self.assertIn('button:has-text("今日签到"):disabled', " ".join(a.already_selectors))
+        for legacy in ("text=今天已签到", "text=签到成功", "text=今日已签到"):
+            self.assertNotIn(legacy, " ".join(a.already_selectors))
+        resolved = resolve_site("yeelo", "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(resolved.url, "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "yeelo"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 yeelo")
+        self.assertEqual(builtin_entry.kind, "browser")
+        self.assertEqual(builtin_entry.url, "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # prefer_cta_before_auth 必须 true:登录后签到卡恒在,CTA 先命中即跳过
+        # SSO。缺了它,SPA 水合瞬态先渲染的登录视图带 LinuxDO CTA 会抢进 SSO
+        # (2026-11-19 04:16 实证 TIMEOUT:not logged in)。
+        self.assertTrue(a.prefer_cta_before_auth)
+        self.assertTrue(builtin_entry.prefer_cta_before_auth)
+        # LinuxDO OAuth 登录态在共享 9222 浏览器:不登记账密
+        self.assertIsNone(get_account_credential("yeelo"))
+
     def test_yaml_registers_fuli_entry(self):
         """伏枥(dash.free-ai.de5.net) 2026-11-05 接入:标准 LinuxDO + New API 站,
         newapi_profile 通道,/profile,prefer_catalog_url,无自定义选择器。"""

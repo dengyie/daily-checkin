@@ -125,6 +125,10 @@ sites:
   # → 翻「已签到」(disabled) + 「今天 +🧀 N」)。故回退标准 newapi_profile 通道,
   # runner 的 nailao 专用 dispatch 已移除(保留 nailao_checkin 函数与 kind 映射后备)。
   # 账密登录站(在 签到公益站账密.md 注册)。严格遵守 P0: 禁止全清 Cookie。
+  # 2026-11-17 下线: 站点页首公告「已闭站」(no_button 实证)。yaml 无 enabled
+  # 消费方(真正生效在 DB),故条目保留仅作目录声明;DB 已 delete_site + tombstone
+  # 防复活,任务行不再物化。nailao_checkin 函数与 kind 映射后备保留,若站点复活:
+  # 重新 upsert_site + 移除墓碑即可整段恢复。
   - name: 'nailao'
     url: https://nailao.biz/profile
     kind: newapi_profile
@@ -307,20 +311,26 @@ sites:
     already:
       - 'text=今日已签到'
       - 'text=签到成功'
-  # yeelo(img.yeelo.fun):登录后落在 /admin/user-info,页面有可点的「今日签到」
-  # 按钮,已签后文案变「今天已签到，明天再来领取」。「已签到 N 天」是本月统计,
-  # 不是当日已签。dedicated adapter 让 CTA/确认态精确命中。
+  # yeelo(YeeMagine):2026-11-19 迁移到新站 demo.yeelo.fun(旧 img.yeelo.fun
+  # 并存但用户指定用新站),改版后 /admin/user-info 签到卡为「2026年N月签到表 +
+  # 今日签到/试试手气」双按钮。**已签态按钮文案不变(仍「今日签到」)但变
+  # disabled**,无任何「今天已签到」文本提示(「已签到 N 天」是本月统计);
+  # 故 already 必须用 :disabled 伪类命中 disabled 态按钮,文本类 selector 全部
+  # 不可用(2026-11-19 实证:enabled 态同 selector 会假 ALREADY)。
   - name: 'yeelo'
-    url: https://img.yeelo.fun/admin/user-info
+    url: https://demo.yeelo.fun/admin/user-info
     kind: browser
     prefer_catalog_url: true
+    # prefer_cta_before_auth + pre-scan 带已签态:登录后签到卡恒在(未签 enabled /
+    # 已签 disabled),CTA 先命中即跳过 SSO——不设此项时 SPA 水合瞬态先渲染的登录
+    # 视图会带 LinuxDO CTA 抢进 SSO(2026-11-19 04:16 实证 TIMEOUT)。
+    prefer_cta_before_auth: true
     signs:
-      - 'button:has-text("今日签到")'
-      - 'button:has-text("签到")'
+      - 'button:has-text("今日签到"):not(:disabled)'
+      - 'button:has-text("签到"):not(:disabled)'
     already:
-      - 'text=今天已签到'
-      - 'text=签到成功'
-      - 'text=今日已签到'
+      - 'button:has-text("今日签到"):disabled'
+      - 'button.ck-go:has-text("今日已签到")'
   # gemai(api.gemai.cc, 哈基米API站):New API 系账密登录站,真登录卡在 /sign-in
   # (/login 直接 404),账号 input[name=username]+密码 input[name=password]
   # type=password,含 legal 条款 checkbox。绑定真账密走 _ensure_account_logged_in
@@ -1241,9 +1251,13 @@ sites:
   # 严禁清空 Cookie/localStorage; SSO ticket 一次性消费后靠共享 SessionID/vk/HWWAFSESTIME 保持登录态。
   # 严禁把「已连续签到（天）」当已签判据: 该统计标签常驻渲染, trusted_already 下会假 ALREADY
   # (2026-10-15 修复: 从 already 列表移除 'text=已连续签到'; 未签页只认 已签到 badge/今日已签到/签到成功)。
+  # 2026-11-17 临时停用: 平台迁移公告——新平台 11-23 开放, 旧平台 11-20 0点 至 11-23 0点 停服
+  # (no_button 实证, 公告原文见当日 job 日志)。DB 已 enabled=0; 11-23 后若新域名仍为
+  # developer.huaweicloud.com/grow 则直接 re-enable, 若换域名需同步改本条 url+login_url。
   - name: 'huaweicloud'
     url: https://developer.huaweicloud.com/grow
     kind: browser
+    feature_unavailable_reason: 'platform migration: old platform offline 2026-11-20..11-23, new portal opens 11-23'
     prefer_catalog_url: true
     login_url: https://developer.huaweicloud.com/grow
     signs:
@@ -1685,6 +1699,41 @@ sites:
     kind: newapi_profile
     prefer_catalog_url: true
 
+  # iodevo(api.iodevo.com / IODEVO API)—— 2026-11-16 接入。
+  # 标准 New API(version=v1.0.0-rc.49, checkin_enabled=true, linuxdo_oauth=true,
+  # github_oauth=false, password_login_enabled=false, turnstile_check=false,
+  # quota_per_unit=500000)。/api/user/checkin 未登录 401 AUTH_UNAUTHORIZED。
+  # 签到入口 /profile，走标准 newapi_profile 流程。
+  # LinuxDO OAuth 站，依赖共享 9222 会话，不登记账密。
+  - name: 'iodevo'
+    url: https://api.iodevo.com/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+
+  # arcane(ai.arcane-cloud.cn / ArcaneAI)—— 2026-11-16 接入。
+  # 标准 New API(version=v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true,
+  # github_oauth=false, password_login_enabled=true, turnstile_check=false,
+  # quota_per_unit=500000)。/api/user/checkin 未登录 401 AUTH_UNAUTHORIZED。
+  # 签到入口 /profile，走标准 newapi_profile 流程。
+  # LinuxDO OAuth 站，依赖共享 9222 会话，不登记账密。
+  - name: 'arcane'
+    url: https://ai.arcane-cloud.cn/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+
+  # teleapi-pool(ai01.teleapi.top/ipcheck/pool / 蹬蹬堂订阅共享池·虾蹬验真)——
+  # 2026-11-16 接入。单独三方页面(非 New API),LinuxDO 登录,不登记账密。
+  # 签到按键「签到 +5 虾仁」,按用户要求仅匹配该按钮点击,不测真机签到。
+  - name: 'teleapi-pool'
+    url: 'https://ai01.teleapi.top/ipcheck/pool'
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到 +5 虾仁")'
+    already:
+      - 'text=今日已签到'
+      - 'text=已签到'
+
   # howtofix(howtofix.id / HowToFix)—— 2026-11-14 接入。
   # 标准 New API 外壳(version=v0.0.0, checkin_enabled=true, password_login_enabled=true,
   # discord_oauth=true, linuxdo_oauth=false, turnstile_check=false, quota_per_unit=500000 USD),
@@ -1707,3 +1756,83 @@ sites:
     already:
       - 'button:has-text("Checked in")'
       - 'text=Check-in successful'
+
+  # freeapi(露娜 / freeapi.site)—— 2026-11-17 接入。
+  # 自研 Vue 3 SPA(title「露娜 - AI API Gateway」),非 New API:/api/status 404,
+  # 业务 API 全走 /api/v1/*;签到接口 GET/POST /api/v1/user/checkin,未登录回
+  # 401 {"code":"UNAUTHORIZED","message":"Authorization header is required"}。
+  # 前端自己带 token 调签到接口,runner 只点 DOM、不碰 token → 通用 browser 通道。
+  # 文案实证(线上 bundle index-DBalEknb.js 的 checkin.* 段:title「每日签到」、
+  # description「每天签到一次，随机获得余额奖励」、checkinButton「立即签到」、
+  # checkedToday「今日已签到」、checking「签到中...」、success「签到成功，获得 {amount}」、
+  # disabled「签到功能未开启」、todayRange「奖励区间 {min} ~ {max}」、recent「最近记录」)。
+  # 已签态按钮消失(模板换成 span+check 图标),故 already 必须命中「今日已签到」,
+  # 否则复跑落 FAIL:no_button。
+  - name: 'freeapi'
+    url: https://freeapi.site/checkin
+    kind: browser
+    prefer_catalog_url: true
+    ready_rounds: 20
+    signs:
+      - 'button:has-text("立即签到")'
+      - 'button:has-text("签到"):not(:has-text("签到中")):not(:has-text("累计签到")):not(:has-text("今日已签到"))'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功，获得'
+  # doleapi(DoleAPI 模拟 Token 市场 / doleapi.cc.cd:20321)—— 2026-11-17 接入。
+  # 自研 SPA(title「模拟 Token 市场 · DoleAPI」),非 New API:/api/status 404;
+  # 登录走 LinuxDO OAuth(/oauth/login → connect.linux.do),共享 9222 会话
+  # 已登录(localStorage doleapi_token,Bearer 实测 account 非空)。
+  # 签到为市场页按钮 #checkinBtn → POST /api/market/checkin,响应
+  # {claimed: bool};未登录回 {"message":"请先使用 LinuxDO 登录"}。
+  # 已签态按钮仍在(文案变「今天已签到」toast,按钮文案变/禁用),故
+  # already 必须命中「今天已签到」,否则复跑可能重复点按。
+  - name: 'doleapi'
+    url: https://doleapi.cc.cd:20321/market
+    kind: browser
+    prefer_catalog_url: true
+    ready_rounds: 15
+    signs:
+      - '#checkinBtn'
+      - 'button:has-text("签到领")'
+    already:
+      - 'text=今天已签到'
+      - 'text=签到成功'
+  # linggan10s(灵感10s / free.linggan10s.com)—— 2026-11-18 接入。
+  # 自研 SPA(title「free_linggan10_web」),非 New API:/api/status 返回 index.html;
+  # 业务 API 在独立源 https://uuerqapsftez.sealosgzg.site,前端带
+  # localStorage auth_token(header `token`)调接口;runner 只点 DOM → 通用 browser 通道。
+  # 登录走 LinuxDO OAuth(/api/v1/base/linuxdo/authorize,connect.linux.do),
+  # 共享 9222 会话已登录(2026-11-18 实测 auth_token 存在)。
+  # /welfare 页「每日签到」卡:未签 button「立即签到」,已签按钮保留但
+  # disabled 且文案变「今日已签到」;页面同时有状态行「状态：今日已签到」,
+  # 故 already 必须命中「今日已签到」防复跑重复点按。
+  - name: 'linggan10s'
+    url: https://free.linggan10s.com/welfare
+    kind: browser
+    prefer_catalog_url: true
+    ready_rounds: 20
+    signs:
+      - 'button:has-text("立即签到")'
+      - 'button:has-text("签到"):not(:has-text("签到中")):not(:has-text("今日已签到")):not(:has-text("刷新状态"))'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功，获得'
+  # minekuai(麦块云 / minekuai.cn)—— 2026-11-19 接入。
+  # 自研 SPA(title「麦块云」),非 New API;签到在 /membership 会员中心「每日签到」
+  # 卡,按钮 class ck-go:未签态「签到 +N 鱼币」(enabled),已签态文案变
+  # 「今日已签到 +N」且 aria-disabled=true(Playwright is_disabled() 覆盖
+  # aria-disabled,实测 True)。已签卡 hint「今天已签到，获得 N 鱼币，明天再来」。
+  # 手机号登录(186****6682),共享 9222 会话已登录;奖励 10 鱼币/天,连续 7 天
+  # +20。同一网络每天签到名额有限(北京 0 点更换),失败原因可能 ip_limit。
+  - name: 'minekuai'
+    url: https://minekuai.cn/membership
+    kind: browser
+    prefer_catalog_url: true
+    ready_rounds: 20
+    signs:
+      - 'button.ck-go:has-text("签到")'
+      - 'button:has-text("今日签到"):not(:disabled)'
+    already:
+      - 'button.ck-go:has-text("今日已签到")'
+      - 'text=今天已签到'

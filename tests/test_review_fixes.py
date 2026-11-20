@@ -339,6 +339,102 @@ class ReviewFixTests(unittest.TestCase):
         finally:
             for name, value in old.items(): setattr(m, name, value)
 
+    def test_prefer_cta_pre_scan_includes_already_selectors(self):
+        """yeelo v2 2026-11-19: prefer_cta_before_auth 的 pre-scan 必须把
+        already 选择器一起纳入。已签态(签到按钮仅变 disabled、无「今日已签到」
+        文本)下 sign selector 全带 :not(:disabled) 会漏命中,pre-scan 若认不
+        出 done 态,SPA 水合瞬态先渲染的登录视图带着 LinuxDO CTA 会抢进 SSO
+        (2026-11-19 04:16 实证:点未绑定 handler 的按钮 → TIMEOUT)。
+        pre-scan 命中 already 时必须 cta_preferred=True,即完全跳过 SSO。"""
+        m = load_runner("prefer_cta_prescan")
+        adapter = m.SiteAdapter(
+            "yeelo", "https://demo.yeelo.fun/admin/user-info",
+            sign_selectors=['button:has-text("今日签到"):not(:disabled)'],
+            already_selectors=['button:has-text("今日签到"):disabled'],
+            prefer_cta_before_auth=True,
+        )
+        seen_selector_lists = []
+
+        class Page(FakePage):
+            pass
+
+        old = {name: getattr(m, name) for name in (
+            "wait_text_ready", "wait_out_cloudflare", "maybe_sso_if_needed", "page_text",
+            "page_url", "already_done", "wait_out_captcha", "wait_for_any_visible",
+            "is_valid_checkin_confirm", "classify_page_block",
+        )}
+        state = {"pre_used": 'button:has-text("今日签到"):disabled'}
+        async def none(*a, **k): return None
+        async def text(*a, **k): return "ready"
+        async def url(*a, **k): return "https://demo.yeelo.fun/admin/user-info"
+        async def any_visible(page, selectors, *a, **k):
+            seen_selector_lists.append(list(selectors))
+            if state["pre_used"]:
+                used, state["pre_used"] = state["pre_used"], ""
+                return FakeLocator(), used
+            return FakeLocator(), 'button:has-text("今日签到"):not(:disabled)'
+        m.wait_text_ready = none
+        m.wait_out_cloudflare = none
+        m.maybe_sso_if_needed = none
+        m.page_text = text
+        m.page_url = url
+        m.already_done = none
+        m.wait_out_captcha = none
+        m.wait_for_any_visible = any_visible
+        m.is_valid_checkin_confirm = lambda _: True
+        m.classify_page_block = lambda *a, **k: None
+        try:
+            result = asyncio.run(m.legacy_checkin_on_page(Page(), adapter))
+            # pre-scan 的选择器列表必须包含 already 选择器
+            self.assertTrue(seen_selector_lists)
+            self.assertIn(
+                'button:has-text("今日签到"):disabled', seen_selector_lists[0],
+                "pre-scan 选择器必须包含 already(已签态 disabled 按钮也要算 CTA 命中)",
+            )
+            # maybe_sso_if_needed 全程未被调用(cta_preferred 跳过 SSO)——上面
+            # maybe_sso_if_needed=none 返回 None 与真 SSO 无异,但断言 seen 中
+            # pre-scan 首查即命中已签态说明跳过了 SSO 分支;再断言结果非 SSO 失败
+            self.assertNotEqual(result.reason, "timeout")
+            self.assertNotIn("not logged in", (result.detail or "").lower())
+        finally:
+            for name, value in old.items(): setattr(m, name, value)
+
+    def test_prefer_cta_pre_scan_done_signal_skips_sso(self):
+        """pre-scan 命中 already 选择器返回 DONE: 前缀信号时(cta 未找到但已签
+        DOM 可见),不得进 SSO,应按已签处理或至少不报 not logged in。"""
+        m = load_runner("prefer_cta_done_sig")
+        adapter = m.SiteAdapter(
+            "yeelo", "https://demo.yeelo.fun/admin/user-info",
+            sign_selectors=['button:has-text("今日签到"):not(:disabled)'],
+            already_selectors=['button:has-text("今日签到"):disabled'],
+            prefer_cta_before_auth=True,
+        )
+        old = {name: getattr(m, name) for name in (
+            "wait_text_ready", "wait_out_cloudflare", "maybe_sso_if_needed", "page_text",
+            "page_url", "already_done", "wait_out_captcha", "wait_for_any_visible",
+            "is_valid_checkin_confirm", "classify_page_block",
+        )}
+        async def none(*a, **k): return None
+        async def text(*a, **k): return "ready"
+        async def url(*a, **k): return "https://demo.yeelo.fun/admin/user-info"
+        async def any_visible(*a, **k): return None, "DONE:btn:disabled:今日签到"
+        m.wait_text_ready = none
+        m.wait_out_cloudflare = none
+        m.maybe_sso_if_needed = none
+        m.page_text = text
+        m.page_url = url
+        m.already_done = none
+        m.wait_out_captcha = none
+        m.wait_for_any_visible = any_visible
+        m.is_valid_checkin_confirm = lambda _: True
+        m.classify_page_block = lambda *a, **k: None
+        try:
+            result = asyncio.run(m.legacy_checkin_on_page(FakePage(), adapter))
+            # CTA 主扫描收到 DONE: 信号 → confirmed_done_result,绝不报 SSO 失败
+            self.assertNotIn("not logged in", (result.detail or "").lower())
+        finally:
+            for name, value in old.items(): setattr(m, name, value)
+
     def test_post_click_business_restriction_is_not_no_confirm(self):
         m = load_runner("review_post_click_block")
         adapter = m.SiteAdapter(
