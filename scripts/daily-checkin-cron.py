@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import signal
 import sys
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime
@@ -22,6 +23,46 @@ from stealth_checkin_runner import (  # noqa: E402
     parse_cli_args,
     run,
 )
+
+
+class _SilenceWatchdog:
+    """OS-level hard kill on output silence (SIGALRM).
+
+    Every in-process watchdog (batch_timeout, startup wait_for) lives on the
+    same event loop — if the loop itself hangs (process suspension, driver
+    spawn stuck; 2026-11-20: 8.5h stall until user activity woke it), only an
+    external timer survives. SIGALRM is that timer: it counts real wall clock
+    while the process is suspended and is delivered the moment the process
+    resumes — exactly the 2026-11-20 failure shape.
+
+    The runner prints per-site lines with flush=True all batch long, and the
+    Tee below sees every byte; any print re-arms the alarm. So a healthy slow
+    batch is never killed, while a truly frozen process (zero output) is
+    reaped after DAILY_CHECKIN_SILENCE_KILL_S (default 900s) of silence.
+    """
+
+    def __init__(self, silence_limit_s: float, orig_write):
+        self.silence_limit_s = max(60.0, silence_limit_s)
+        self._orig_write = orig_write
+
+    def _fire(self, signum, frame):  # noqa: ARG001
+        print(
+            f"!! daily-checkin hard watchdog: no output for "
+            f"{self.silence_limit_s:.0f}s — killing batch (SIGALRM)",
+            flush=True,
+        )
+        os._exit(7)
+
+    def install(self) -> None:
+        signal.signal(signal.SIGALRM, self._fire)
+        signal.alarm(int(self.silence_limit_s))
+
+    def write(self, tee_self, data):  # noqa: ANN001
+        signal.alarm(int(self.silence_limit_s))
+        return self._orig_write(tee_self, data)
+
+    def uninstall(self) -> None:
+        signal.alarm(0)
 
 
 class Tee:
@@ -131,9 +172,24 @@ def main(argv: list[str] | None = None) -> int:
             print("Another daily-checkin batch is already running")
             print(json.dumps({"wakeAgent": True, "exit": 4, "reason": "locked"}))
             return 4
+        watchdog = _SilenceWatchdog(
+            float(os.environ.get("DAILY_CHECKIN_SILENCE_KILL_S", "900")),
+            orig_write=Tee.write,
+        )
         try:
+            watchdog.install()
+            # Re-arm on every redirected print (runner per-site lines are
+            # flush=True). Assign a plain function (not the bound method —
+            # that would shift args: tee instance would land in `tee_self`
+            # position and `data` would be lost).
+            def _tee_write_rearm(tee_self, data, _w=watchdog, _orig=Tee.write):
+                signal.alarm(int(_w.silence_limit_s))
+                return _orig(tee_self, data)
+
+            Tee.write = _tee_write_rearm
             ec = asyncio.run(run(fixed_runner_args(argv, endpoint)))
         finally:
+            watchdog.uninstall()
             import fcntl
 
             fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)

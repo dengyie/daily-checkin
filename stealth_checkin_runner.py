@@ -967,21 +967,46 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         already=['text=今日已签到', 'text=签到成功'],
         prefer_catalog_url=True,
     ),
-    # yeelo(img.yeelo.fun):登录成功/LinuxDO SSO 后落在 /admin/user-info,
-    # 页面有可点的「今日签到」按钮,已签后文案变「今天已签到，明天再来领取」。
-    # 专属 adapter 让 CTA 精确命中「今日签到」按钮,且确认态用其自己的文案
-    # (「已签到 4 天」是本月签到统计,不是当日已签 — 见 is_valid_checkin_confirm
-    # 2026-08-26 修复:统计句禁止与「今天(还)未签到」跨行拼成假已签到)。
+    # yeelo(YeeMagine):2026-11-19 迁移新站 demo.yeelo.fun(旧 img.yeelo.fun 用户
+    # 指定弃用)。改版后签到卡「今日签到/试试手气」双按钮,**已签态文案不变但
+    # 按钮 disabled**,无「今天已签到」文本;already 用 :disabled 伪类精确命中
+    # disabled 态(文本类 selector 在 enabled 未签态会假 ALREADY,2026-11-19 实证)。
+    # prefer_cta_before_auth + pre-scan 带已签态:登录后签到卡恒在,CTA 先命中即
+    # 跳过 SSO——不设时 SPA 水合瞬态先渲染的登录视图带 LinuxDO CTA 抢进 SSO
+    # (2026-11-19 04:16 实证:点了未绑定 handler 的按钮 → TIMEOUT)。
     _B(
         "yeelo",
-        "https://img.yeelo.fun/admin/user-info",
-        signs=['button:has-text("今日签到")', 'button:has-text("签到")'],
+        "https://demo.yeelo.fun/admin/user-info",
+        signs=[
+            'button:has-text("今日签到"):not(:disabled)',
+            'button:has-text("签到"):not(:disabled)',
+        ],
         already=[
-            'text=今天已签到',
-            'text=签到成功',
-            'text=今日已签到',
+            'button:has-text("今日签到"):disabled',
+            'button.ck-go:has-text("今日已签到")',
         ],
         prefer_catalog_url=True,
+        prefer_cta_before_auth=True,
+    ),
+    # minekuai(麦块云 / minekuai.cn)—— 2026-11-19 接入。自研 SPA,签到在
+    # /membership「每日签到」卡,按钮 class ck-go:未签「签到 +N 鱼币」enabled,
+    # 已签「今日已签到 +N」aria-disabled=true(is_disabled 覆盖 aria-disabled,
+    # 实测 True);已签卡 hint「今天已签到，获得 N 鱼币，明天再来」。手机号登录,
+    # 共享 9222 已登录。奖励 10 鱼币/天,连续 7 天 +20;同网络名额有限。
+    _B(
+        "minekuai",
+        "https://minekuai.cn/membership",
+        signs=[
+            'button.ck-go:has-text("签到")',
+            'button:has-text("今日签到"):not(:disabled)',
+        ],
+        already=[
+            'button.ck-go:has-text("今日已签到")',
+            'text=今天已签到',
+        ],
+        prefer_catalog_url=True,
+        ready_rounds=20,
+        kind="browser",
     ),
     # gemai(api.gemai.cc, 哈基米API站):New API 系账密登录站,登录卡在 /sign-in
     # (/login 直接 404,2026-08-26 CDP 实测),账号 input[name=username] +
@@ -1474,6 +1499,9 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
         login_url="https://developer.huaweicloud.com/grow",
+        feature_unavailable_reason=(
+            "platform migration: old platform offline 2026-11-20..11-23, new portal opens 11-23"
+        ),
         kind="browser",
     ),
     _B(
@@ -1718,6 +1746,22 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # 91token(91token.com)—— 2026-11-13 接入。标准 New API(v1.0.0-rc.40),
     # LinuxDO/GitHub OAuth 登录,签到 /profile「立即签到」+ 确认门。通用 newapi_profile 通道。
     _N("91token", "https://91token.com/profile", prefer_catalog_url=True),
+    # iodevo(api.iodevo.com)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.49),
+    # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
+    _N("iodevo", "https://api.iodevo.com/profile", prefer_catalog_url=True),
+    # arcane(ai.arcane-cloud.cn)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.51),
+    # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
+    _N("arcane", "https://ai.arcane-cloud.cn/profile", prefer_catalog_url=True),
+    # teleapi-pool(ai01.teleapi.top/ipcheck/pool)—— 2026-11-16 接入。单独三方
+    # 页面(蹬蹬堂订阅共享池·虾蹬验真,非 New API),LinuxDO 登录,不登记账密。
+    # 签到按键「签到 +5 虾仁」,按用户要求仅匹配该按钮点击,不测真机签到。
+    _B(
+        "teleapi-pool",
+        "https://ai01.teleapi.top/ipcheck/pool",
+        signs=['button:has-text("签到 +5 虾仁")'],
+        already=["text=今日已签到", "text=已签到"],
+        prefer_catalog_url=True,
+    ),
     # howtofix(howtofix.id)—— 2026-11-14 接入。New API 外壳但网页签到被服务端
     # 禁用(CLI only),专用 howtofix_checkin:POST api.howtofix.id/v1/cli/checkin
     # (Bearer sk- key + hwid 设备头),浏览器上下文 fetch 过 CF 1010。sk- key 在
@@ -1735,6 +1779,69 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
         kind="howtofix",
+    ),
+    # freeapi(露娜 / freeapi.site)—— 2026-11-17 接入。自研 Vue 3 SPA,
+    # 非 New API(/api/status 404;业务 API 走 /api/v1/*,签到接口
+    # GET/POST /api/v1/user/checkin 需 Authorization)。前端自带 token 调接口,
+    # runner 只点 DOM 按钮 → 通用 browser 通道。文案:立即签到/今日已签到,
+    # 已签态按钮消失换成 span,故 already 必须命中「今日已签到」。
+    _B(
+        "freeapi",
+        "https://freeapi.site/checkin",
+        signs=[
+            'button:has-text("立即签到")',
+            'button:has-text("签到"):not(:has-text("签到中")):not(:has-text("累计签到")):not(:has-text("今日已签到"))',
+        ],
+        already=[
+            'text=今日已签到',
+            'text=签到成功，获得',
+        ],
+        prefer_catalog_url=True,
+        ready_rounds=20,
+        kind="browser",
+    ),
+    # doleapi(DoleAPI 模拟 Token 市场 / doleapi.cc.cd:20321)—— 2026-11-17 接入。
+    # 自研 SPA,非 New API(/api/status 404);LinuxDO OAuth 登录,共享 9222
+    # 会话已登录(localStorage doleapi_token,Bearer 实测 account 非空)。
+    # 签到为 /market 页按钮 #checkinBtn → POST /api/market/checkin,
+    # 响应 {claimed: bool};未登录回「请先使用 LinuxDO 登录」。已签态按钮
+    # 仍在但禁用/toast「今天已签到」,故 already 必须命中「今天已签到」。
+    _B(
+        "doleapi",
+        "https://doleapi.cc.cd:20321/market",
+        signs=[
+            '#checkinBtn',
+            'button:has-text("签到领")',
+        ],
+        already=[
+            'text=今天已签到',
+            'text=签到成功',
+        ],
+        prefer_catalog_url=True,
+        ready_rounds=15,
+        kind="browser",
+    ),
+    # linggan10s(灵感10s / free.linggan10s.com)—— 2026-11-18 接入。
+    # 自研 SPA(title「free_linggan10_web」),非 New API(/api/status 返回
+    # index.html);业务 API 在独立源 uuerqapsftez.sealosgzg.site,前端带
+    # localStorage auth_token(header `token`)调接口,runner 只点 DOM →
+    # 通用 browser 通道。LinuxDO OAuth 登录,共享 9222 会话已登录。
+    # /welfare 页「每日签到」:未签 button「立即签到」,已签按钮保留但 disabled
+    # 且文案变「今日已签到」(页面状态行同文案),故 already 命中「今日已签到」。
+    _B(
+        "linggan10s",
+        "https://free.linggan10s.com/welfare",
+        signs=[
+            'button:has-text("立即签到")',
+            'button:has-text("签到"):not(:has-text("签到中")):not(:has-text("今日已签到")):not(:has-text("刷新状态"))',
+        ],
+        already=[
+            'text=今日已签到',
+            'text=签到成功，获得',
+        ],
+        prefer_catalog_url=True,
+        ready_rounds=20,
+        kind="browser",
     ),
 ]
 
@@ -14085,8 +14192,14 @@ async def legacy_checkin_on_page(
 
         cta_preferred = False
         if adapter.prefer_cta_before_auth:
+            # pre-scan 同时带 already 选择器:已签态(如 yeelo v2 签到按钮仅变
+            # disabled、无「今日已签到」文本)sign selector 全带 :not(:disabled)
+            # 会漏命中,pre-scan 必须也能认出 done 态,否则 SPA 水合瞬态里先渲染
+            # 的登录视图会带着 LinuxDO CTA 抢先进 SSO(2026-11-19 yeelo 实证:
+            # 点了未绑定 handler 的按钮 → saw_linuxdo=False → TIMEOUT)。
             pre_btn, pre_used = await wait_for_any_visible(
-                page, sign_selectors, min(CTA_WAIT_S, 12.0),
+                page, list(sign_selectors) + list(already_selectors),
+                min(CTA_WAIT_S, 12.0),
                 allow_generic_sign_cta=False,
             )
             if pre_btn is not None:
@@ -16909,10 +17022,35 @@ async def run(argv: list[str] | None = None) -> int:
     batch_timeout = float(getattr(args, "batch_timeout", BATCH_TIMEOUT_S) or 0) or BATCH_TIMEOUT_S
     batch_deadline = run_started + batch_timeout
 
-    async with PlaywrightHolder() as p:
+    # Startup watchdog: the Playwright driver spawn and the first CDP connect
+    # sit OUTSIDE the batch loop's deadline check, so a hung startup (driver
+    # subprocess stuck, suspended process) never reaches the loop and stalls
+    # past batch_timeout (2026-11-20: 8.5h stall until user activity woke it).
+    # Bound the whole startup window; a stall here fails fast like cdp_connect.
+    startup_timeout = min(120.0, batch_timeout)
+    holder = PlaywrightHolder()
+    try:
+        await asyncio.wait_for(holder.__aenter__(), timeout=startup_timeout)
+    except Exception as e:
+        print(f"CDP startup failed ({CDP_HTTP}): {e}")
+        reason = f"cdp_startup:{e}"[:120]
+        store.finish_run(run_id, 2, reason)
+        write_last_run_status(
+            exit_code=2, cdp=endpoint, results=None,
+            reason=reason,
+            source=source,
+            scope=run_scope, target_sites=target_sites,
+            update_business_run=False,
+        )
+        return 2
+
+    async with holder:
+        p = holder
         browser = None
         try:
-            browser = await safe_connect(p)
+            browser = await asyncio.wait_for(
+                safe_connect(p), timeout=startup_timeout
+            )
         except Exception as e:
             print(f"CDP connect failed ({CDP_HTTP}): {e}")
             reason = f"cdp_connect:{e}"[:120]
