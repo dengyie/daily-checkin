@@ -298,12 +298,14 @@ class DispatchStore:
         Only flips a job that is still queued; delivery_attempts are kept so
         the claim-then-push retry counter accumulates across sweeps instead of
         being zeroed on every (re)claim. A job the node already finished is
-        left untouched (returns False).
+        left untouched (returns False). The delivery-failure hint is cleared
+        on acceptance: a queued hint from earlier failed attempts must not
+        outlive the successful push (2026-11-17).
         """
         with self.connect() as db:
             cur = db.execute(
                 """UPDATE dispatch_jobs SET status='running', started_at=?,
-                       last_delivery_at=?
+                       last_delivery_at=?, message=''
                    WHERE id=? AND status='queued'""",
                 (_now(), _now(), int(job_id)),
             )
@@ -327,14 +329,21 @@ class DispatchStore:
             )
             return cur.rowcount > 0
 
-    def increment_delivery_attempt(self, job_id: int, max_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS) -> int:
-        """Count a failed push; auto-fail the job once attempts are exhausted."""
+    def increment_delivery_attempt(self, job_id: int, max_attempts: int = DEFAULT_MAX_DELIVERY_ATTEMPTS,
+                                   reason: str = "") -> int:
+        """Count a failed push; auto-fail the job once attempts are exhausted.
+
+        ``reason`` (2026-11-17) is written into the job message so the queue
+        view shows the latest delivery failure hint while the job keeps
+        retrying; the exhaustion message still wins when attempts run out.
+        """
         now = _now()
         with self.connect() as db:
             db.execute(
                 """UPDATE dispatch_jobs SET delivery_attempts=delivery_attempts+1,
-                       last_delivery_at=? WHERE id=? AND status='queued'""",
-                (now, int(job_id)),
+                       last_delivery_at=?, message=?
+                   WHERE id=? AND status='queued'""",
+                (now, str(reason or "")[:_MAX_MESSAGE_LEN], int(job_id)),
             )
             row = db.execute(
                 "SELECT delivery_attempts FROM dispatch_jobs WHERE id=?", (int(job_id),)
@@ -380,6 +389,18 @@ class DispatchStore:
                 ),
             )
             return cur.rowcount > 0
+
+    def record_delivery_message(self, job_id: int, message: str) -> None:
+        """Set/clear the delivery-failure hint on a queued job (2026-11-17).
+
+        The sweeper writes a human-readable reason when a push fails so the
+        panel queue view shows why the job is sitting in queued; a successful
+        push clears any stale hint. Never touches status/counters."""
+        with self.connect() as db:
+            db.execute(
+                "UPDATE dispatch_jobs SET message=? WHERE id=? AND status='queued'",
+                (str(message or "")[:_MAX_MESSAGE_LEN], int(job_id)),
+            )
 
     def reap_stale_running(self, max_age_s: int = DEFAULT_STALE_RUNNING_S) -> list[int]:
         """Fail running jobs whose node never reported back in time (crash/sleep)."""
@@ -706,28 +727,44 @@ class DeliveryWorker:
         for job in self.store.queued_jobs(backoff=self.backoff):
             node = self.store.node_record(job["node"])
             if not node:
-                self.store.increment_delivery_attempt(job["id"], self.max_attempts)
+                self.store.increment_delivery_attempt(
+                    job["id"], self.max_attempts,
+                    reason=f"node {job['node']!r} not registered",
+                )
                 continue
             if not self.store.mark_delivered(job["id"]):
                 # Already terminal (node callback won the race) — nothing to do.
                 continue
             try:
-                ok = bool(self._deliver_fn(job, node, self.deliver_timeout_s))
-            except Exception:
-                ok = False
+                outcome = self._deliver_fn(job, node, self.deliver_timeout_s)
+                ok, reason = outcome if isinstance(outcome, tuple) else (bool(outcome), "")
+            except Exception as exc:
+                ok, reason = False, f"deliver_fn crash ({type(exc).__name__}: {exc})"
             if ok:
                 pushed += 1
+                # The failure hint was already cleared by mark_delivered's CAS.
             else:
                 # Push failed: return to the queue unless the node already
-                # reported a terminal state in the meantime.
+                # reported a terminal state in the meantime. Surface the reason
+                # on the job row so the panel queue view shows why it is stuck
+                # instead of a silent delivery_attempts counter (2026-11-17).
                 self.store.revert_delivery(job["id"])
-                self.store.increment_delivery_attempt(job["id"], self.max_attempts)
+                self.store.increment_delivery_attempt(
+                    job["id"], self.max_attempts, reason=reason or "delivery failed",
+                )
         return pushed
 
-    def _deliver_http(self, job: dict, node: dict, timeout_s: float) -> bool:
+    def _deliver_http(self, job: dict, node: dict, timeout_s: float) -> tuple[bool, str]:
+        """Push the job to the node agent. Returns (accepted, failure_reason).
+
+        failure_reason is '' on success and a short human-readable hint on
+        failure, written into the job row so the panel's queue view can show
+        WHY a job keeps sitting in queued (2026-11-17: a tunnel outage used to
+        leave jobs silently accumulating delivery_attempts with an empty
+        message)."""
         base_url = str(node.get("base_url") or "").rstrip("/")
         if not base_url:
-            return False
+            return False, "node has no base_url configured"
         payload = {
             "job_id": int(job["id"]),
             "kind": job["kind"],
@@ -747,16 +784,21 @@ class DeliveryWorker:
         )
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                return resp.status in (200, 202)
+                if resp.status in (200, 202):
+                    return True, ""
+                return False, f"node accepted-with-status {resp.status}"
         except urllib.error.HTTPError as exc:
             # 409 busy (morning batch running etc.) → keep queued for retry.
             try:
                 exc.read()
             except Exception:
                 pass
-            return False
-        except Exception:
-            return False
+            return False, f"node busy/rejected (HTTP {exc.code})"
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", None) or exc
+            return False, f"unreachable via {base_url} ({type(reason).__name__}: {reason})"
+        except Exception as exc:
+            return False, f"delivery error ({type(exc).__name__}: {exc})"
 
 
 def _env_float(name: str, default: float) -> float:

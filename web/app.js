@@ -658,6 +658,7 @@ async function load() {
     state = data;
     serverOnline = true;
     applyOptimisticToggles();
+    applyOptimisticDeletes();
     updateServerStatus("online", "API 正常", ping);
     render();
   } catch (error) {
@@ -900,21 +901,37 @@ function openSiteDetailDrawer(siteName) {
         if (res.queued && res.mode === "remote") {
           // Dispatch mode: the node that owns the authoritative DB performs
           // the cascade delete (tasks + keychain + obsidian) and syncs back.
-          showToast(`已发布删除指令至节点 ${res.node || "mac"}（作业 #${res.job_id}），正在等待执行...`, "info");
-          await load();
-          const settled = await trackDispatchJob(res.job_id, 20000);
-          if (settled && settled.status === "done") {
-            showToast(`站点「${task.name}」已从节点 ${res.node || "mac"} 彻底删除`, "success");
-          } else if (settled) {
-            showToast(`节点删除失败（作业 #${res.job_id}）：${settled.message || settled.status}`, "error");
-            if (delBtn) {
-              delBtn.disabled = false;
-              delBtn.innerHTML = origHtml;
-            }
-          } else {
-            showToast(`作业 #${res.job_id} 仍在执行，站点即将消失于列表。`, "info");
-          }
+          // Interaction mirrors manual completion: the card disappears the
+          // moment the command is accepted (optimistic delete overlay), then
+          // job done + replica echo confirm it. Job failure reverts the card.
+          optimisticDeleteTask(task.name);
           closeSiteDrawer();
+          showToast(`已发布删除指令至节点 ${res.node || "mac"}（作业 #${res.job_id}），正在等待执行回显...`, "info");
+          try {
+            await load();
+            const settled = await trackDispatchJob(res.job_id, 20000);
+            if (settled && settled.status === "done") {
+              // Job done ≠ card gone: the node still has to scp-sync the
+              // replica back. The optimistic overlay already hides the card,
+              // so wait for the replica echo (or a grace window) before
+              // reporting success and clearing the overlay for good.
+              const gone = await waitForSiteGone(task.name, 45000);
+              if (gone) {
+                showToast(`站点「${task.name}」已从节点 ${res.node || "mac"} 彻底删除`, "success");
+              } else {
+                showToast(`节点已删除「${task.name}」，副本同步稍后自动完成。`, "info");
+              }
+            } else if (settled) {
+              clearOptimisticDelete(task.name);
+              showToast(`节点删除失败（作业 #${res.job_id}）：${settled.message || settled.status}`, "error");
+              await load();
+            } else {
+              showToast(`作业 #${res.job_id} 仍在执行，站点即将消失于列表。`, "info");
+            }
+          } finally {
+            // Terminal or timed out: let the authoritative replica state show.
+            clearOptimisticDelete(task.name);
+          }
           await load();
           return;
         }
@@ -2734,6 +2751,23 @@ function getTodayString() {
 // node executes and syncs its DB back to the panel. Fast jobs (manual
 // completion, config writes) finish in ~1s, so the first poll fires after
 // 400ms and the interval backs off to the 2s idle cadence.
+// Poll /api/state until the named site disappears from the unified task
+// list (replica sync echo) or the deadline passes. Returns true when gone.
+async function waitForSiteGone(siteName, timeoutMs = 45000) {
+  const deadline = Date.now() + timeoutMs;
+  let delayMs = 1500;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    delayMs = Math.min(delayMs * 2, 4000);
+    try {
+      await load();
+      const stillThere = (state.tasks || []).some((t) => t.name === siteName);
+      if (!stillThere) return true;
+    } catch {}
+  }
+  return false;
+}
+
 async function trackDispatchJob(jobId, timeoutMs = 20000) {
   const deadline = Date.now() + timeoutMs;
   let delayMs = 400;
@@ -2757,6 +2791,27 @@ async function trackDispatchJob(jobId, timeoutMs = 20000) {
 // every freshly fetched state inside load(), until the dispatch job
 // settles and the overlay is cleared.
 const optimisticManualToggles = new Map(); // siteName -> {done, until}
+
+// Optimistic delete overlay: the site is hidden from the task list the
+// moment the delete command is accepted, mirroring the manual-completion
+// optimistic flip. If the node job fails, the entry is removed from the
+// overlay so the replica card reappears (same revert contract).
+const optimisticDeletedSites = new Set();
+
+function applyOptimisticDeletes() {
+  if (!optimisticDeletedSites.size) return;
+  state.tasks = (state.tasks || []).filter((t) => !optimisticDeletedSites.has(t.name));
+}
+
+function optimisticDeleteTask(siteName, ttlMs = 60000) {
+  optimisticDeletedSites.add(siteName);
+  applyOptimisticDeletes();
+  render();
+}
+
+function clearOptimisticDelete(siteName) {
+  optimisticDeletedSites.delete(siteName);
+}
 
 function applyOptimisticToggles() {
   const now = Date.now();

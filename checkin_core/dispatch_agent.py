@@ -604,7 +604,9 @@ class DispatchAgent:
         from checkin_core.store import store_from_env
 
         site = str(body.get("payload", {}).get("site") or "").strip()
-        ignore_missing = bool(body.get("payload", {}).get("ignore_missing", False))
+        # Idempotent by default (mirrors web handler): stale replica echo makes
+        # users re-click delete; a missing site row must not fail the job.
+        ignore_missing = bool(body.get("payload", {}).get("ignore_missing", True))
         if not site:
             return "failed", 2, "kind=delete_site requires payload.site"
         _log(f"delete site: name={site} ignore_missing={ignore_missing}")

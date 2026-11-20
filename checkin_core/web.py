@@ -861,6 +861,14 @@ class CheckinWebApp:
                                 if len(jobs) == 1:
                                     payload["job_id"] = jobs[0]["job_id"]
                                     payload["node"] = jobs[0]["node"]
+                                # 2026-11-17: this branch was the only enqueue
+                                # path that never nudged the delivery sweeper,
+                                # so a fresh "run all" job waited up to a full
+                                # sweep interval (30s) — and with the node
+                                # tunnel down it just sat queued with no
+                                # feedback. Wake immediately like every other
+                                # enqueue site does.
+                                app._wake_delivery()
                                 self.send_json(payload, HTTPStatus.ACCEPTED)
                                 return
                             # Multi-node routing: group the requested sites by
@@ -1046,7 +1054,11 @@ class CheckinWebApp:
                         name = _clean_site_name(body.get("name"))
                         if not name:
                             raise ValueError("name required")
-                        ignore_missing = bool(body.get("ignore_missing", False))
+                        # Default idempotent: a double-click while the replica
+                        # echo lags must not surface "site not found" as a
+                        # failure — the site was already deleted (job #189
+                        # incident, 2026-11-15).
+                        ignore_missing = bool(body.get("ignore_missing", True))
                         if app.dispatch_mode == "remote":
                             # Deletion must run where the authoritative DB and
                             # the credentials backend (keychain) live, then the
