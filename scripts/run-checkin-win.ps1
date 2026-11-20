@@ -29,6 +29,35 @@ Write-Host "Starting Windows daily-checkin runner..." -ForegroundColor Cyan
 python @argsList
 $rc = $LASTEXITCODE
 
+# SPA slow-render transient fallback (2026-11-20: relayfor/apikey.casa-2 failed
+# in-budget then succeeded 10-20s later on manual rerun). On rc=1 wait 120s and
+# retry only the #auto-fail-tagged rows once. Guards: skip when --only was given
+# (runner's retry branch outranks --only, a targeted run must not fan out); skip
+# when zero tagged rows (a no-op retry exits 0 and would mask the real failure).
+if ($rc -eq 1) {
+    $probeRc = 5
+    if (-not $Only) {
+        & "E:\code\conda\python.exe" "E:\project\daily-checkin\scripts\count-autofail-tags.py" 2>$null | Out-Null
+        $probeRc = $LASTEXITCODE
+    }
+    if ($Only) {
+        Write-Host "--only targeted run: skip auto-retry pass" -ForegroundColor Yellow
+    }
+    elseif ($probeRc -eq 0) {
+        # probe exits 0 only when >=1 tagged row exists (prints count on stdout)
+        Write-Host "batch had FAILures; scheduling --retry-auto-fail second pass in 120s..." -ForegroundColor Yellow
+        Start-Sleep -Seconds 120
+        $argsList = @("stealth_checkin_runner.py", "--cdp", "9222", "--retry-auto-fail")
+        python @argsList
+        $retryRc = $LASTEXITCODE
+        Write-Host "second pass exit=$retryRc"
+        if ($retryRc -eq 0) { $rc = 0 }
+    }
+    else {
+        Write-Host "no #auto-fail tagged rows; skip auto-retry pass (first-pass rc=1 stands)" -ForegroundColor Yellow
+    }
+}
+
 # 2026-11-06 多节点: 晨批结束后把本节点权威库原子同步到面板副本（保鲜），
 # 使 win 站点的任务状态在 check.mangoqwq.com 统一清单中可见。失败不致命。
 $env:DAILY_CHECKIN_SYNC_SSH_ALIAS = "pxed-direct"

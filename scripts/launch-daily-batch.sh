@@ -41,6 +41,32 @@ cd "$ROOT" || { echo "FATAL: cannot cd $ROOT" >&2; exit 2; }
 "$ROOT/.venv/bin/python" "$ROOT/scripts/daily-checkin-cron.py" --source cron "$@"
 EXIT_CODE=$?
 
+# SPA 慢渲染瞬态兜底 (2026-11-20 win 实证: relayfor/apikey.casa 单次尝试预算内
+# 不收敛, 10~20s 后重跑立即成)。晨批 rc=1 (存在 FAIL) 时延迟后用 --retry-auto-fail
+# 只补跑标注了 #auto-fail 的失败行, 一次, 不递归。rc=2/3/4 是 infra/preflight/锁
+# 冲突, 补跑无意义, 直接放行。
+# 兜底条件: ①本次调用未带 --only (retry 分支在 runner 里优先于 only, 带 --only
+# 的定向跑兜底会越权重试全站); ②今日确有 #auto-fail 标注行 (0 行补跑是 no-op
+# 返回 0, 若翻绿会掩盖首跑真实失败 — 假绿)。
+if [[ "$EXIT_CODE" -eq 1 ]]; then
+  if [[ " $* " == *" --only "* ]]; then
+    echo "--only targeted run: skip auto-retry pass"
+  elif "$ROOT/.venv/bin/python" "$ROOT/scripts/count-autofail-tags.py" > /tmp/autofail-count.$$ 2>/dev/null && [[ "$(cat /tmp/autofail-count.$$)" -gt 0 ]]; then
+    echo "batch had FAILures; scheduling --retry-auto-fail second pass in 120s..."
+    sleep 120
+    "$ROOT/.venv/bin/python" "$ROOT/scripts/daily-checkin-cron.py" --source cron --retry-auto-fail "$@"
+    RETRY_EXIT=$?
+    echo "second pass exit=$RETRY_EXIT"
+    # 业务结论以补跑后为准 (补跑全绿则视为成功); infra 错误不掩盖首次 rc=1。
+    if [[ "$RETRY_EXIT" -eq 0 ]]; then
+      EXIT_CODE=0
+    fi
+  else
+    echo "no #auto-fail tagged rows; skip auto-retry pass (first-pass rc=1 stands)"
+  fi
+  rm -f /tmp/autofail-count.$$
+fi
+
 # 自动将最新打卡账本与状态增量同步至 pxed 生产 Web 看板（原子 mv，防撕裂读）
 if [[ -f "${DAILY_CHECKIN_DB:-}" ]]; then
   "$ROOT/scripts/sync-db-to-pxed.sh" || true
