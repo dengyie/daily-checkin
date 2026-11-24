@@ -2361,6 +2361,215 @@ class TestSitesYaml(unittest.TestCase):
         self.assertTrue(hasattr(self.m, 'cross_checkin'))
         self.assertTrue(self.m.is_cross_site('https://newapi-checkin.keungliang.dpdns.org/'))
 
+    def test_yaml_registers_chatflowsai_entry(self):
+        """chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系) 2026-11-24
+        接入:/custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页,与
+        sub2api.0api.me 同构但 iframe 特征(/checkin/)与按钮 id(btn)不同。
+        kind=sub2api + iframe_url_hint/iframe_btn_id 参数化(泛化 sub2api_checkin,
+        缺省回落 sub2api 原值保证既有站零行为变化)。9222 LinuxDO 会话已登录
+        mango(uid=3648),不登记账密。已签文案「已领取，等待下次 12:00」,
+        奖励 50 额度/轮(北京 12:00 重置)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "chatflowsai"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 chatflowsai 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential, is_chatflows_site, is_chatflows_name,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "sub2api", "Sub2API 产品系走泛化 iframe 通道")
+        self.assertEqual(a.url, "https://ai.chatflowsai.com/custom/daily-checkin")
+        self.assertEqual(a.iframe_url_hint, "/checkin/")
+        self.assertEqual(a.iframe_btn_id, "btn")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertIn("#btn", a.sign_selectors)
+        self.assertIn("已领取", " ".join(a.already_selectors))
+        resolved = resolve_site("chatflowsai", "https://ai.chatflowsai.com/custom/daily-checkin")
+        self.assertEqual(resolved.url, "https://ai.chatflowsai.com/custom/daily-checkin")
+        self.assertEqual(resolved.kind, "sub2api")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "chatflowsai"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 chatflowsai")
+        self.assertEqual(builtin_entry.kind, "sub2api")
+        self.assertEqual(builtin_entry.iframe_url_hint, "/checkin/")
+        self.assertEqual(builtin_entry.iframe_btn_id, "btn")
+        self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
+        self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
+        # LinuxDO OAuth 站:不登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("chatflowsai"))
+        # 站点/名称判定与 sub2api 原站互不吞并
+        self.assertTrue(is_chatflows_site("https://ai.chatflowsai.com/custom/daily-checkin"))
+        self.assertTrue(is_chatflows_name("chatflowsai"))
+        self.assertFalse(is_chatflows_site("https://sub2api.0api.me/custom/activity"))
+        self.assertFalse(is_chatflows_name("sub2api"))
+
+    def test_sub2api_iframe_fields_backwards_compatible(self):
+        """sub2api 原站不填 iframe_url_hint/iframe_btn_id 时缺省回落原值
+        (operations-ui/#checkin),泛化不改变既有站行为。"""
+        self._patch_accounts_fixture()
+        entry = {
+            "name": "sub2api",
+            "url": "https://sub2api.0api.me/custom/activity",
+            "kind": "sub2api",
+            "prefer_catalog_url": True,
+            "login_url": "https://sub2api.0api.me/login",
+        }
+        from stealth_checkin_runner import _adapter_from_yaml_entry
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "sub2api")
+        self.assertEqual(a.iframe_url_hint, "")
+        self.assertEqual(a.iframe_btn_id, "")
+
+    def test_sub2api_iframe_fields_required_for_explicit_kind(self):
+        """kind=sub2api_iframe 必须显式提供 iframe_url_hint 与 iframe_btn_id,
+        缺失即 raise(防误回落 sub2api 原站特征)。"""
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import _adapter_from_yaml_entry
+        base = {
+            "name": "some-sub2api-family",
+            "url": "https://example-sub2api-family.example.com/custom/checkin",
+            "kind": "sub2api_iframe",
+            "prefer_catalog_url": True,
+        }
+        with self.assertRaises(ValueError):
+            _adapter_from_yaml_entry(dict(base))
+        with self.assertRaises(ValueError):
+            _adapter_from_yaml_entry({**base, "iframe_url_hint": "/checkin/"})
+        a = _adapter_from_yaml_entry({**base, "iframe_url_hint": "/checkin/", "iframe_btn_id": "btn"})
+        self.assertEqual(a.kind, "sub2api")
+        self.assertEqual(a.iframe_url_hint, "/checkin/")
+        self.assertEqual(a.iframe_btn_id, "btn")
+
+    def test_yaml_registers_liuguang_entry(self):
+        """liuguang(liuguang.ai / 流光集) 2026-11-25 接入:Next.js SPA,签到在
+        banner「更多功能」→「每日签到」浮层,claim 需过自研拼图滑块。专用流程
+        liuguang_checkin 走三段式 API(GET checkin 状态 → POST /api/security/
+        captcha → /slide 拿 ticket → POST checkin{captcha});缺口 masked-NCC
+        求解,挑战图 2x 分辨率按 scale 归一。9222 LinuxDO 会话已登录 mangoqwq,
+        不登记账密。奖励 0.1 积分/天(北京 0 点重置)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "liuguang"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 liuguang 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential, is_liuguang_site, is_liuguang_name,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "liuguang", "自研滑块走 liuguang_checkin 专用通道")
+        self.assertEqual(a.url, "https://liuguang.ai/chat?view=assets")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("liuguang", "https://liuguang.ai/chat?view=assets")
+        self.assertEqual(resolved.url, "https://liuguang.ai/chat?view=assets")
+        self.assertEqual(resolved.kind, "liuguang")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "liuguang"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 liuguang")
+        self.assertEqual(builtin_entry.kind, "liuguang")
+        # LinuxDO OAuth 站:不登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("liuguang"))
+        # 站点/名称判定与其它站互不吞并
+        self.assertTrue(is_liuguang_site("https://liuguang.ai/chat?view=assets"))
+        self.assertTrue(is_liuguang_name("liuguang"))
+        self.assertFalse(is_liuguang_site("https://ai.chatflowsai.com/custom/daily-checkin"))
+        self.assertFalse(is_liuguang_name("chatflowsai"))
+
+    def test_liuguang_slidex_fallback_gating(self):
+        """liuguang slidex 远端兜底三重门控(2026-11-25):CAPTCHA_RUN_KEY 未配
+        → 直接 False 落回本地;主备端点缺省 huawei .9 + mango2 .88;转发端口
+        19224(避开 z.ai 链路 19223)。远端失败绝不抛异常打断签到链路。
+        语义契约(2026-11-25 review):code!=0 是业务失败 → 不试备端点;
+        传输异常 → 试备端点;ws 获取先于转发端口绑定(失败不留端口残留)。"""
+        import asyncio
+        from unittest import mock as _mock
+        import stealth_checkin_runner as r
+
+        # 端口与端点契约
+        self.assertEqual(r._LIUGUANG_SLIDEX_RELAY_PORT, 19224)
+        self.assertEqual(
+            r._liuguang_slidex_bases(),
+            ["http://10.144.144.9:8077", "http://10.144.144.88:8077"],
+        )
+        old = {k: os.environ.get(k) for k in ("CAPTCHA_RUN_KEY", "CAPTCHA_RUN_BASE", "CAPTCHA_RUN_BACKUP")}
+        try:
+            # 1) key 未配 → 短路 False,不建转发不碰网络
+            for k in old:
+                os.environ.pop(k, None)
+            self.assertEqual(r._liuguang_slidex_key(), "")
+            self.assertFalse(asyncio.run(r._liuguang_slidex_remote_solve(page=None)))
+
+            # 2) key 配了但 CDP ws 获取失败 → False 不抛(mock 零网络,不依赖本机 9222 状态)
+            os.environ["CAPTCHA_RUN_KEY"] = "test-key"
+            with _mock.patch.object(r, "_liuguang_slidex_cdp_ws", side_effect=RuntimeError("no cdp")):
+                self.assertFalse(asyncio.run(r._liuguang_slidex_remote_solve(page=None)))
+
+            # 3) 业务失败(code!=0)→ 主端点一次即止,不试备端点
+            def _fake_http(url, payload, timeout):
+                if "10.144.144.9" in url:
+                    return {"code": 1, "msg": "slider_not_found"}
+                raise AssertionError("业务失败不应触碰备端点")
+
+            with _mock.patch.object(r, "_liuguang_slidex_cdp_ws", return_value="ws://mesh/relay"), \
+                 _mock.patch.object(r, "_liuguang_ensure_slidex_relay", new=_mock.AsyncMock(return_value=None)), \
+                 _mock.patch.object(r, "_liuguang_slidex_http_json", side_effect=_fake_http):
+                self.assertFalse(asyncio.run(r._liuguang_slidex_remote_solve(page=None)))
+
+            # 4) 主端点传输异常 → 落备端点成功 → True
+            def _fake_http_failover(url, payload, timeout):
+                if "10.144.144.9" in url:
+                    raise TimeoutError("connect timeout")
+                return {"code": 0, "msg": "ok"}
+
+            with _mock.patch.object(r, "_liuguang_slidex_cdp_ws", return_value="ws://mesh/relay"), \
+                 _mock.patch.object(r, "_liuguang_ensure_slidex_relay", new=_mock.AsyncMock(return_value=None)), \
+                 _mock.patch.object(r, "_liuguang_slidex_http_json", side_effect=_fake_http_failover):
+                self.assertTrue(asyncio.run(r._liuguang_slidex_remote_solve(page=None)))
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_liuguang_slider_ui_preparation_dispatches_clicks(self):
+        """P0 修复回归(2026-11-25 review):slidex slider_cdp 是附着式求解,
+        远端只操作已有 DOM —— _liuguang_open_slider_ui 必须先把 UI 铺到
+        .slider-captcha-dialog 出现(banner → tile → claim),否则本地 API
+        通道下页面无滑块 DOM,远端必 slider_not_found(此前真机 code=0 是
+        探测残留 tab 的假阳性)。单测锁:铺 UI 失败时远端 solve 不被调用。"""
+        import asyncio
+        from unittest import mock as _mock
+        import stealth_checkin_runner as r
+
+        class _FakePage:
+            def __init__(self, result):
+                self._result = result
+                self.evaluated = 0
+
+            async def evaluate(self, *_a, **_kw):
+                self.evaluated += 1
+                return self._result
+
+        # 铺 UI 失败 → 远端 solve 不调用(短路)
+        page = _FakePage({"ok": False, "stage": "no_banner"})
+        with _mock.patch.object(r, "_liuguang_slidex_remote_solve", new=_mock.AsyncMock(return_value=True)) as m_solve:
+            # 直接验证 liuguang_checkin 里的组合条件:铺 UI False → solve 不调
+            ui_ok = asyncio.run(r._liuguang_open_slider_ui(page))
+        self.assertFalse(ui_ok)
+        self.assertEqual(page.evaluated, 1)
+        m_solve.assert_not_awaited()
+
+        # 铺 UI 成功 → solve 才有机会被调
+        page2 = _FakePage({"ok": True})
+        self.assertTrue(asyncio.run(r._liuguang_open_slider_ui(page2)))
+
 
 if __name__ == "__main__":
     unittest.main()

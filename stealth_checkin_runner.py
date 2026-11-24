@@ -609,6 +609,14 @@ class SiteAdapter:
     # 需要每次都强制重登录的站(xmiaom)必须留出两轮 SSO 的预算, 否则第一次
     # 超时后的重试会被站点级计时器直接砍断。
     site_timeout_s: float = 0.0
+    # sub2api 系 iframe 签到参数化(2026-11-24 chatflowsai 接入):Sub2API 产品系
+    # 站点(ai.chatflowsai.com 等)与 sub2api.0api.me 同构——主页面 iframe 内嵌
+    # 签到页,但 iframe URL 特征与按钮 id 不同。缺省回落 sub2api 原值,保证
+    # 既有站零行为变化。
+    # iframe URL 的子串匹配特征(sub2api: "operations-ui"; chatflowsai: "/checkin/")。
+    iframe_url_hint: str = ""
+    # iframe 内签到按钮的 CSS id(sub2api: "checkin"; chatflowsai: "btn")。
+    iframe_btn_id: str = ""
 
 
 def _A(
@@ -673,6 +681,8 @@ def _B(
     kind: AdapterKind = "browser",
     login_url: str = "",
     site_timeout_s: float = 0.0,
+    iframe_url_hint: str = "",
+    iframe_btn_id: str = "",
     ) -> SiteAdapter:
     return SiteAdapter(
         name=name,
@@ -702,6 +712,8 @@ def _B(
         trust_cta_has_text=trust_cta_has_text,
         login_url=login_url,
         site_timeout_s=site_timeout_s,
+        iframe_url_hint=iframe_url_hint,
+        iframe_btn_id=iframe_btn_id,
     )
 
 
@@ -1292,6 +1304,19 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ready_rounds=30,
         kind="pmcat",
     ),
+    # liuguang (liuguang.ai, 流光集): Next.js SPA, 签到藏在 banner「更多功能」→
+    # 「每日签到」浮层, claim 需过自研拼图滑块。liuguang_checkin 走
+    # GET /api/account/checkin → POST /api/security/captcha(+ /slide) → POST checkin。
+    _B(
+        "liuguang",
+        "https://liuguang.ai/chat?view=assets",
+        signs=['button:has-text("签到领取")'],
+        already=['text=今日已签到', 'text=签到成功'],
+        ready_rounds=15,
+        prefer_catalog_url=True,
+        login_url="https://liuguang.ai/login",
+        kind="liuguang",
+    ),
     # 47 wraps the real check-in in an iframe at /47/checkin/; the wrapper page
     # (/custom/daily-checkin) only renders the sidebar nav, so _B must target the
     # iframe URL directly to see the real 立即签到 button + 今日已签到 confirm.
@@ -1752,6 +1777,29 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # arcane(ai.arcane-cloud.cn)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.51),
     # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
     _N("arcane", "https://ai.arcane-cloud.cn/profile", prefer_catalog_url=True),
+    # xuehua(api.209422.xyz / 雪花公益)—— 2026-11-23 接入。标准 New API(v1.0.0-rc.51,
+    # checkin_enabled=true, turnstile_check=true 仅登录侧),9222 已登录 mangoqwq,
+    # 签到入口 /profile。通用 newapi_profile 通道。
+    _N("xuehua", "https://api.209422.xyz/profile", prefer_catalog_url=True),
+    # xuehua-2(雪花公益·第二账号,仅 Windows)—— 2026-11-23 接入。双账号后缀先例,
+    # dispatch site_nodes 指派 win,Mac 不登记任务行避免双跑。通用 newapi_profile。
+    _N("xuehua-2", "https://api.209422.xyz/profile", prefer_catalog_url=True),
+    # chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系)—— 2026-11-24 接入。
+    # /custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页(带 user_id+JWT token),
+    # 与 sub2api.0api.me 同构但 iframe 特征与按钮 id 不同:泛化 sub2api_checkin,
+    # iframe_url_hint=/checkin/ + iframe_btn_id=btn。9222 已登录 mango(uid=3648),
+    # LinuxDO OAuth 登录,不登记账密。已签文案「已领取，等待下次 12:00」,
+    # 奖励 50 额度/轮(北京 12:00 重置,非零点)。
+    _B(
+        "chatflowsai",
+        "https://ai.chatflowsai.com/custom/daily-checkin",
+        signs=['#btn', 'button:has-text("签到领取")'],
+        already=['text=已领取', 'text=本轮已签到', 'text=今天已经签到过了', 'text=签到成功'],
+        prefer_catalog_url=True,
+        iframe_url_hint="/checkin/",
+        iframe_btn_id="btn",
+        kind="sub2api",
+    ),
     # teleapi-pool(ai01.teleapi.top/ipcheck/pool)—— 2026-11-16 接入。单独三方
     # 页面(蹬蹬堂订阅共享池·虾蹬验真,非 New API),LinuxDO 登录,不登记账密。
     # 签到按键「签到 +5 虾仁」,按用户要求仅匹配该按钮点击,不测真机签到。
@@ -1885,6 +1933,8 @@ def _adapter_from_yaml_entry(
             except (TypeError, ValueError):
                 site_timeout = base.site_timeout_s
             login_url = entry.get("login_url", base.login_url)
+            iframe_url_hint = entry.get("iframe_url_hint", base.iframe_url_hint)
+            iframe_btn_id = entry.get("iframe_btn_id", base.iframe_btn_id)
             return replace(
                 base,
                 name=name,
@@ -1896,6 +1946,8 @@ def _adapter_from_yaml_entry(
                 ready_rounds=rr,
                 site_timeout_s=site_timeout,
                 login_url=login_url,
+                iframe_url_hint=str(iframe_url_hint or ""),
+                iframe_btn_id=str(iframe_btn_id or ""),
             )
         # inherit was declared but the base could not be resolved: never fall
         # through to the url branch below (it would raise a bare KeyError for
@@ -2095,6 +2147,8 @@ def _adapter_from_yaml_entry(
     if kind == "sub2api":
         # sub2api.0api.me 专属 sub2api_checkin 流程:进入 /custom/activity
         # 定位 operations-ui iframe 并点击 #checkin 立即签到。
+        # 2026-11-24 泛化:iframe_url_hint/iframe_btn_id 支持 chatflowsai 同构站
+        # (缺省回落 sub2api 原值,既有站零行为变化)。
         return _B(
             name, url,
             signs=list(signs) if signs is not None else None,
@@ -2102,6 +2156,28 @@ def _adapter_from_yaml_entry(
             ready_rounds=rr,
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             login_url=str(entry.get("login_url", "") or ""),
+            kind="sub2api",
+            iframe_url_hint=str(entry.get("iframe_url_hint", "") or ""),
+            iframe_btn_id=str(entry.get("iframe_btn_id", "") or ""),
+        )
+    if kind == "sub2api_iframe":
+        # Sub2API 产品系 iframe 签到(chatflowsai 2026-11-24):入口页主框 iframe
+        # 内嵌签到页,iframe URL 特征与按钮 id 由 yaml 指定(必填,防误回落到
+        # sub2api 原站特征)。与 sub2api 共用 sub2api_checkin 参数化流程。
+        hint = str(entry.get("iframe_url_hint", "") or "")
+        btn = str(entry.get("iframe_btn_id", "") or "")
+        if not hint or not btn:
+            raise ValueError(
+                f"site {name!r}: kind=sub2api_iframe requires iframe_url_hint and iframe_btn_id"
+            )
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            iframe_url_hint=hint,
+            iframe_btn_id=btn,
             kind="sub2api",
         )
     if kind == "nailao":
@@ -2241,6 +2317,19 @@ def _adapter_from_yaml_entry(
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             login_url=str(entry.get("login_url", "") or "https://plan.pmcat.top/#/"),
             kind="pmcat",
+        )
+    if kind == "liuguang":
+        # liuguang.ai(流光集)自研拼图滑块签到:liuguang_checkin 走
+        # GET /api/account/checkin → POST /api/security/captcha(+ /slide) →
+        # POST /api/account/checkin;缺口按 masked-NCC 求解,坐标按 2x 图缩放归一。
+        return _B(
+            name, url or "https://liuguang.ai/chat?view=assets",
+            signs=list(signs) if signs is not None else ['button:has-text("签到领取")'],
+            already=list(already) if already is not None else ['text=今日已签到', 'text=签到成功'],
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            login_url=str(entry.get("login_url", "") or "https://liuguang.ai/login"),
+            kind="liuguang",
         )
     # browser (default)
     return _B(
@@ -7416,12 +7505,18 @@ async def ultrarouter_checkin(page, adapter: SiteAdapter, browser=None) -> Check
 # ---- ultrarouter 专属常量与辅助 ----------------
 ULTRAROUTER_SITE_URL = "https://ultrarouter.org/"
 ULTRAROUTER_SIGNIN_URL = "https://ultrarouter.org/sign-in"
+# 2026-11-22 改版:签到从 /profile「立即签到」迁移到 /slot 幸运老虎机
+# (拉杆一次消耗 E1,每日 20 次,北京时间零点重置;20 次拉完即当日签满)。
+ULTRAROUTER_SLOT_URL = "https://ultrarouter.org/slot"
 # 2026-09-21 9222 实况:登录态 cookie 是 new_api_has_session(path=/),不是旧的
 # session,也不是 New API 通用的 new_api_refresh(path=/api/user/auth)。
 # 删错名字则登出无效,/sign-in 仍带登录态 → 无 LinuxDo CTA → NO_BUTTON。
 ULTRAROUTER_SESSION_COOKIE = "new_api_has_session"
 ULTRAROUTER_SESSION_COOKIE_PATH = "/"
 ULTRAROUTER_OAUTH_RETURN_S = 2.5
+
+# /slot 拉杆每日上限(站方 API max_spins_per_day=20,超限按钮消失并提示已用完)。
+ULTRAROUTER_SLOT_MAX_PULLS = 20
 
 ULTRAROUTER_SIGN_SELECTORS = [
     'button:has-text("立即签到")',
@@ -7438,6 +7533,12 @@ ULTRAROUTER_ALREADY_SELECTORS = [
     'text=今日已签到',
     'text=今天已签',
 ]
+# 2026-11-22 /slot 改版选择器:拉杆按钮与次数用尽终态。
+ULTRAROUTER_SLOT_PULL_SELECTORS = [
+    'button:has-text("拉杆")',
+]
+# 次数用尽文案(2026-11-22 实证:「今日 20 次已用完，北京时间零点后再来。」)
+ULTRAROUTER_SLOT_EXHAUSTED_MARKERS = ("次已用完", "明日再来", "零点后再来")
 ULTRAROUTER_DONE_INDICATORS = ("今日已签到", "今天已签", "签到成功", "已签到")
 
 
@@ -7455,66 +7556,74 @@ async def _ultrarouter_clear_session(page, browser) -> bool:
 
 
 async def _ultrarouter_signin_current(page, adapter) -> CheckinResult:
-    """对当前已登录 ultrarouter 账号在 /profile 执行签到(点立即签到 + 确认)。
+    """对当前已登录 ultrarouter 账号执行每日签到。
 
-    适用于进入 /profile 后:若已签文案存在 → ALREADY;否则点「立即签到」并
-    等「签到成功/今日已签到」确认。确认用 STRICT 死证据门(同 mzlone).
-    仿 llmroutes:登录不算签,登录后 /profile 还要点「立即签到」才落账。
+    2026-11-22 改版:签到入口从 /profile「立即签到」迁移到 /slot 幸运老虎机——
+    每日 20 次拉杆(单次消耗 E1,中奖即时到账),20 次拉完即当日签满,
+    次数用尽后拉杆按钮从 DOM 消失并显示「今日 20 次已用完，北京时间零点后再来。」。
+
+    流程:goto /slot → 等 SPA hydrate → 若已用完文案在 → ALREADY;
+    否则循环点「拉杆！」直到按钮消失/disabled 或点满 20 次。
+    未中奖弹层(「未中奖，再试一次！」)不影响下一轮点击,无需专门关闭。
     """
-    kind = adapter.kind or "ultrarouter"
-    try:
-        text0 = await page_text(page, 4000)
-    except Exception:
-        text0 = ""
-    has_done = any(ind in text0 for ind in ULTRAROUTER_DONE_INDICATORS)
-    has_cta = "立即签到" in text0
-    if has_done and not has_cta:
-        return confirmed_done_result("already checked in on /profile", adapter="ultrarouter")
+    kind = "ultrarouter"
+    pulls_done = 0
+    for attempt in range(ULTRAROUTER_SLOT_MAX_PULLS):
+        try:
+            text = await page_text(page, 4000)
+        except Exception:
+            text = ""
+        if any(m in text for m in ULTRAROUTER_SLOT_EXHAUSTED_MARKERS):
+            break
 
-    btn = await click_first_visible(page, ULTRAROUTER_SIGN_SELECTORS, timeout_each=1500)
-    if not btn:
-        _, btn2 = await wait_for_any_visible(page, ULTRAROUTER_SIGN_SELECTORS, 4.0)
-        if btn2:
-            try:
-                await page.click(btn2, timeout=2000)
-                btn = btn2
-            except Exception:
-                pass
-    if not btn:
-        if has_done:
-            return confirmed_done_result("already checked in on /profile", adapter="ultrarouter")
-        return fail_result("no_button", adapter="ultrarouter", stage="confirm")
-
-    await asyncio.sleep(2.5)
-    try:
-        after = await page_text(page, 4000)
-    except Exception:
-        after = ""
-    confirmed = any(ind in after for ind in ULTRAROUTER_DONE_INDICATORS) or (
-        "立即签到" not in after and is_valid_checkin_confirm(after)
-    )
-    if not confirmed:
-        for _ in range(3):
+        btn_sel = await click_first_visible(page, ULTRAROUTER_SLOT_PULL_SELECTORS, timeout_each=1500)
+        if not btn_sel:
+            _, sel2 = await wait_for_any_visible(page, ULTRAROUTER_SLOT_PULL_SELECTORS, 4.0)
+            if sel2:
+                try:
+                    await page.click(sel2, timeout=2500)
+                    btn_sel = sel2
+                except Exception:
+                    btn_sel = None
+        if not btn_sel:
+            # 按钮不在 DOM:要么已用完(文案稍后出现),要么页面异常。
             await asyncio.sleep(1.5)
             try:
-                after = await page_text(page, 4000)
+                late = await page_text(page, 4000)
             except Exception:
-                after = ""
-            if any(ind in after for ind in ULTRAROUTER_DONE_INDICATORS) or (
-                "立即签到" not in after and is_valid_checkin_confirm(after)
-            ):
-                confirmed = True
+                late = ""
+            if any(m in late for m in ULTRAROUTER_SLOT_EXHAUSTED_MARKERS):
                 break
-    if not confirmed:
+            if pulls_done > 0:
+                # 已拉过至少一次且按钮消失:视为签满(实证按钮用尽即消失)。
+                break
+            return fail_result(
+                "no_button", detail="ultrarouter /slot pull button not found",
+                adapter=kind, stage="confirm",
+            )
+        pulls_done += 1
+        # 拉杆动画 + 结果弹层落稳(实证 2.5s 内下次按钮态就绪)。
+        await asyncio.sleep(2.5)
+
+    if pulls_done == 0:
+        try:
+            text = await page_text(page, 4000)
+        except Exception:
+            text = ""
+        if any(m in text for m in ULTRAROUTER_SLOT_EXHAUSTED_MARKERS):
+            return confirmed_done_result(
+                "ultrarouter slot already exhausted (今日 20 次已用完)",
+                adapter=kind,
+            )
         return fail_result(
-            "no_confirm", detail=f"clicked {btn} but no done text",
-            adapter="ultrarouter", stage="confirm",
+            "no_confirm", detail="ultrarouter slot: no pull executed and no exhausted marker",
+            adapter=kind, stage="confirm",
         )
     return confirmed_done_result(
-        f"ultrarouter sign-in clicked ({btn}) confirm=yes",
-        adapter="ultrarouter",
+        f"ultrarouter slot pulled ×{pulls_done}",
+        adapter=kind,
         action=ActionEvidence(
-            kind="dom_click", target=btn,
+            kind="dom_click", target="button:has-text('拉杆')",
             attempted_at=datetime.now().isoformat(timespec="seconds"),
         ),
     )
@@ -7642,7 +7751,7 @@ def _ultrarouter_profile_account_page_text(txt: str) -> str:
 
 
 async def _ultrarouter_session_ready(page) -> bool:
-    """9222 已有 ultrarouter 登录态、可直接点签到(对齐其它 New API 站)。"""
+    """9222 已有 ultrarouter 登录态、可直接签到(2026-11-22:/slot 拉杆页或 /profile)。"""
     try:
         url = (await page_url(page) or "").lower()
         text = await page_text(page, 4000)
@@ -7653,6 +7762,9 @@ async def _ultrarouter_session_ready(page) -> bool:
     if looks_logged_out(text):
         return False
     if _ultrarouter_profile_account_page_text(text):
+        return True
+    # /slot 页:登录态直接渲染老虎机卡(拉杆按钮/赔付表/剩余次数)。
+    if "slot" in url and any(k in text for k in ("拉杆", "今日剩余次数", "赔付表")):
         return True
     if "立即签到" in text or any(ind in text for ind in ULTRAROUTER_DONE_INDICATORS):
         if any(k in text for k in ("用户 ID", "累计签到", "本月获得", "当前余额")):
@@ -7713,8 +7825,13 @@ async def _ultrarouter_wait_hydrated(page, timeout_s: float = 8.0) -> bool:
 
 
 async def _ultrarouter_goto_profile(page, adapter) -> bool:
+    """导航到 /slot(2026-11-22 改版后签到页;函数名保留,历史调用点不改)。
+
+    登录判定宽松:URL 在 /slot 或页面出现老虎机特征文案即可——
+    登录态下 /slot 直接渲染拉杆卡;未登录会被重定向,由 session_ready 兜底判定。
+    """
     try:
-        await page.goto(ULTRAROUTER_SITE_URL + "profile", wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+        await page.goto(ULTRAROUTER_SLOT_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
     except Exception:
         pass
     try:
@@ -7724,7 +7841,8 @@ async def _ultrarouter_goto_profile(page, adapter) -> bool:
     await wait_text_ready(page, 30, rnd)
     await _ultrarouter_wait_hydrated(page)
     try:
-        return "profile" in (await page_url(page)) or "签到" in (await page_text(page, 300))
+        url = await page_url(page) or ""
+        return "slot" in url or "拉杆" in (await page_text(page, 3000))
     except Exception:
         return False
 
@@ -9960,6 +10078,16 @@ def is_sub2api_name(name: str) -> bool:
     return "sub2api" in (name or "").lower()
 
 
+def is_chatflows_site(site_url: str) -> bool:
+    """chatflowsai (ai.chatflowsai.com, Sub2API 产品系) 站判定 — 2026-11-24 接入."""
+    return "chatflowsai.com" in (site_url or "").lower()
+
+
+def is_chatflows_name(name: str) -> bool:
+    """chatflowsai 站点名称判定."""
+    return "chatflows" in (name or "").lower()
+
+
 async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """sub2api (sub2api.0api.me) 专属签到流程.
 
@@ -9976,7 +10104,10 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     """
     kind = adapter.kind or "sub2api"
     site_url = adapter.url or "https://sub2api.0api.me/custom/activity"
-    print(f"  sub2api flow: {adapter.name}", flush=True)
+    # iframe 参数化(chatflowsai 同构站):缺省回落 sub2api.0api.me 原值。
+    iframe_hint = adapter.iframe_url_hint or "operations-ui"
+    btn_id = adapter.iframe_btn_id or "checkin"
+    print(f"  sub2api flow: {adapter.name} (iframe_hint={iframe_hint}, btn=#{btn_id})", flush=True)
 
     # 1. 确保登录态
     if get_account_credential(adapter.name):
@@ -10007,12 +10138,15 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     if cf:
         return fail_result("cloudflare", adapter=kind)
 
-    # 2. 定位 operations-ui iframe
+    # 2. 定位签到 iframe(特征参数化:sub2api=operations-ui, chatflowsai=/checkin/)
+    # deadline 40s:chatflowsai SPA 新 tab 冷启动水合实测 ~25-30s 才挂 iframe
+    # (2026-11-25 真机取证,15s 窗口必超时 no_frame);sub2api 原 iframe 快速
+    # 出现,不受影响。
     target_frame = None
-    deadline = time.monotonic() + 15.0
+    deadline = time.monotonic() + 40.0
     while time.monotonic() < deadline:
         for f in page.frames:
-            if "operations-ui" in (f.url or "").lower():
+            if iframe_hint in (f.url or "").lower():
                 target_frame = f
                 break
         if target_frame is not None:
@@ -10020,18 +10154,19 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
         await asyncio.sleep(0.5)
 
     if target_frame is None:
-        return fail_result("no_frame", detail="sub2api operations-ui iframe not found", adapter=kind, stage="action")
+        return fail_result("no_frame", detail=f"sub2api-family iframe ({iframe_hint}) not found", adapter=kind, stage="action")
 
-    # 等待 iframe 内 #checkin 元素就绪
-    btn = target_frame.locator("#checkin").first
-    badge = target_frame.locator("#checkin-badge").first
+    # 等待 iframe 内签到按钮元素就绪
+    btn = target_frame.locator(f"#{btn_id}").first
+    badge = target_frame.locator(f"#{btn_id}-badge").first
 
     try:
         await btn.wait_for(state="attached", timeout=10000)
     except Exception as e:
-        return fail_result("no_button", detail=f"#checkin button not attached: {e}", adapter=kind, stage="action")
+        return fail_result("no_button", detail=f"#{btn_id} button not attached: {e}", adapter=kind, stage="action")
 
-    # 3. 判定已签态 (幂等)
+    # 3. 判定已签态 (幂等)。chatflowsai 已签文案是「已领取，等待下次 12:00」
+    # (2026-11-24 真机取证),与 sub2api 的「今日已签到」共用 disabled 判定。
     btn_text = ""
     badge_text = ""
     try:
@@ -10040,8 +10175,13 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     except Exception:
         pass
 
-    if "今日已签" in badge_text or "今日已签到" in btn_text:
+    if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
         return confirmed_done_result(f"sub2api 已签到 (badge={badge_text}, btn={btn_text})", adapter=kind)
+    try:
+        if await btn.count() > 0 and not await btn.is_enabled() and ("已签" in btn_text or "已领取" in btn_text):
+            return confirmed_done_result(f"sub2api 已签到 (btn disabled: {btn_text})", adapter=kind)
+    except Exception:
+        pass
 
     if "未开放" in badge_text:
         return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
@@ -10049,14 +10189,14 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     # 4. 点击「立即签到」
     action = ActionEvidence(
         kind="dom_click",
-        target="iframe#checkin",
+        target=f"iframe#{btn_id}",
         attempted_at=datetime.now().isoformat(timespec="seconds"),
     )
-    print(f"  sub2api: clicking #checkin (current btn='{btn_text}', badge='{badge_text}')...", flush=True)
+    print(f"  sub2api: clicking #{btn_id} (current btn='{btn_text}', badge='{badge_text}')...", flush=True)
     try:
         await btn.click()
     except Exception as e:
-        return fail_result("click_failed", detail=f"click #checkin failed: {e}", adapter=kind, action=action, stage="action")
+        return fail_result("click_failed", detail=f"click #{btn_id} failed: {e}", adapter=kind, action=action, stage="action")
 
     # 5. 轮询确认签到回执 (15s)
     confirm_started = time.monotonic()
@@ -10081,11 +10221,11 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
             confirm_detail = toast_text[:120]
             break
 
-        # 检查 badge 与 button
+        # 检查 badge 与 button(sub2api:今日已签/今日已签到; chatflowsai:已领取)
         try:
             cur_badge = (await badge.inner_text(timeout=500) or "").strip() if await badge.count() > 0 else ""
             cur_btn = (await btn.inner_text(timeout=500) or "").strip()
-            if "今日已签" in cur_badge or "今日已签到" in cur_btn:
+            if "今日已签" in cur_badge or "今日已签到" in cur_btn or "已领取" in cur_btn:
                 confirmed = True
                 confirm_detail = f"badge={cur_badge}, btn={cur_btn}"
                 break
@@ -10093,7 +10233,7 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
             pass
 
     if not confirmed:
-        return fail_result("no_confirm", detail=f"clicked #checkin but no confirm (toast={toast_text})", adapter=kind, action=action, stage="confirm")
+        return fail_result("no_confirm", detail=f"clicked #{btn_id} but no confirm (toast={toast_text})", adapter=kind, action=action, stage="confirm")
 
     return confirmed_done_result(
         f"sub2api 签到成功 ({confirm_detail})",
@@ -10269,6 +10409,453 @@ async def nailao_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
             pre_state="DONE", post_state="DONE", transition="NONE", attribution="site",
         )
     return fail_result("no_grant", detail=f"nailao checkin api: {message}", adapter=kind, stage="confirm")
+
+
+def is_liuguang_site(site_url: str) -> bool:
+    """liuguang.ai (流光集) 站判定 — 2026-11-25 接入."""
+    return "liuguang.ai" in (site_url or "").lower()
+
+
+def is_liuguang_name(name: str) -> bool:
+    """liuguang 站点名称判定."""
+    return "liuguang" in (name or "").lower()
+
+
+_LIUGUANG_SLIDE_MAX_TRIES = 4
+
+
+# ---------------------------------------------------------------------------
+# slidex 打码站远端兜底（slider_cdp 类型，2026-11-25 liuguang 接入随车）
+#
+# liuguang_checkin 的本地 masked-NCC 求解器是主通道；站点改版（puzzle 形状/
+# 坐标系/校验协议变化）时本地会整批 captcha_failed,此时把页面交给自建打码站
+# 的 slider_cdp 附着模式求解（slidex ≥0.14.3,协议见知识库「slidex 打码站部署
+# 与运维」）。三重门控:CAPTCHA_RUN_KEY 未配 / 9222 不可达 / 打码站双端点都
+# 失败 → 一律落回本地通道,签到链路永不断。与 z.ai 注册链路
+# (~/.zfind/slider_remote.py)同款附着语义:附着页不归服务端,solve 结束只断
+# 连接,不动调用方页面。9222 Chrome 只绑回环,故进程内开 TCP 转发器把 mesh
+# 地址转进回环(端口取 19224,避开 z.ai 链路的 19223)。
+# ---------------------------------------------------------------------------
+
+_LIUGUANG_SLIDEX_RELAY_PORT = 19224
+_LIUGUANG_SLIDEX_MESH_IP = "10.144.144.100"
+_LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S = 190  # 站点硬预算 170s,留余量
+_liuguang_slidex_relay_server: "asyncio.AbstractServer | None" = None
+
+
+def _liuguang_slidex_key() -> str:
+    return os.environ.get("CAPTCHA_RUN_KEY", "").strip()
+
+
+def _liuguang_slidex_bases() -> list:
+    base = os.environ.get("CAPTCHA_RUN_BASE", "").strip() or "http://10.144.144.9:8077"
+    backup = os.environ.get("CAPTCHA_RUN_BACKUP", "").strip() or "http://10.144.144.88:8077"
+    return [base, backup]
+
+
+async def _liuguang_ensure_slidex_relay():
+    """mesh 侧 19224 → 回环 9222 的 TCP 转发(进程内,runner 退出即收)。"""
+    global _liuguang_slidex_relay_server
+    if _liuguang_slidex_relay_server is not None:
+        return
+
+    async def _pipe(r, w):
+        try:
+            while True:
+                data = await r.read(65536)
+                if not data:
+                    break
+                w.write(data)
+                await w.drain()
+        except Exception:
+            pass
+        finally:
+            try:
+                w.close()
+            except Exception:
+                pass
+
+    async def _handle(reader, writer):
+        try:
+            up_r, up_w = await asyncio.open_connection("127.0.0.1", 9222)
+        except Exception:
+            writer.close()
+            return
+        await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer))
+
+    _liuguang_slidex_relay_server = await asyncio.start_server(
+        _handle, _LIUGUANG_SLIDEX_MESH_IP, _LIUGUANG_SLIDEX_RELAY_PORT
+    )
+
+
+def _liuguang_slidex_cdp_ws() -> str:
+    """GET /json/version 取 browser ws 端点,host 改写成 mesh 侧转发地址."""
+    import urllib.request as _urlreq
+
+    req = _urlreq.Request("http://127.0.0.1:9222/json/version")
+    op = _urlreq.build_opener(_urlreq.ProxyHandler({}))
+    with op.open(req, timeout=5) as r:
+        info = json.loads(r.read())
+    ws = info.get("webSocketDebuggerUrl") or ""
+    if not ws:
+        raise RuntimeError("no webSocketDebuggerUrl from CDP")
+    return ws.replace(
+        f"127.0.0.1:9222",
+        f"{_LIUGUANG_SLIDEX_MESH_IP}:{_LIUGUANG_SLIDEX_RELAY_PORT}",
+        1,
+    )
+
+
+def _liuguang_slidex_http_json(url: str, payload: dict, timeout: float) -> dict:
+    import urllib.request as _urlreq
+
+    body = json.dumps(payload).encode()
+    req = _urlreq.Request(url, data=body, headers={
+        "Content-Type": "application/json",
+        "Authorization": f"Bearer {_liuguang_slidex_key()}",
+        "User-Agent": "daily-checkin-slidex/0.1",
+    })
+    op = _urlreq.build_opener(_urlreq.ProxyHandler({}))
+    with op.open(req, timeout=timeout) as r:
+        return json.loads(r.read())
+
+
+async def _liuguang_open_slider_ui(page) -> bool:
+    """把页面 UI 铺到滑块对话框弹出(slider-captcha-dialog 可见)。
+
+    slidex slider_cdp 是附着式求解:远端只操作已有 DOM,自己不会点菜单。
+    本地通道全程走纯 API fetch,页面上没有滑块对话框 —— 远端 solve 前必须
+    在这侧把 UI 铺好:banner「更多功能」→「每日签到」tile → 浮层 claim。
+    实测探针序(probe 2026-11-25):点击后各等 ~1.5s 浮层渲染。
+    """
+    try:
+        opened = await page.evaluate(
+            """async () => {
+                const click = (el) => el && el.dispatchEvent(
+                    new MouseEvent('click', {bubbles: true, cancelable: true, view: window})
+                );
+                const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                const dialog = () => document.querySelector('.checkin-dialog');
+                // 浮层已开就直接到 claim;否则先开「更多功能」菜单
+                if (!dialog()) {
+                    const banner = document.querySelector('button.chat-asset-navigation');
+                    if (!banner) return {ok: false, stage: 'no_banner'};
+                    click(banner);
+                    await sleep(1500);
+                }
+                const tile = Array.from(document.querySelectorAll('button.chat-more-tile'))
+                    .find((e) => (e.innerText || '').includes('每日签到'));
+                if (!tile) return {ok: false, stage: 'no_tile'};
+                click(tile);
+                await sleep(1500);
+                // 等对话框加载完成(claim 按钮退出「正在加载…」),最多 10s
+                for (let i = 0; i < 10; i++) {
+                    const btn = document.querySelector('.checkin-claim');
+                    if (btn && !btn.disabled) break;
+                    await sleep(1000);
+                }
+                const claim = document.querySelector('.checkin-claim');
+                if (!claim || claim.disabled) return {ok: false, stage: 'claim_unready'};
+                click(claim);
+                // 等 slider-captcha-dialog 出现(claim 触发滑块),最多 8s
+                for (let i = 0; i < 8; i++) {
+                    const sl = document.querySelector('.slider-captcha-dialog');
+                    if (sl && sl.querySelector('.slider-captcha-knob')) return {ok: true};
+                    await sleep(1000);
+                }
+                return {ok: false, stage: 'no_slider_dialog'};
+            }""",
+        )
+    except Exception as e:
+        print(f"  liuguang slider ui: evaluate failed: {e}", flush=True)
+        return False
+    if isinstance(opened, dict) and opened.get("ok"):
+        return True
+    print(f"  liuguang slider ui: {opened}", flush=True)
+    return False
+
+
+async def _liuguang_slidex_remote_solve(page) -> bool:
+    """把当前页面交给 slidex slider_cdp 附着求解。True=远端成功。
+
+    前置条件:页面 UI 已走到滑块对话框弹出(_liuguang_open_slider_ui)。
+    三重门控任一失败都返回 False(调用方落回本地),绝不抛异常打断签到链路。
+    端点语义:主端点传输异常/429 busy 才试备端点;code!=0 是业务失败(同页面
+    同滑块,备端点解不了),直接 break 不白烧备端点 190s 预算。
+    """
+    if not _liuguang_slidex_key():
+        return False
+    try:
+        # 先取 ws(轻量 /json/version)再绑转发端口:ws 失败不留端口残留
+        ws = _liuguang_slidex_cdp_ws()
+        await _liuguang_ensure_slidex_relay()
+    except Exception as e:
+        print(f"  liuguang slidex: cdp endpoint unavailable: {e}", flush=True)
+        return False
+    payload = {"type": "slider_cdp", "cdpEndpoint": ws, "attachUrlMatch": "liuguang.ai"}
+    for base in _liuguang_slidex_bases():
+        try:
+            resp = await asyncio.wait_for(
+                asyncio.to_thread(
+                    _liuguang_slidex_http_json,
+                    f"{base}/v1/solve", payload, _LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S,
+                ),
+                timeout=_LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S + 10,
+            )
+            ok = resp.get("code") == 0
+            print(f"  liuguang slidex: {base} -> code={resp.get('code')} ok={ok}", flush=True)
+            if ok:
+                return True
+            # 业务失败(滑块未找到/求解失败):同一页面备端点不会更好,终止
+            break
+        except Exception as e:
+            # 传输异常/429 busy:试备端点
+            print(f"  liuguang slidex: {base} error: {e}", flush=True)
+    return False
+
+
+async def _liuguang_api(page, path: str, method: str = "GET", payload=None) -> dict:
+    """在页面内(同源 + 会话 Cookie)调用 liuguang API,结构与 _pmcat_api 对齐."""
+    try:
+        data = await page.evaluate(
+            """async ([path, method, payload]) => {
+                const headers = { Accept: 'application/json' };
+                if (payload !== null && payload !== undefined) headers['Content-Type'] = 'application/json';
+                try {
+                    const r = await fetch(path, {
+                        method,
+                        headers,
+                        credentials: 'same-origin',
+                        body: (payload === null || payload === undefined) ? undefined : JSON.stringify(payload),
+                    });
+                    const text = await r.text();
+                    let body = null;
+                    try { body = text ? JSON.parse(text) : null; } catch (e) { body = { _raw: text.slice(0, 200) }; }
+                    return { _http_status: r.status, body };
+                } catch (e) {
+                    return { _err: String(e) };
+                }
+            }""",
+            [path, method, payload],
+        )
+        return data if isinstance(data, dict) else {"_err": "bad evaluate result"}
+    except Exception as e:
+        return {"_err": str(e)}
+
+
+async def _liuguang_ensure_page(page, site_url: str, adapter: SiteAdapter) -> bool:
+    """打开站点并等到 SPA 可交互;False = Cloudflare 挡住."""
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception as e:
+        print(f"  liuguang goto warning (continuing): {e}", flush=True)
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 30, adapter.ready_rounds)
+    return not await wait_out_cloudflare(page, CF_WAIT_S)
+
+
+def _liuguang_slide_result(resp: dict) -> CheckinResult:
+    """把 /api/account/checkin POST 回包折成 CheckinResult."""
+    body = resp.get("body") if isinstance(resp.get("body"), dict) else {}
+    if resp.get("_http_status") == 200:
+        balance = body.get("balance")
+        reward = body.get("reward")
+        if body.get("alreadyClaimed"):
+            return ok_result(
+                "ALREADY", adapter="liuguang", detail=f"liuguang 已领过 (balance={balance})",
+                action=ActionEvidence(kind="api_post", target="/api/account/checkin"),
+                confirmation=dom_confirmation("今天已经领取过了", done_state=True),
+                pre_state="DONE", post_state="DONE", transition="NONE", attribution="site",
+            )
+        detail = f"liuguang 签到成功 (+{reward} 积分, balance={balance})"
+        return ok_result(
+            "OK", adapter="liuguang", detail=detail,
+            action=ActionEvidence(
+                kind="api_post", target="/api/account/checkin",
+                attempted_at=datetime.now().isoformat(timespec="seconds"),
+            ),
+            confirmation=dom_confirmation(f"签到成功 +{reward} 积分" if reward is not None else "签到成功", done_state=True),
+            pre_state="PENDING", post_state="DONE", transition="PENDING_TO_DONE", attribution="runner",
+        )
+    message = str(body.get("error") or body.get("_raw") or resp.get("_err") or f"HTTP {resp.get('_http_status')}")
+    return fail_result("captcha_or_api", detail=f"liuguang checkin POST: {message[:120]}", adapter="liuguang", stage="confirm")
+
+
+async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """liuguang.ai (流光集) 签到 — 2026-11-25 接入的滑块验证码专用流程.
+
+    站点形态: Next.js SPA, 签到入口在顶部 banner「更多功能」→「每日签到」
+    浮层, claim 后弹自研拼图滑块。UI 全链路是 React 状态机, 通用 browser
+    通道既点不到两层菜单导航也解不了滑块, 故走纯 API(页面内 fetch,
+    同源会话 Cookie):
+      1. GET  /api/account/checkin      → {checkedIn, balance, available}
+      2. POST /api/security/captcha     {purpose:'checkin'} → {nonce, puzzle}
+      3. 求解缺口 (masked-NCC, 挑战图是 2x 分辨率, x 按 scale 换算到拼图坐标)
+      4. POST /api/security/captcha/slide {purpose,nonce,x,track} → {ticket}
+      5. POST /api/account/checkin      {captcha:{nonce,ticket,randstr}}
+    滑块失败(非 429/401/403)可原地换挑战重试;轨迹要求单调 x、起点 [0,0,0]。
+    """
+    kind = "liuguang"
+    site_url = adapter.url or "https://liuguang.ai/chat?view=assets"
+    print(f"  liuguang flow: {adapter.name} -> {site_url}", flush=True)
+
+    if not await _liuguang_ensure_page(page, site_url, adapter):
+        return fail_result("cloudflare", adapter=kind)
+
+    status = await _liuguang_api(page, "/api/account/checkin")
+    status_code = status.get("_http_status")
+    if status_code in (401, 403):
+        return fail_result(
+            "auth_required", detail=f"/api/account/checkin HTTP {status_code}(9222 会话失效)",
+            adapter=kind, stage="auth",
+        )
+    if status_code is None or status_code != 200:
+        page_txt = (await page_text(page, 300) or "").replace("\n", " ")
+        if is_cloudflare(await page_url(page), page_txt):
+            return fail_result("cloudflare", adapter=kind)
+        return fail_result(
+            "api_unavailable",
+            detail=f"/api/account/checkin HTTP {status_code} {status.get('_err') or page_txt[:80]}",
+            adapter=kind, stage="precheck",
+        )
+
+    st = status.get("body") if isinstance(status.get("body"), dict) else {}
+    if st.get("checkedIn"):
+        return confirmed_done_result(
+            f"liuguang 已签到 (balance={st.get('balance')}, reward={st.get('reward')})",
+            adapter=kind,
+        )
+    if st.get("available") is False:
+        return pending_result(
+            "not_ready", detail=f"liuguang available=false (today={st.get('today')})",
+            adapter=kind, stage="precheck",
+        )
+
+    # 滑块挑战 + 求解 + 校验, 同 nonce 失败可原地重试(换新挑战)
+    last_err = ""
+    for attempt in range(1, _LIUGUANG_SLIDE_MAX_TRIES + 1):
+        ch = await _liuguang_api(page, "/api/security/captcha", "POST", {"purpose": "checkin"})
+        ch_body = ch.get("body") if isinstance(ch.get("body"), dict) else {}
+        puzzle = ch_body.get("puzzle") if isinstance(ch_body.get("puzzle"), dict) else None
+        nonce = ch_body.get("nonce") or ""
+        if not ch_body.get("required") or not nonce or not puzzle:
+            return fail_result(
+                "captcha_unavailable",
+                detail=f"challenge HTTP {ch.get('_http_status')} provider={ch_body.get('provider')}",
+                adapter=kind, stage="captcha",
+            )
+        solved = await page.evaluate(
+            """async (puzzle) => {
+                const {width: W, height: H, pieceWidth: PW, background: BG, piece: PC} = puzzle;
+                const load = (src) => new Promise((res, rej) => {
+                    const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src;
+                });
+                const px = (im) => {
+                    const c = document.createElement('canvas');
+                    c.width = im.naturalWidth; c.height = im.naturalHeight;
+                    const ctx = c.getContext('2d', { willReadFrequently: true });
+                    ctx.drawImage(im, 0, 0);
+                    return { w: c.width, h: c.height, d: ctx.getImageData(0, 0, c.width, c.height).data };
+                };
+                const bg = px(await load(BG)), pc = px(await load(PC));
+                const gray = (d, i) => d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+                // piece 非透明像素 (挑战图可能是 2x, 按比例归一到拼图坐标)
+                const scale = bg.w / W;
+                const pts = [];
+                for (let cy = 0; cy < pc.h; cy++) for (let cx = 0; cx < pc.w; cx++) {
+                    if (pc.d[(cy * pc.w + cx) * 4 + 3] > 40) {
+                        pts.push([cx / scale, cy / scale, gray(pc.d, (cy * pc.w + cx) * 4)]);
+                    }
+                }
+                // masked-NCC: 缺口 = piece 灰度与背景窗口相关系数最大的位置
+                const n = pts.length;
+                let pm = 0; for (const p of pts) pm += p[2]; pm /= n;
+                let pv = 0; for (const p of pts) pv += (p[2] - pm) ** 2; pv = Math.sqrt(pv) || 1;
+                let best = { x: 0, c: -2 };
+                for (let gx = 0; gx + pc.w / scale <= bg.w + 1; gx++) {
+                    const bxi = Math.min(gx / scale, bg.w - pc.w / scale);
+                    let wm = 0;
+                    for (const p of pts) wm += gray(bg.d, (Math.round(p[1]) * bg.w + Math.round(bxi + p[0])) * 4);
+                    wm /= n;
+                    let cov = 0, wv = 0;
+                    for (const p of pts) {
+                        const g = gray(bg.d, (Math.round(p[1]) * bg.w + Math.round(bxi + p[0])) * 4);
+                        cov += (p[2] - pm) * (g - wm); wv += (g - wm) ** 2;
+                    }
+                    wv = Math.sqrt(wv) || 1;
+                    const corr = cov / (pv * wv);
+                    if (corr > best.c) best = { x: bxi, c: corr };
+                }
+                const targetX = Math.round(best.x * 10) / 10;
+                // 拟人轨迹: 单调 x、起点 [0,0,0]、≤360 点, 服务端会拒绝直线/过快
+                const track = [[0, 0, 0]];
+                const steps = 30 + Math.floor(Math.random() * 8);
+                const total = 560 + Math.floor(Math.random() * 220);
+                let prev = 0;
+                for (let i = 1; i <= steps; i++) {
+                    const t = i / steps;
+                    const ease = 0.5 - 0.5 * Math.cos(Math.PI * Math.min(1, t));
+                    let x = Math.round(targetX * ease * 10) / 10;
+                    if (x < prev) x = prev;
+                    prev = x;
+                    track.push([Math.round(total * t), x, Math.round((Math.random() * 2 - 1) * 1.4 * 10) / 10]);
+                }
+                return { targetX, corr: Math.round(best.c * 1000) / 1000, track, scale };
+            }""",
+            puzzle,
+        )
+        if not isinstance(solved, dict) or solved.get("err"):
+            last_err = f"solve evaluate failed: {solved}"
+            print(f"  liuguang: solve attempt {attempt} error: {last_err[:120]}", flush=True)
+            continue
+        target_x = solved.get("targetX")
+        track = solved.get("track") or []
+        print(
+            f"  liuguang: attempt {attempt} solve x={target_x} corr={solved.get('corr')} "
+            f"(scale={solved.get('scale')})",
+            flush=True,
+        )
+        slide = await _liuguang_api(page, "/api/security/captcha/slide", "POST", {
+            "purpose": "checkin", "nonce": nonce, "x": target_x, "track": track,
+        })
+        slide_code = slide.get("_http_status")
+        slide_body = slide.get("body") if isinstance(slide.get("body"), dict) else {}
+        ticket = slide_body.get("ticket") or ""
+        if slide_code == 200 and isinstance(ticket, str) and ticket:
+            captcha = {"nonce": nonce, "ticket": ticket, "randstr": slide_body.get("randstr") or ""}
+            claim = await _liuguang_api(page, "/api/account/checkin", "POST", {"captcha": captcha})
+            return _liuguang_slide_result(claim)
+        if slide_code in (429, 401, 403) and slide_body.get("code") != "captcha_failed":
+            # 频率/封禁/会话类 4xx: 换挑战也救不了, 直接归因
+            reason = "rate_limited" if slide_code == 429 else "auth_required"
+            return fail_result(
+                reason, detail=f"slide HTTP {slide_code} {str(slide_body.get('error') or '')[:80]}",
+                adapter=kind, stage="captcha",
+            )
+        last_err = f"slide HTTP {slide_code} {str(slide_body.get('error') or slide.get('_err') or '')[:80]}"
+        print(f"  liuguang: attempt {attempt} slide failed: {last_err}", flush=True)
+
+    # 本地 masked-NCC 整批失败(站点改版/坐标系变化):交 slidex slider_cdp
+    # 附着同页求解。远端只操作已有 DOM,必须先把 UI 铺到滑块对话框弹出
+    # (本地通道全程 API fetch,页面没有滑块 DOM——不铺 UI 远端必 slider_not_found)。
+    # 远端 solve 成功 = 页面滑块已放行,直接刷新签到状态(若已代签则转 ALREADY)。
+    if await _liuguang_open_slider_ui(page) and await _liuguang_slidex_remote_solve(page):
+        print("  liuguang: slidex remote solve ok, re-checking status", flush=True)
+        post = await _liuguang_api(page, "/api/account/checkin")
+        if post.get("_http_status") == 200:
+            st2 = post.get("body") if isinstance(post.get("body"), dict) else {}
+            if st2.get("checkedIn"):
+                return confirmed_done_result(
+                    f"liuguang 已签到 (slidex 远端求解, balance={st2.get('balance')})",
+                    adapter=kind,
+                )
+        return fail_result(
+            "captcha_remote_unconfirmed",
+            detail="liuguang slidex 远端求解成功但 checkin 状态未确认,留待下轮重试",
+            adapter=kind, stage="confirm", keep_pending=True,
+        )
+
+    return fail_result("captcha_failed", detail=f"liuguang {last_err}", adapter=kind, stage="captcha")
 
 
 def is_howtofix_site(site_url: str) -> bool:
@@ -14121,6 +14708,14 @@ async def legacy_checkin_on_page(
             return await pool_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):
             return await sub2api_checkin(page, adapter, browser=browser)
+        # chatflowsai(ai.chatflowsai.com, Sub2API 产品系)—— 2026-11-24 接入:
+        # /custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页,与
+        # sub2api 同构但 iframe 特征(/checkin/)与按钮 id(btn)不同,
+        # 复用泛化后的 sub2api_checkin(iframe_url_hint/iframe_btn_id 参数化)。
+        if kind == "sub2api" and (adapter.iframe_url_hint or adapter.iframe_btn_id):
+            return await sub2api_checkin(page, adapter, browser=browser)
+        if is_chatflows_site(site_url) or is_chatflows_name(adapter.name):
+            return await sub2api_checkin(page, adapter, browser=browser)
         # nailao 2026-10-29 改回标准 New API 卡片形态,回退 newapi_profile 通用流程;
         # 仅显式 kind == "nailao"(yaml 指定)才走 2026-10-27 版纯 Bearer 后备流程,
         # 域名/名称 dispatch 已移除——否则标准通道永远进不去,refresh cookie 恢复后
@@ -14143,6 +14738,10 @@ async def legacy_checkin_on_page(
             return await ilovecat_checkin(page, adapter, browser=browser)
         if kind == "pmcat" or is_pmcat_site(site_url) or adapter.name.lower() == "pmcat":
             return await pmcat_checkin(page, adapter, browser=browser)
+        # liuguang 2026-11-25: 两层菜单导航 + 自研拼图滑块, 通用通道不可覆盖,
+        # 走还原的三段式 API 流程(challenge → slide → checkin POST)。
+        if kind == "liuguang" or is_liuguang_site(site_url) or is_liuguang_name(adapter.name):
+            return await liuguang_checkin(page, adapter, browser=browser)
         # fengwind 专属窗口守卫(业务根因,2026-09-07):读服务端 /api/checkin/status 的
         # next_reset_at。今日新周期未开时页面残留昨日「已签到」,通用 already 会误判
         # ALREADY 并把 daily_tasks 标 done,使 cron 跳过真实可签时段。本轮守卫只作用于
@@ -16199,6 +16798,34 @@ def resolve_site(name: str, url_from_note: str) -> SiteAdapter | None:
                 trusted_already_selectors=True,
                 prefer_catalog_url=True,
                 login_url="https://sub2api.0api.me/login",
+            )
+        if is_chatflows_site(url_from_note) or is_chatflows_name(name):
+            # chatflowsai(ai.chatflowsai.com, Sub2API 产品系)2026-11-24:iframe
+            # 内嵌 /checkin/ 签到页,泛化 sub2api_checkin 参数化通道。
+            return SiteAdapter(
+                name=name,
+                url="https://ai.chatflowsai.com/custom/daily-checkin",
+                kind="sub2api",
+                sign_selectors=['#btn', 'button:has-text("签到领取")'],
+                already_selectors=['text=已领取', 'text=本轮已签到', 'text=今天已经签到过了', 'text=签到成功'],
+                trusted_sign_selectors=True,
+                trusted_already_selectors=True,
+                prefer_catalog_url=True,
+                iframe_url_hint="/checkin/",
+                iframe_btn_id="btn",
+            )
+        if is_liuguang_site(url_from_note) or is_liuguang_name(name):
+            # liuguang.ai(流光集) 2026-11-25: 自研滑块验证码签到,
+            # liuguang_checkin 走 challenge → slide → checkin 三段式 API。
+            return SiteAdapter(
+                name=name,
+                url="https://liuguang.ai/chat?view=assets",
+                kind="liuguang",
+                sign_selectors=['button:has-text("签到领取")'],
+                already_selectors=['text=今日已签到', 'text=签到成功'],
+                trusted_sign_selectors=True,
+                trusted_already_selectors=True,
+                login_url="https://liuguang.ai/login",
             )
         if is_dygyz_site(url_from_note) or is_dygyz_name(name):
             # dygyz.pmcat.top(PM订阅公益站):LinuxDo 登录,签到位于 /dashboard 的「每日签到」卡片。

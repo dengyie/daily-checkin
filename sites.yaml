@@ -942,21 +942,19 @@ sites:
   # 单账号 LinuxDo -> yourhandle 签到)。专属 ultrarouter_checkin 流程按 kind 分发。
   # 登出只清本域 session cookie(P0 红线,见运维手册「P0:共享 9222 profile 的
   # Cookie 全清禁令」)。
+  # 2026-11-22 改版:签到入口 /profile「立即签到」→ /slot 幸运老虎机
+  # (每日拉杆 20 次,单次消耗 E1,北京时间零点重置;次数用尽按钮从 DOM 消失+
+  # 「今日 20 次已用完，北京时间零点后再来。」文案即 ALREADY)。
   - name: 'ultrarouter'
-    url: https://ultrarouter.org/keys
+    url: https://ultrarouter.org/slot
     kind: ultrarouter
     enabled: true
     prefer_catalog_url: true
     signs:
-      - 'button:has-text("立即签到")'
-      - 'button:has-text("签到领取奖励")'
-      - 'button:has-text("今日签到")'
+      - 'button:has-text("拉杆")'
     already:
-      - 'text=今日已签到'
-      - 'text=签到成功'
-      - 'text=今日已签'
-      - 'button:has-text("已签到")'
-      - 'button:has-text("今日已签到")'
+      - 'text=次已用完'
+      - 'text=明日再来'
   # zero.cat(ZeroCat):2026-10-22 起整体改版为自研平台(非 QuantumNous 模板),
   # LinuxDo OAuth 登录(共享 9222 profile 的 Linux.do 会话),走标准
   # maybe_sso_if_needed → try_linuxdo_sso 流程。签到移至个人设置页
@@ -1721,6 +1719,50 @@ sites:
     kind: newapi_profile
     prefer_catalog_url: true
 
+  # xuehua(api.209422.xyz / 雪花公益)—— 2026-11-23 接入。
+  # 标准 New API(version=v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true,
+  # github_oauth=true, password_login_enabled=true, turnstile_check=true,
+  # quota_per_unit=500000)。签到入口 /profile,走标准 newapi_profile 流程。
+  # 9222 共享 profile 已登录 mangoqwq(uid=138)。P0:禁止全清 Cookie;
+  # 常驻说明「每日仅可签到一次，请勿重复签到」绝不能进 already(同 bxacc/techmob)。
+  - name: 'xuehua'
+    url: https://api.209422.xyz/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+
+  # xuehua-2(api.209422.xyz / 雪花公益·第二账号,仅 Windows)—— 2026-11-23 接入。
+  # 双账号同站后缀命名先例(hiyo-2/apikey.casa-2):独立条目与主条目同构,
+  # dispatch site_nodes 指派 win(pxed dispatch.db),Mac DB 不登记任务行避免双跑,
+  # 不投影 Obsidian(用户决策,同 hiyo/relayfor)。
+  # win 侧 LinuxDO 账号 @mangoqqq(9222 会话已登录),未登录时 newapi_profile 通道
+  # 自带 LinuxDO SSO 兜底自动登录。
+  - name: 'xuehua-2'
+    url: https://api.209422.xyz/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+
+  # chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系)—— 2026-11-24 接入。
+  # /custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页(带 user_id+JWT token),
+  # 与 sub2api.0api.me 同构但 iframe 特征(/checkin/)与按钮 id(btn)不同:
+  # 复用泛化后的 sub2api 通道,iframe_url_hint + iframe_btn_id 参数化(缺省回落
+  # sub2api 原值,既有站零行为变化)。9222 已登录 mango(uid=3648),LinuxDO OAuth,
+  # 不登记账密。已签文案「已领取，等待下次 12:00」+「本轮已签到」;
+  # 奖励 50 额度/轮,北京 12:00 重置(非零点)。P0:禁止全清 Cookie。
+  - name: 'chatflowsai'
+    url: https://ai.chatflowsai.com/custom/daily-checkin
+    kind: sub2api
+    prefer_catalog_url: true
+    iframe_url_hint: '/checkin/'
+    iframe_btn_id: 'btn'
+    signs:
+      - '#btn'
+      - 'button:has-text("签到领取")'
+    already:
+      - 'text=已领取'
+      - 'text=本轮已签到'
+      - 'text=今天已经签到过了'
+      - 'text=签到成功'
+
   # teleapi-pool(ai01.teleapi.top/ipcheck/pool / 蹬蹬堂订阅共享池·虾蹬验真)——
   # 2026-11-16 接入。单独三方页面(非 New API),LinuxDO 登录,不登记账密。
   # 签到按键「签到 +5 虾仁」,按用户要求仅匹配该按钮点击,不测真机签到。
@@ -1836,3 +1878,24 @@ sites:
     already:
       - 'button.ck-go:has-text("今日已签到")'
       - 'text=今天已签到'
+
+  # liuguang(liuguang.ai / 流光集)—— 2026-11-25 接入。
+  # Next.js SPA,签到入口藏在顶部 banner「更多功能」→「每日签到」浮层,claim
+  # 需过自研拼图滑块(非第三方 SDK),通用 browser 通道不可覆盖。专用流程
+  # liuguang_checkin 走三段式 API(页面内 fetch,同源会话):
+  #   GET /api/account/checkin → POST /api/security/captcha {purpose:'checkin'}
+  #   → 求解缺口(masked-NCC,挑战图 2x 分辨率,x 按 scale 归一到拼图坐标)
+  #   → POST /api/security/captcha/slide {purpose,nonce,x,track} → 拿 ticket
+  #   → POST /api/account/checkin {captcha:{nonce,ticket,randstr}}。
+  # track 要求单调 x、起点 [0,0,0]、≤360 点;同 nonce 失败可换挑战重试
+  # (429/401/403 除外)。9222 已登录 mangoqwq,LinuxDO OAuth,不登记账密。
+  # 奖励 0.1 积分/天,北京 0 点重置(每日 00:00 更新)。
+  - name: 'liuguang'
+    url: https://liuguang.ai/chat?view=assets
+    kind: liuguang
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到领取")'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功'

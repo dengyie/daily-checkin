@@ -1089,7 +1089,10 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertIn("立即签到", " ".join(a.sign_selectors))
 
     def test_ultrarouter_checkin_linuxdo_ok(self):
-        """未登录才走 LinuxDo SSO + 签到成功 → OK;不先清 cookie,不调 GitHub."""
+        """未登录才走 LinuxDo SSO + /slot 拉杆签到 → OK;不先清 cookie,不调 GitHub.
+
+        2026-11-22 改版:签到从 /profile「立即签到」迁到 /slot「拉杆」.
+        """
         m = self.m
         calls = []
 
@@ -1110,20 +1113,23 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             return 0
         async def fake_click(page, selectors, timeout_each=800):
             joined = " ".join(selectors or [])
-            if "立即签到" in joined:
+            if "拉杆" in joined:
                 calls.append("click_signin_btn")
-                return 'button:has-text("立即签到")'
+                return 'button:has-text("拉杆")'
             return None
         async def fake_linuxdo_sso(page, origin_host="", browser=None):
             calls.append("try_linuxdo_sso"); calls.append(("ld_origin", origin_host)); return "OK"
         async def fake_terms(*a, **k):
             return 0
         async def fake_text(page, n=1500):
+            if "click_signin_btn" in calls:
+                # 拉杆一次后按钮消失 + 用尽文案(实证终态)。
+                return "幸运老虎机 今日剩余次数 0 / 20 今日 20 次已用完，北京时间零点后再来。"
             if "try_linuxdo_sso" not in calls:
                 return "使用 LinuxDO 继续 登录您的账户"
-            return "用户 ID 515 @mangoqwq 立即签到 今日已签到 累计签到 本月获得"
+            return "用户 ID 515 @mangoqwq 幸运老虎机 拉杆！ 今日剩余次数 20 / 20"
         async def fake_purl(page):
-            return "https://ultrarouter.org/sign-in" if "try_linuxdo_sso" not in calls else "https://ultrarouter.org/profile"
+            return "https://ultrarouter.org/sign-in" if "try_linuxdo_sso" not in calls else "https://ultrarouter.org/slot"
         async def fake_account_page(page):
             return "linuxdo"
 
@@ -1188,11 +1194,12 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertIn("linuxdo", res.detail if res else "")
 
     def test_ultrarouter_reuses_existing_session_skips_forced_sso(self):
-        """2026-09-21:9222 已登录且 /profile 有「立即签到」时,不得清 cookie / 走 SSO.
+        """2026-09-21:9222 已登录时,不得清 cookie / 走 SSO.
 
         今日失败链:专属流程每次 CDP deleteCookies session@ultrarouter.org/ 再
         try_linuxdo_sso → 早班 WRONG_ACCOUNT(none),午后再清后 NO_BUTTON。
         其它 New API 站复用已有登录态直接点签到;ultrarouter 应对齐。
+        2026-11-22 改版:登录态判定页面为 /slot 拉杆卡。
         """
         m = self.m
         calls = []
@@ -1214,20 +1221,22 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             return 0
         async def fake_click(page, selectors, timeout_each=800):
             joined = " ".join(selectors or [])
-            if "立即签到" in joined:
+            if "拉杆" in joined:
                 calls.append("click_signin_btn")
-                return 'button:has-text("立即签到")'
+                return 'button:has-text("拉杆")'
             return None
         async def fake_linuxdo_sso(page, origin_host="", browser=None):
             calls.append("try_linuxdo_sso")
             return "NO_BUTTON"
         async def fake_text(page, n=1500):
+            if "click_signin_btn" in calls:
+                return "幸运老虎机 今日剩余次数 0 / 20 今日 20 次已用完，北京时间零点后再来。"
             return (
-                "mango 用户 ID 515 @mangoqwq 立即签到 今日已签到 累计签到 "
-                "本月获得 每日签到可获得随机额度奖励"
+                "mango 用户 ID 515 @mangoqwq 幸运老虎机 拉杆！ "
+                "今日剩余次数 20 / 20 赔付表"
             )
         async def fake_purl(page):
-            return "https://ultrarouter.org/profile"
+            return "https://ultrarouter.org/slot"
 
         with mock.patch.object(m, "wait_text_ready", fake_wait), \
              mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
@@ -1245,16 +1254,17 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertIn("click_signin_btn", calls)
 
     def test_ultrarouter_waits_for_profile_spa_hydration(self):
-        """/profile SPA 壳先出,约 1s 后才有 @mangoqwq/立即签到;不得因壳页走 SSO.
+        """/slot SPA 壳先出,约 1s 后才有拉杆卡;不得因壳页走 SSO.
 
         2026-09-21 9222:wait_text_ready 在壳页(侧栏+语言偏好,无用户/签到)就返回,
         旧逻辑判未登录去 /sign-in,已登录会话重定向 /dashboard/overview → NO_BUTTON.
+        2026-11-22 改版:水合完成后页面是 /slot 拉杆卡。
         """
         m = self.m
         calls = []
         texts = [
             "跳到主内容 Toggle Sidebar Ultra Router 主页 控制台 语言偏好 设置界面显示语言",
-            "mango 用户 ID 515 @mangoqwq 立即签到 今日已签到 累计签到 本月获得",
+            "mango 用户 ID 515 @mangoqwq 幸运老虎机 拉杆！ 今日剩余次数 20 / 20",
         ]
 
         class FakePage:
@@ -1274,19 +1284,19 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             return 0
         async def fake_click(page, selectors, timeout_each=800):
             joined = " ".join(selectors or [])
-            if "立即签到" in joined:
+            if "拉杆" in joined:
                 calls.append("click_signin_btn")
-                return 'button:has-text("立即签到")'
+                return 'button:has-text("拉杆")'
             return None
         async def fake_linuxdo_sso(page, origin_host="", browser=None):
             calls.append("try_linuxdo_sso")
             return "NO_BUTTON"
         async def fake_text(page, n=1500):
-            if texts:
-                return texts.pop(0) if len(texts) > 1 else texts[0]
-            return texts[0]
+            if "click_signin_btn" in calls:
+                return "幸运老虎机 今日剩余次数 0 / 20 今日 20 次已用完，北京时间零点后再来。"
+            return texts.pop(0) if len(texts) > 1 else texts[0]
         async def fake_purl(page):
-            return "https://ultrarouter.org/profile"
+            return "https://ultrarouter.org/slot"
 
         with mock.patch.object(m, "wait_text_ready", fake_wait), \
              mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
@@ -1301,6 +1311,105 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertEqual(res.status, "OK")
         self.assertNotIn("try_linuxdo_sso", calls)
         self.assertIn("click_signin_btn", calls)
+
+    def test_ultrarouter_slot_already_exhausted(self):
+        """/slot 改版(2026-11-22):「今日 20 次已用完」文案在 → ALREADY,不点拉杆.
+
+        实证文案:「今日 20 次已用完，北京时间零点后再来。」(按钮同时从 DOM 消失).
+        """
+        m = self.m
+        calls = []
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                calls.append("goto:" + (url or ""))
+
+        page = FakePage()
+
+        async def fake_wait(*a, **k):
+            return True
+        async def fake_cf(*a, **k):
+            return None
+        async def fake_dismiss(*a, **k):
+            return 0
+        async def fake_text(page, n=1500):
+            return ("幸运老虎机 单次消耗 E 1 今日剩余次数 0 / 20 "
+                    "今日 20 次已用完，北京时间零点后再来。")
+        async def fake_purl(page):
+            return "https://ultrarouter.org/slot"
+        async def fake_hydrated(page, timeout_s=8.0):
+            return True
+        async def fake_click(page, selectors, timeout_each=800):
+            calls.append("click_pull")
+            return None
+        async def fake_wait_any(page, selectors, timeout=4.0):
+            return (None, None)
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dismiss), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "page_url", fake_purl), \
+             mock.patch.object(m, "_ultrarouter_wait_hydrated", fake_hydrated), \
+             mock.patch.object(m, "click_first_visible", fake_click), \
+             mock.patch.object(m, "wait_for_any_visible", fake_wait_any):
+            res = self.asyncio.run(m._ultrarouter_signin_current(page, self._ultrarouter_adapter()))
+
+        self.assertEqual(res.status, "ALREADY")
+        self.assertNotIn("click_pull", calls)
+
+    def test_ultrarouter_slot_pulls_until_exhausted(self):
+        """/slot 拉杆循环:按钮消失(次数用尽)后停止,结果 OK + dom_click 证据.
+
+        实证:每次拉杆 2.5s 落稳;20 次拉完后按钮从 DOM 消失,稍后出现
+        「今日 20 次已用完」文案。
+        """
+        m = self.m
+        clicks = []
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                pass
+
+        page = FakePage()
+
+        async def fake_text(page, n=1500):
+            # 前 20 次循环:页面无 exhausted 文案;第 21 次循环(按钮消失后)出现。
+            if len(clicks) >= m.ULTRAROUTER_SLOT_MAX_PULLS:
+                return "今日 20 次已用完，北京时间零点后再来。"
+            return "幸运老虎机 单次消耗 E 1 今日剩余次数 18 / 20 拉杆！"
+        async def fake_click(page, selectors, timeout_each=800):
+            joined = " ".join(selectors or [])
+            if "拉杆" in joined:
+                clicks.append("pull")
+                return 'button:has-text("拉杆")'
+            return None
+
+        with mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "click_first_visible", fake_click):
+            res = self.asyncio.run(m._ultrarouter_signin_current(page, self._ultrarouter_adapter()))
+
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(len(clicks), m.ULTRAROUTER_SLOT_MAX_PULLS)
+
+    def test_ultrarouter_slot_yaml_entry_updated(self):
+        """sites.yaml ultrarouter 条目:url=/slot,signs=拉杆,already=次数用尽文案."""
+        import yaml as _yaml
+        from pathlib import Path
+        data = _yaml.safe_load(Path(__file__).resolve().parents[1].joinpath("sites.yaml").read_text())
+        sites = data.get("sites") if isinstance(data, dict) else data
+        entry = next(s for s in sites if isinstance(s, dict) and s.get("name") == "ultrarouter")
+        self.assertEqual(entry["url"], "https://ultrarouter.org/slot")
+        self.assertTrue(any("拉杆" in s for s in entry["signs"]))
+        self.assertTrue(any("次已用完" in s for s in entry["already"]))
+
+    def test_ultrarouter_slot_constants(self):
+        """slot 改版常量:URL/次数上限/用尽标记齐备."""
+        m = self.m
+        self.assertEqual(m.ULTRAROUTER_SLOT_URL, "https://ultrarouter.org/slot")
+        self.assertEqual(m.ULTRAROUTER_SLOT_MAX_PULLS, 20)
+        self.assertTrue(any("次已用完" in x for x in m.ULTRAROUTER_SLOT_EXHAUSTED_MARKERS))
+        self.assertTrue(any("拉杆" in x for x in m.ULTRAROUTER_SLOT_PULL_SELECTORS))
 
 
 if __name__ == "__main__":
