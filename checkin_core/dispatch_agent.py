@@ -800,7 +800,7 @@ class DispatchAgent:
                 script = ROOT / "scripts" / "sync-db-to-panel.ps1"
                 cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
             else:
-                script = ROOT / "scripts" / "sync-db-to-pxed.sh"
+                script = ROOT / "scripts" / "sync-db-to-panel-mac.sh"
                 if not script.is_file():
                     return
                 cmd = ["/bin/zsh", str(script)]

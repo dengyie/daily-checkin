@@ -1,7 +1,7 @@
 """Ops-script source-contract tests (morning-batch / sync / dispatch launchers).
 
 These scripts carry the morning-batch 08:10 high-availability chain:
-launch-daily-batch.sh -> daily-checkin-cron.py -> sync-db-to-pxed.sh, and the
+launch-daily-batch.sh -> daily-checkin-cron.py -> sync-db-to-panel-mac.sh, and the
 Windows twin run-checkin-win.ps1 -> sync-db-to-panel.ps1. A regression that
 silently drops the post-batch sync or breaks the atomic-rename protocol shows
 up here as a failed contract instead of a stale panel replica.
@@ -27,7 +27,7 @@ class SyncDbToPxedContractTests(unittest.TestCase):
     """Mac -> panel atomic sync (scp to .incoming + remote mv)."""
 
     def test_atomic_replace_protocol(self):
-        text = _read("sync-db-to-pxed.sh")
+        text = _read("sync-db-to-panel-mac.sh")
         self.assertIn("wal_checkpoint(TRUNCATE)", text)
         self.assertIn(".system.db.incoming", text)
         # rename happens on the remote host after scp succeeds
@@ -36,13 +36,13 @@ class SyncDbToPxedContractTests(unittest.TestCase):
     def test_default_targets_tencent_vps(self):
         """2026-11-26 pxed 报废迁移:默认别名/路径必须钉在面板宿主新址,
         防止回退到已下线的 pxed-direct(该串不得再出现在活跃赋值中)。"""
-        text = _read("sync-db-to-pxed.sh")
+        text = _read("sync-db-to-panel-mac.sh")
         self.assertIn("tencent-vps", text)
         self.assertIn("/opt/daily-checkin/data/system.db", text)
         self.assertNotIn("pxed-direct =", text)
 
     def test_missing_db_env_skips(self):
-        text = _read("sync-db-to-pxed.sh")
+        text = _read("sync-db-to-panel-mac.sh")
         self.assertIn("DAILY_CHECKIN_DB", text)
         self.assertIn("skip", text)
 
@@ -51,14 +51,14 @@ class SyncDbToPxedContractTests(unittest.TestCase):
         survive `bash script.sh` / `sh script.sh` invocations (an operator
         sourcing env.sh in bash hit "h: unbound variable" on 2026-11-13 via
         `${REMOTE_PATH:h}`). Ban zsh modifiers and keep the POSIX dirname."""
-        text = _read("sync-db-to-pxed.sh")
+        text = _read("sync-db-to-panel-mac.sh")
         for bad in (":h}", ":t}", ":r}", ":e}"):
             self.assertNotIn(bad, text)
         self.assertIn('dirname "$REMOTE_PATH"', text)
 
 
 class SyncDbToPanelContractTests(unittest.TestCase):
-    """Windows -> panel atomic sync (twin of sync-db-to-pxed.sh)."""
+    """Windows -> panel atomic sync (twin of sync-db-to-panel-mac.sh)."""
 
     def test_atomic_replace_protocol(self):
         text = _read("sync-db-to-panel.ps1")
@@ -85,7 +85,7 @@ class LaunchDailyBatchContractTests(unittest.TestCase):
 
     def test_runs_post_batch_panel_sync(self):
         text = _read("launch-daily-batch.sh")
-        self.assertIn("sync-db-to-pxed.sh", text)
+        self.assertIn("sync-db-to-panel-mac.sh", text)
         self.assertIn("exit $EXIT_CODE", text)
 
 

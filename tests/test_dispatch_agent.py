@@ -789,7 +789,7 @@ class AgentStartupGuardTests(unittest.TestCase):
             "DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS": os.environ.get("DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS"),
         }
         os.environ["DAILY_CHECKIN_DISPATCH_TOKEN"] = TOKEN
-        os.environ["DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS"] = "pxed-direct"
+        os.environ["DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS"] = "tencent-lh"
         try:
             agent = DispatchAgent()
             self.assertEqual(agent.bind, "127.0.0.1")

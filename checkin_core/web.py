@@ -691,7 +691,7 @@ class CheckinWebApp:
             def _checkpoint_replica_wal(self) -> None:
                 """Flush the replica WAL after an echo write.
 
-                The per-node sync dance (sync-db-to-pxed.sh) atomically mv's a
+                The per-node sync dance (sync-db-to-panel-mac.sh) atomically mv's a
                 whole new system.db over the replica while deliberately leaving
                 any system.db-wal in place — safe only while the panel never
                 writes. Echo writes break that premise: an un-checkpointed WAL

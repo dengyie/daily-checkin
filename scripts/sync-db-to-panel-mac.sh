@@ -11,7 +11,8 @@
 # OWN DB to its own replica path on the panel host, so nodes never clobber
 # each other. Defaults keep the legacy Mac behaviour byte-for-byte.
 #   DAILY_CHECKIN_DB                    local authoritative DB (required)
-#   DAILY_CHECKIN_SYNC_SSH_ALIAS        ssh alias of the panel host (default pxed-direct)
+#   DAILY_CHECKIN_SYNC_SSH_ALIAS        ssh alias of the panel host (default tencent-vps;
+#                                       tencent-lh = same host short alias)
 #   DAILY_CHECKIN_SYNC_REMOTE_PATH      replica path on the panel host
 #                                       (default /data/daily-checkin/data/system.db;
 #                                        e.g. Windows node -> system-win.db)
@@ -33,7 +34,7 @@ REMOTE_DIR="$(dirname "$REMOTE_PATH")"
 REMOTE_TMP="${REMOTE_DIR}/.system.db.incoming"
 
 if [[ -z "$DB" || ! -f "$DB" ]]; then
-  echo "sync-db-to-pxed: DAILY_CHECKIN_DB not set or missing, skip" >&2
+  echo "sync-db-to-panel-mac: DAILY_CHECKIN_DB not set or missing, skip" >&2
   exit 0
 fi
 
@@ -41,7 +42,7 @@ fi
 sqlite3 "$DB" "PRAGMA wal_checkpoint(TRUNCATE);" 2>/dev/null || true
 
 scp -q -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
-  "$DB" "${SSH_ALIAS}:${REMOTE_TMP}" 2>/dev/null || { echo "sync-db-to-pxed: scp failed" >&2; exit 1; }
+  "$DB" "${SSH_ALIAS}:${REMOTE_TMP}" 2>/dev/null || { echo "sync-db-to-panel-mac: scp failed" >&2; exit 1; }
 
 # Atomic swap on the remote side. system.db-wal/-shm are intentionally left
 # alone: short-lived panel readers recreate them; the panel no longer writes
@@ -49,6 +50,6 @@ scp -q -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
 # be replayed onto the replaced file.
 ssh -q -o ConnectTimeout=10 -o StrictHostKeyChecking=no "$SSH_ALIAS" \
   "mv ${REMOTE_TMP} ${REMOTE_PATH}" 2>/dev/null \
-  || { echo "sync-db-to-pxed: remote mv failed" >&2; exit 1; }
+  || { echo "sync-db-to-panel-mac: remote mv failed" >&2; exit 1; }
 
 exit 0

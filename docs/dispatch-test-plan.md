@@ -1,6 +1,7 @@
 # 面板直推分发（Dispatch）测试计划与全流程覆盖文档
 
-> 适用于 2026-11-06 上线的「pxed 面板发布任务 → 直推 Mac 节点执行」Dispatch 架构。
+> 适用于 2026-11-06 上线的「面板发布任务 → 直推 Mac 节点执行」Dispatch 架构。
+> **2026-11-26 迁移注记**：面板宿主 pxed 已下线，控制面现运行于 tencent-vps（ssh 别名 `tencent-vps`/`tencent-lh` 同机，EasyTier mesh `10.144.144.1`）；生产目录 `/opt/daily-checkin/`（supervisor systemd 化为 `daily-checkin-api/web.service`），副本 `/opt/daily-checkin/data/system*.db`。下文历史章节中的 `pxed`/`pxed-direct`/`/data/daily-checkin/` 一律按此映射解读，`sync-db-to-pxed.sh` 已改名 `sync-db-to-panel-mac.sh`。
 > 运维背景与部署清单见 Obsidian《公益站签到运维手册》2026-11-06 变更条目；本文档只讲**怎么测、测什么、在哪测**。
 > 运行环境：`python3.12`（playwright 装在该版本），仓库根目录执行。
 
@@ -167,10 +168,11 @@ POST /api/run {} 或 {"all":true}（run_all 全站扇出）
   推送的证明，归属校验 + 恰好一次终态写入不变）。
 - 真机回归：run_all 扇出作业 #23(all,mac)#24(all,win) 同刻 done exit=0，无 409。
 
-**pxed 部署盲区注记**：pxed 真实运行目录是 `/data/daily-checkin/app/`（dc-web cwd），
-代码必须 scp 到 `/data/daily-checkin/app/checkin_core/` 与 `/data/daily-checkin/app/web/`；
-`/data/daily-checkin/checkin_core/` 只是暂存副本，改错目录不生效。supervisor
-`supervisor-daily-checkin.conf` 在 `/personal/pxed/`，env 数值行必须带 `export` 前缀。
+**pxed 部署盲区注记（历史，2026-11-26 后失效）**：pxed 已下线，以下路径映射已过时——
+现面板宿主为 tencent-vps，生产目录 `/opt/daily-checkin/`，服务 systemd 化
+（`daily-checkin-api.service` / `daily-checkin-web.service`，env 在 `/opt/daily-checkin/env.sh`）。
+原注记存档：pxed 真实运行目录曾是 `/data/daily-checkin/app/`（dc-web cwd），
+`/data/daily-checkin/checkin_core/` 只是暂存副本，改错目录不生效。
 
 ### 3.8 权威写 dispatch 化（2026-11-07 上线）
 

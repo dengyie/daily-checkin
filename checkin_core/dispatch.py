@@ -1,6 +1,6 @@
 """Dispatch control plane: durable job queue + executor-node registry.
 
-The cloud panel (pxed) never runs the check-in runner itself. ``POST /api/run``
+The cloud panel (tencent-vps, ex-pxed) never runs the check-in runner itself. ``POST /api/run``
 enqueues a durable job row here, and the delivery worker pushes queued jobs
 directly to the executor node's agent over the EasyTier mesh (e.g.
 ``http://10.144.144.100:9777/dispatch``). The node executes against its local

@@ -1,5 +1,5 @@
 # Per-node authoritative-DB sync: Windows executor -> panel replica (atomic).
-# Windows twin of scripts/sync-db-to-pxed.sh — uploads to a temp name and the
+# Windows twin of scripts/sync-db-to-panel-mac.sh — uploads to a temp name and the
 # panel host renames it into place, so panel readers never see a torn DB.
 # Env (set by launch-dispatch-agent-win.ps1 / deployment):
 #   DAILY_CHECKIN_DB                local authoritative DB

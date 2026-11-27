@@ -67,9 +67,9 @@ if [[ "$EXIT_CODE" -eq 1 ]]; then
   rm -f /tmp/autofail-count.$$
 fi
 
-# 自动将最新打卡账本与状态增量同步至 pxed 生产 Web 看板（原子 mv，防撕裂读）
+# 自动将最新打卡账本与状态增量同步至面板宿主(tencent-vps/tencent-lh 同机)生产 Web 看板（原子 mv，防撕裂读）
 if [[ -f "${DAILY_CHECKIN_DB:-}" ]]; then
-  "$ROOT/scripts/sync-db-to-pxed.sh" || true
+  "$ROOT/scripts/sync-db-to-panel-mac.sh" || true
 fi
 
 exit $EXIT_CODE

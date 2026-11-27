@@ -1,0 +1,10 @@
+# Windows scripts must keep CRLF: PowerShell 5.1 / cmd tolerate LF, but mixed
+# endings across the repo caused whole-file diffs on every edit (run-checkin-win.ps1
+# CRLF→LF drift in c205701 created 137 lines of noise for a 2-line change).
+# eol=crlf makes git normalize to CRLF in the working tree on every platform.
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.vbs text eol=crlf
+# Shell scripts and everything else: LF everywhere.
+*.sh text eol=lf
+*.py text eol=lf

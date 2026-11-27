@@ -575,7 +575,7 @@ class DispatchCliTests(unittest.TestCase):
 
 
 class SyncScriptGuardTests(unittest.TestCase):
-    """scripts/sync-db-to-pxed.sh guard paths (no network involved)."""
+    """scripts/sync-db-to-panel-mac.sh guard paths (no network involved)."""
 
     def test_missing_db_env_exits_zero_silently(self):
         if sys.platform == "win32":
@@ -585,7 +585,7 @@ class SyncScriptGuardTests(unittest.TestCase):
         env = dict(os.environ)
         env.pop("DAILY_CHECKIN_DB", None)
         proc = subprocess.run(
-            ["/bin/zsh", str(ROOT / "scripts" / "sync-db-to-pxed.sh")],
+            ["/bin/zsh", str(ROOT / "scripts" / "sync-db-to-panel-mac.sh")],
             env=env, capture_output=True, text=True, timeout=30,
         )
         self.assertEqual(proc.returncode, 0)
