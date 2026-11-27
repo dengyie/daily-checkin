@@ -43,6 +43,7 @@ import hashlib
 import hmac
 import os
 import json
+import math
 import random
 import re
 import ssl
@@ -483,7 +484,7 @@ TERMS_CLICK_SELECTORS = [
 ]
 
 Status = Literal["OK", "ALREADY", "FAIL"]
-AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix"]
+AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token"]
 
 
 @dataclass
@@ -1304,17 +1305,19 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ready_rounds=30,
         kind="pmcat",
     ),
-    # liuguang (liuguang.ai, 流光集): Next.js SPA, 签到藏在 banner「更多功能」→
-    # 「每日签到」浮层, claim 需过自研拼图滑块。liuguang_checkin 走
-    # GET /api/account/checkin → POST /api/security/captcha(+ /slide) → POST checkin。
+    # liuguang (liuguang.ai → llmlux.com, 流光集 / LLMlux): Next.js SPA, 签到藏在
+    # banner「更多功能」→「每日签到」浮层, claim 需过自研拼图滑块。2026-11-27
+    # 品牌迁移: 旧域会话失效, catalog URL 切新域(运行时仍有旧域 401 fallback)。
+    # liuguang_checkin 走 GET /api/account/checkin → POST /api/security/captcha
+    # (+ /slide) → POST checkin。
     _B(
         "liuguang",
-        "https://liuguang.ai/chat?view=assets",
+        "https://llmlux.com/chat?view=assets",
         signs=['button:has-text("签到领取")'],
         already=['text=今日已签到', 'text=签到成功'],
         ready_rounds=15,
         prefer_catalog_url=True,
-        login_url="https://liuguang.ai/login",
+        login_url="https://llmlux.com/login",
         kind="liuguang",
     ),
     # 47 wraps the real check-in in an iframe at /47/checkin/; the wrapper page
@@ -1768,9 +1771,19 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         prefer_catalog_url=True,
         ready_rounds=20,
     ),
-    # 91token(91token.com)—— 2026-11-13 接入。标准 New API(v1.0.0-rc.40),
-    # LinuxDO/GitHub OAuth 登录,签到 /profile「立即签到」+ 确认门。通用 newapi_profile 通道。
-    _N("91token", "https://91token.com/profile", prefer_catalog_url=True),
+    # 91token(91token.com)—— 2026-11-13 接入,2026-11-27 起专用通道。标准
+    # New API(v1.0.0-rc.40)二开 fork,LinuxDO/GitHub OAuth 登录,但签到
+    # /profile「立即签到」先弹自研拼图安全验证(React Aria .slider__thumb),
+    # 通用 newapi_profile 通道只能停在滑块弹窗(11-27 晨批 FAIL:no_confirm)。
+    # 走 _91token_checkin:页内 IoU 求解 + CDP 真拖 thumb 释放自动 verify。
+    _B(
+        "91token",
+        "https://91token.com/profile",
+        signs=['button:has-text("立即签到")'],
+        already=['text=今日已签到', 'text=已签到'],
+        prefer_catalog_url=True,
+        kind="91token",
+    ),
     # iodevo(api.iodevo.com)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.49),
     # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
     _N("iodevo", "https://api.iodevo.com/profile", prefer_catalog_url=True),
@@ -1781,9 +1794,20 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # checkin_enabled=true, turnstile_check=true 仅登录侧),9222 已登录 mangoqwq,
     # 签到入口 /profile。通用 newapi_profile 通道。
     _N("xuehua", "https://api.209422.xyz/profile", prefer_catalog_url=True),
-    # xuehua-2(雪花公益·第二账号,仅 Windows)—— 2026-11-23 接入。双账号后缀先例,
-    # dispatch site_nodes 指派 win,Mac 不登记任务行避免双跑。通用 newapi_profile。
-    _N("xuehua-2", "https://api.209422.xyz/profile", prefer_catalog_url=True),
+    # xuehua-2 —— 2026-11-27 删除(站方换库 @mangoqqq 无账号需邀请码注册,用户弃用)。
+    # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API
+    # v1.0.0-rc.51, linuxdo_oauth=true,签到入口 /profile。通用 newapi_profile。
+    _N("birdman", "https://birdman.ipv64.de/profile", prefer_catalog_url=True),
+    # 717333(717333.xyz / Cortex AI 创作工作台)—— 2026-11-27 接入。自研 SPA
+    # 非 New API,LinuxDO Connect 登录,签到入口 /#/account,button「签到」
+    # → POST /api/auth/me/check-in(+50 次/天);已签翻「已签到」disabled。
+    _B(
+        "717333",
+        "https://717333.xyz/#/account",
+        signs=['button:has-text("签到")'],
+        already=['button:has-text("已签到")', 'text=已签到'],
+        prefer_catalog_url=True,
+    ),
     # chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系)—— 2026-11-24 接入。
     # /custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页(带 user_id+JWT token),
     # 与 sub2api.0api.me 同构但 iframe 特征与按钮 id 不同:泛化 sub2api_checkin,
@@ -2330,6 +2354,17 @@ def _adapter_from_yaml_entry(
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             login_url=str(entry.get("login_url", "") or "https://liuguang.ai/login"),
             kind="liuguang",
+        )
+    if kind == "91token":
+        # 91token.com 自研拼图滑块 → _91token_checkin(IoU 缺口定位 + CDP 拖动)。
+        return _B(
+            name, url or "https://91token.com/profile",
+            signs=list(signs) if signs is not None else ['button:has-text("立即签到")'],
+            already=list(already) if already is not None else ['text=今日已签到', 'text=已签到'],
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            login_url=str(entry.get("login_url", "") or ""),
+            kind="91token",
         )
     # browser (default)
     return _B(
@@ -10412,8 +10447,14 @@ async def nailao_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
 
 
 def is_liuguang_site(site_url: str) -> bool:
-    """liuguang.ai (流光集) 站判定 — 2026-11-25 接入."""
-    return "liuguang.ai" in (site_url or "").lower()
+    """liuguang.ai / llmlux.com (流光集 / LLMlux) 站判定.
+
+    2026-11-27 站点品牌迁移:liuguang.ai 跳 llmlux.com, 会话 cookie 只在新域
+    有效(旧域只剩导航 cookie → /api/account/checkin 401)。两域 API 协议相同,
+    判定函数同时认两个域, 迁移期 yaml/DB 旧 URL 仍能正确路由到本通道。
+    """
+    u = (site_url or "").lower()
+    return "liuguang.ai" in u or "llmlux.com" in u
 
 
 def is_liuguang_name(name: str) -> bool:
@@ -10422,6 +10463,137 @@ def is_liuguang_name(name: str) -> bool:
 
 
 _LIUGUANG_SLIDE_MAX_TRIES = 4
+
+# 2026-11-27 域名迁移 fallback: 旧域 liuguang.ai 会话已失效时自动切到新域。
+# 只在本站专用通道内换 URL 重开页面, 不动 yaml/DB 里的 catalog URL(那些
+# 由运维侧同步), 也不碰任何 cookie。新域 401 才真正判 auth_required。
+_LIUGUANG_MIGRATED_URL = "https://llmlux.com/chat?view=assets"
+_LIUGUANG_LEGACY_HOST = "liuguang.ai"
+
+
+def is_91token_site(site_url: str) -> bool:
+    """91token.com(91Token 工厂)站判定 — 自研拼图滑块签到专用通道."""
+    u = (site_url or "").lower()
+    return "91token.com" in u
+
+
+def is_91token_name(name: str) -> bool:
+    """91token 站点名称判定."""
+    return "91token" in (name or "").lower()
+
+
+# 91token 自研滑块:React Aria .slider__thumb + 拼图 bg/piece(data:image)。
+# 前端协议(从线上 bundle 还原):POST /api/user/daily-reward/captcha →
+# {id,width,height,piece_size,y,background,piece,expires_in};拖 thumb 释放(或
+# 点「验证」)→ POST .../captcha/verify {id,x} → {token} → 前端以
+# X-Captcha-Token 头 POST /api/user/daily-reward 完成签到。全程无轨迹校验,
+# 故本地页内求解 + CDP 真拖即可,不需要 slidex(其 provider 只覆盖阿里系)。
+_91TOKEN_SLIDE_MAX_TRIES = 4
+
+# 页内求解 JS: piece 是带 alpha 的拼图块(52x52,内缩 8px),bg 缺口被压暗,
+# 直接 masked-NCC 相关只有 0.3~0.5(会偏左 5~7px)。主判据用「缺口暗列形状
+# vs piece alpha 列占用」的 IoU(4/4 样本精确命中),NCC 仅作互证参考。
+_91TOKEN_SOLVE_JS = r"""async () => {
+  const bg = document.querySelector('img.block.w-full');
+  const pc = document.querySelector('img.pointer-events-none.absolute');
+  if (!bg || !pc) return { err: 'dom_missing' };
+  const load = (src) => new Promise((res, rej) => {
+    const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src;
+  });
+  const px = (im) => {
+    const c = document.createElement('canvas');
+    c.width = im.naturalWidth; c.height = im.naturalHeight;
+    const ctx = c.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(im, 0, 0);
+    return { w: c.width, h: c.height, d: ctx.getImageData(0, 0, c.width, c.height).data };
+  };
+  const bgim = px(await load(bg.src)), pcim = px(await load(pc.src));
+  const gray = (d, i) => d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+  const W = bgim.w, H = bgim.h, PS = pcim.w;
+  const topPct = parseFloat((pc.style.top || '0%').replace('%', '')) || 0;
+  const y = Math.round(topPct / 100 * H);
+  const ys = Math.max(0, y), ph = Math.min(H, y + PS) - ys;
+  const a = pcim.d;
+  const g2 = new Float64Array(PS * PS);
+  for (let cy = 0; cy < PS; cy++) for (let cx = 0; cx < PS; cx++)
+    g2[cy * PS + cx] = gray(a, (cy * PS + cx) * 4);
+  const g1 = new Float64Array(W * H);
+  for (let i = 0, j = 0; i < W * H; i++, j += 4) g1[i] = gray(bgim.d, j);
+  const mask = new Uint8Array(PS * PS);
+  let mcnt = 0;
+  for (let i = 3, j = 0; i < PS * PS * 4; i += 4, j++)
+    if (a[i] > 128) { mask[j] = 1; mcnt++; }
+  // NCC(暗化背景会让峰偏左 5~7px,只作互证)
+  let bestN = -2, nx = 0;
+  for (let x = 0; x <= W - PS; x++) {
+    let s1 = 0, s2 = 0, s11 = 0, s22 = 0, s12 = 0;
+    for (let cy = 0; cy < ph; cy++) for (let cx = 0; cx < PS; cx++) {
+      if (!mask[cy * PS + cx]) continue;
+      const v1 = g1[(ys + cy) * W + x + cx], v2 = g2[cy * PS + cx];
+      s1 += v1; s2 += v2; s11 += v1 * v1; s22 += v2 * v2; s12 += v1 * v2;
+    }
+    const n = mcnt || 1, d1 = s1 / n, d2 = s2 / n;
+    const num = s12 - n * d1 * d2;
+    const den = Math.sqrt(Math.max(1e-9, s11 - n * d1 * d1)) *
+                Math.sqrt(Math.max(1e-9, s22 - n * d2 * d2));
+    const c = num / den;
+    if (c > bestN) { bestN = c; nx = x; }
+  }
+  // IoU:缺口暗列(按行中位数 -25)的 x 占用 vs piece alpha 列占用
+  const band = [];
+  for (let cy = ys; cy < ys + ph; cy++) band.push(Array.from(g1.slice(cy * W, cy * W + W)));
+  const rowmed = band.map((r) => { const s = [...r].sort((p, q) => p - q); return s[Math.floor(r.length / 2)]; });
+  const colcnt = new Array(W).fill(0);
+  for (let cy = 0; cy < ph; cy++) for (let cx = 0; cx < W; cx++)
+    if (band[cy][cx] < rowmed[cy] - 25) colcnt[cx]++;
+  const tmpl = new Uint8Array(PS);
+  for (let cx = 0; cx < PS; cx++) {
+    let n = 0;
+    for (let cy = 0; cy < ph; cy++) if (mask[cy * PS + cx]) n++;
+    tmpl[cx] = n > 10 ? 1 : 0;
+  }
+  const tcnt = tmpl.reduce((s, v) => s + v, 0);
+  let bestI = -1, ix = 0;
+  for (let x = 0; x <= W - PS; x++) {
+    let inter = 0, extra = 0;
+    for (let cx = 0; cx < PS; cx++) {
+      const seg = colcnt[x + cx] >= 10 ? 1 : 0;
+      if (seg && tmpl[cx]) inter++;
+      if (seg && !tmpl[cx]) extra++;
+    }
+    const iou = (tcnt + extra) ? inter / (tcnt + extra) : 0;
+    if (iou > bestI) { bestI = iou; ix = x; }
+  }
+  // 两阶段投票: 与 IoU 峰值差 < 0.02 的候选(平票/假峰),按
+  // iou(x) + max(0, ncc(x-7)) 重排。背景暗化让 NCC 峰稳定偏左 5~7px,
+  // 故取候选 x-7 处的 NCC 作旁证——暗色假峰处 NCC 为负被丢弃。
+  // 窗口内取 score 最大者(严格大于才更新,同分自然取最左)。
+  let maxScore = -1, finalX = ix;
+  for (let x = 0; x <= W - PS; x++) {
+    let inter = 0, extra = 0;
+    for (let cx = 0; cx < PS; cx++) {
+      const seg = colcnt[x + cx] >= 10 ? 1 : 0;
+      if (seg && tmpl[cx]) inter++;
+      if (seg && !tmpl[cx]) extra++;
+    }
+    const iou = (tcnt + extra) ? inter / (tcnt + extra) : 0;
+    if (iou < bestI - 0.02) continue;
+    const j = Math.max(0, x - 7);
+    let s1 = 0, s2 = 0, s11 = 0, s22 = 0, s12 = 0;
+    for (let cy = 0; cy < ph; cy++) for (let cx = 0; cx < PS; cx++) {
+      if (!mask[cy * PS + cx]) continue;
+      const v1 = g1[(ys + cy) * W + j + cx], v2 = g2[cy * PS + cx];
+      s1 += v1; s2 += v2; s11 += v1 * v1; s22 += v2 * v2; s12 += v1 * v2;
+    }
+    const n = mcnt || 1, d1 = s1 / n, d2 = s2 / n;
+    const num = s12 - n * d1 * d2;
+    const den = Math.sqrt(Math.max(1e-9, s11 - n * d1 * d1)) *
+                Math.sqrt(Math.max(1e-9, s22 - n * d2 * d2));
+    const score = iou + Math.max(0, num / den);
+    if (score > maxScore) { maxScore = score; finalX = x; }
+  }
+  return { nccX: nx, ncc: bestN, iouX: finalX, iou: bestI, W, H, PS };
+}"""
 
 
 # ---------------------------------------------------------------------------
@@ -10535,10 +10707,24 @@ async def _liuguang_open_slider_ui(page) -> bool:
                     new MouseEvent('click', {bubbles: true, cancelable: true, view: window})
                 );
                 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+                // 2026-11-27 llmlux 新站默认弹「公告中心」遮罩,会拦截后续
+                // 菜单/claim 点击(实测停在 claim_unready)。先关掉它。
+                const noticeClose = document.querySelector('button.notice-close')
+                    || Array.from(document.querySelectorAll('button'))
+                        .find((e) => /我知道了|知道了/.test(e.innerText || ''));
+                if (noticeClose) {
+                    click(noticeClose);
+                    await sleep(1200);
+                }
                 const dialog = () => document.querySelector('.checkin-dialog');
-                // 浮层已开就直接到 claim;否则先开「更多功能」菜单
+                // 浮层已开就直接到 claim;否则先开「更多功能」菜单。
+                // 2026-11-27 llmlux 改版:页面有两个 .chat-asset-navigation
+                // (「返回创作」+「更多功能」),querySelector 命中前者会把页面
+                // 导航到 /chat,菜单根本不出。优先用 .chat-assets-entry 精确定位,
+                // 旧版 liuguang.ai 只有单个 .chat-asset-navigation 时兜底。
                 if (!dialog()) {
-                    const banner = document.querySelector('button.chat-asset-navigation');
+                    const banner = document.querySelector('button.chat-assets-entry')
+                        || document.querySelector('button.chat-asset-navigation');
                     if (!banner) return {ok: false, stage: 'no_banner'};
                     click(banner);
                     await sleep(1500);
@@ -10592,7 +10778,10 @@ async def _liuguang_slidex_remote_solve(page) -> bool:
     except Exception as e:
         print(f"  liuguang slidex: cdp endpoint unavailable: {e}", flush=True)
         return False
-    payload = {"type": "slider_cdp", "cdpEndpoint": ws, "attachUrlMatch": "liuguang.ai"}
+    # attachUrlMatch 是纯子串匹配(solver.py `match in candidate.url`,不支持
+    # 正则/多值)。滑块 UI 只在新域铺(liuguang.ai 401 时 fallback 换域后才走
+    # 兜底),所以匹配串用新域;旧域页面根本走不到滑块分支。
+    payload = {"type": "slider_cdp", "cdpEndpoint": ws, "attachUrlMatch": "llmlux.com"}
     for base in _liuguang_slidex_bases():
         try:
             resp = await asyncio.wait_for(
@@ -10682,7 +10871,9 @@ def _liuguang_slide_result(resp: dict) -> CheckinResult:
 
 
 async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
-    """liuguang.ai (流光集) 签到 — 2026-11-25 接入的滑块验证码专用流程.
+    """liuguang.ai / llmlux.com (流光集 / LLMlux) 签到 — 滑块验证码专用流程.
+
+    2026-11-27 品牌迁移: liuguang.ai 旧域会话失效时自动切 llmlux.com 重查。
 
     站点形态: Next.js SPA, 签到入口在顶部 banner「更多功能」→「每日签到」
     浮层, claim 后弹自研拼图滑块。UI 全链路是 React 状态机, 通用 browser
@@ -10705,10 +10896,28 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     status = await _liuguang_api(page, "/api/account/checkin")
     status_code = status.get("_http_status")
     if status_code in (401, 403):
-        return fail_result(
-            "auth_required", detail=f"/api/account/checkin HTTP {status_code}(9222 会话失效)",
-            adapter=kind, stage="auth",
-        )
+        # 2026-11-27 品牌迁移 liuguang.ai → llmlux.com: 旧域只剩导航 cookie,
+        # API 401 但会话实际在 new 域(实测新域 /api/account/checkin 200)。
+        # 旧域 401 时自动切新域重开页面再查一次——只换导航 URL, 不动 cookie,
+        # 新域仍 401 才真正判 auth_required。yaml/DB 的 catalog URL 由运维侧
+        # 同步, 这里运行时兜底保证迁移期晨批不因旧 URL 静默失败。
+        if _LIUGUANG_LEGACY_HOST in (site_url or "").lower():
+            print(
+                f"  liuguang: /api/account/checkin HTTP {status_code} on legacy domain, "
+                f"retrying migrated domain {_LIUGUANG_MIGRATED_URL}",
+                flush=True,
+            )
+            site_url = _LIUGUANG_MIGRATED_URL
+            if not await _liuguang_ensure_page(page, site_url, adapter):
+                return fail_result("cloudflare", adapter=kind)
+            status = await _liuguang_api(page, "/api/account/checkin")
+            status_code = status.get("_http_status")
+        if status_code in (401, 403):
+            return fail_result(
+                "auth_required",
+                detail=f"/api/account/checkin HTTP {status_code}(9222 会话失效,含迁移域 fallback)",
+                adapter=kind, stage="auth",
+            )
     if status_code is None or status_code != 200:
         page_txt = (await page_text(page, 300) or "").replace("\n", " ")
         if is_cloudflare(await page_url(page), page_txt):
@@ -10745,7 +10954,7 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                 adapter=kind, stage="captcha",
             )
         solved = await page.evaluate(
-            """async (puzzle) => {
+            """async ([puzzle, attempt]) => {
                 const {width: W, height: H, pieceWidth: PW, background: BG, piece: PC} = puzzle;
                 const load = (src) => new Promise((res, rej) => {
                     const im = new Image(); im.onload = () => res(im); im.onerror = rej; im.src = src;
@@ -10759,15 +10968,66 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                 };
                 const bg = px(await load(BG)), pc = px(await load(PC));
                 const gray = (d, i) => d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
-                // piece 非透明像素 (挑战图可能是 2x, 按比例归一到拼图坐标)
                 const scale = bg.w / W;
+
+                // ---- 算法 A (2026-11-27 新站主通道): 缺口轮廓峰对检测 ----
+                // 新版背景自带缺口块轮廓(左右竖向边缘 + 暗化填充),piece 是
+                // 全高竖条切片。在 piece 的 alpha y 带内算 bg 列边缘强度,
+                // 找间距 ≈ pieceWidth*scale 的强峰对,左峰即缺口左缘。
+                // 离线 + 真机实证 corr 0.26~0.47 全挂的题,峰对法一次过。
+                let y0 = 1e9, y1 = -1;
+                for (let cy = 0; cy < pc.h; cy++) for (let cx = 0; cx < pc.w; cx++) {
+                    if (pc.d[(cy * pc.w + cx) * 4 + 3] > 40) {
+                        if (cy < y0) y0 = cy; if (cy > y1) y1 = cy;
+                    }
+                }
+                const edge = new Float64Array(bg.w);
+                if (y1 >= y0) {
+                    for (let cx = 1; cx < bg.w; cx++) {
+                        let s = 0;
+                        for (let cy = y0; cy <= y1; cy++) {
+                            s += Math.abs(gray(bg.d, (cy * bg.w + cx) * 4) - gray(bg.d, (cy * bg.w + cx - 1) * 4));
+                        }
+                        edge[cx] = s;
+                    }
+                }
+                const sm = new Float64Array(bg.w);
+                for (let cx = 0; cx < bg.w; cx++) {
+                    let s = 0, n = 0;
+                    for (let k = -5; k <= 5; k++) {
+                        const j = cx + k;
+                        if (j >= 0 && j < bg.w) { s += edge[j]; n++; }
+                    }
+                    sm[cx] = s / n;
+                }
+                // 轮廓峰对间距: 主体宽 PW*scale≈116px, 但离线样本实测
+                // 左缘→右缘只有 ~80px(缺口块主体宽 40*2,116 含右侧凸起延伸)。
+                // 两种间距都试,取强度最高且位置最靠左的峰(缺口左缘)。
+                const gapPx = Math.max(20, Math.round(PW * scale));
+                const order = Array.from({length: Math.max(0, bg.w - 20)}, (_, i) => i + 10)
+                    .sort((a, b) => sm[b] - sm[a]);
+                let edgeX = null, edgeScore = 0;
+                let bestPair = null;
+                for (const a of order.slice(0, 40)) {
+                    for (const delta of [gapPx * 0.68, gapPx - 2, gapPx, gapPx + 2, gapPx + 8]) {
+                        const b = a + delta;
+                        if (b >= bg.w - 5) continue;
+                        const score = sm[a] + sm[b];
+                        if (!bestPair || score > bestPair.score) bestPair = { a, score };
+                    }
+                }
+                if (bestPair) {
+                    edgeX = Math.round(bestPair.a / scale * 10) / 10;
+                    edgeScore = Math.round(bestPair.score);
+                }
+
+                // ---- 算法 B (旧站/兜底): masked-NCC ----
                 const pts = [];
                 for (let cy = 0; cy < pc.h; cy++) for (let cx = 0; cx < pc.w; cx++) {
                     if (pc.d[(cy * pc.w + cx) * 4 + 3] > 40) {
                         pts.push([cx / scale, cy / scale, gray(pc.d, (cy * pc.w + cx) * 4)]);
                     }
                 }
-                // masked-NCC: 缺口 = piece 灰度与背景窗口相关系数最大的位置
                 const n = pts.length;
                 let pm = 0; for (const p of pts) pm += p[2]; pm /= n;
                 let pv = 0; for (const p of pts) pv += (p[2] - pm) ** 2; pv = Math.sqrt(pv) || 1;
@@ -10786,7 +11046,13 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                     const corr = cov / (pv * wv);
                     if (corr > best.c) best = { x: bxi, c: corr };
                 }
-                const targetX = Math.round(best.x * 10) / 10;
+                const nccX = Math.round(best.x * 10) / 10;
+
+                // 交替策略: 偶数次优先 NCC(旧站已验证主通道),奇数次用峰对
+                // (新站轮廓兜底)。峰对抓左/右缘有 ±几 px 歧义,故不设为首选;
+                // NCC 无结果时一律回峰对,任一算法都不会让整批卡死。
+                const useEdge = (attempt % 2 === 0 && edgeX !== null);
+                const targetX = useEdge ? edgeX : nccX;
                 // 拟人轨迹: 单调 x、起点 [0,0,0]、≤360 点, 服务端会拒绝直线/过快
                 const track = [[0, 0, 0]];
                 const steps = 30 + Math.floor(Math.random() * 8);
@@ -10800,9 +11066,10 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                     prev = x;
                     track.push([Math.round(total * t), x, Math.round((Math.random() * 2 - 1) * 1.4 * 10) / 10]);
                 }
-                return { targetX, corr: Math.round(best.c * 1000) / 1000, track, scale };
+                return { targetX, method: useEdge ? 'edge' : 'ncc', edgeX, edgeScore, nccX,
+                         corr: Math.round(best.c * 1000) / 1000, track, scale };
             }""",
-            puzzle,
+            [puzzle, attempt],
         )
         if not isinstance(solved, dict) or solved.get("err"):
             last_err = f"solve evaluate failed: {solved}"
@@ -10811,8 +11078,9 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
         target_x = solved.get("targetX")
         track = solved.get("track") or []
         print(
-            f"  liuguang: attempt {attempt} solve x={target_x} corr={solved.get('corr')} "
-            f"(scale={solved.get('scale')})",
+            f"  liuguang: attempt {attempt} solve[{solved.get('method')}] x={target_x} "
+            f"edge={solved.get('edgeX')}(score={solved.get('edgeScore')}) "
+            f"ncc={solved.get('nccX')}(corr={solved.get('corr')}) (scale={solved.get('scale')})",
             flush=True,
         )
         slide = await _liuguang_api(page, "/api/security/captcha/slide", "POST", {
@@ -10856,6 +11124,157 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
         )
 
     return fail_result("captcha_failed", detail=f"liuguang {last_err}", adapter=kind, stage="captcha")
+
+
+async def _91token_ensure_ui(page, site_url: str, adapter: SiteAdapter) -> bool:
+    """打开 /profile 并等到可交互; 已签到直接返回 False(调用方复查状态)."""
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception as e:
+        print(f"  91token goto warning (continuing): {e}", flush=True)
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 30, adapter.ready_rounds)
+    if await wait_out_cloudflare(page, CF_WAIT_S):
+        return False
+    return True
+
+
+async def _91token_open_slider(page) -> str:
+    """点「立即签到」铺出安全验证弹窗. 返回 ok / already / error."""
+    clicked = await page.evaluate("""() => {
+      const b = Array.from(document.querySelectorAll('button'))
+        .filter((e) => e.getBoundingClientRect().width > 0 && !e.disabled)
+        .find((e) => (e.innerText || '').includes('立即签到'));
+      if (b) { b.click(); return true; }
+      return false;
+    }""")
+    if not clicked:
+        # 页面上没有可点的「立即签到」——多半已签到
+        txt = await page_text(page, 500) or ""
+        if "已签到" in txt or "已领取" in txt:
+            return "already"
+        return "error"
+    # 前端有最长 2 秒网络检测,再渲染 React Aria 滑块
+    for _ in range(12):
+        await page.wait_for_timeout(400)
+        if await page.locator(".slider__thumb").count():
+            return "ok"
+    return "error"
+
+
+async def _91token_verify_via_ui(page, solved: dict) -> tuple[bool, str]:
+    """按给定 x 拖 thumb 释放触发 verify. 返回 (verify 是否成功,实发 x)."""
+    W, PS = solved["W"], solved["PS"]
+    target = int(solved["iouX"])
+    tb = await page.locator(".slider__thumb").bounding_box()
+    tr = await page.locator(".slider__track").bounding_box()
+    if not tb or not tr:
+        return False, "no_geometry"
+    sx, sy = tb["x"] + tb["width"] / 2, tb["y"] + tb["height"] / 2
+    # React Aria 拖动是「相对抓取点位移 × trackW/(max-min)」——thumb 中心
+    # 不在 track 起点(有 12px 内偏移),必须按位移算,不能按 track 绝对坐标。
+    delta = target / max(1, W - PS) * tr["width"]
+    await page.mouse.move(sx, sy)
+    await page.mouse.down()
+    steps = 25
+    for k in range(1, steps + 1):
+        jitter = math.sin(k / 3) * 1.2
+        await page.mouse.move(sx + delta * k / steps, sy + jitter)
+        await page.wait_for_timeout(20 + (k % 3) * 12)
+    await page.wait_for_timeout(120)
+    await page.mouse.up()
+    await page.wait_for_timeout(2000)
+    state = await page.evaluate("""() => {
+      const t = document.body.innerText || '';
+      return { modal: !!document.querySelector('.slider__thumb'),
+               done: /今日已签到|签到成功|已签到/.test(t) && !document.querySelector('.slider__thumb'),
+               fail: /失败或已过期|验证失败/.test(t) };
+    }""")
+    return (bool(state.get("done")), str(target))
+
+
+async def _91token_refresh_puzzle(page) -> bool:
+    """失败后点「刷新拼图」换新题; 返回是否点中."""
+    return bool(await page.evaluate("""() => {
+      const b = Array.from(document.querySelectorAll('button'))
+        .find((e) => (e.innerText || '').includes('刷新拼图'));
+      if (b) { b.click(); return true; }
+      return false;
+    }"""))
+
+
+async def _91token_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """91token.com 签到 — 自研拼图滑块专用流程(2026-11-27).
+
+    站点前端是 New API 二开 fork,但签到先弹自研拼图安全验证,通用
+    newapi_profile 通道点完「立即签到」只能停在滑块弹窗(no_confirm)。
+    本通道还原前端协议:立即签到 → 滑块弹窗 → 页内 IoU/NCC 求解缺口 x
+    → CDP 真拖 thumb 释放自动 verify(带会话 token,无需读取凭据) →
+    签到成功 toast / 已签到卡。失败点「刷新拼图」换题重试。
+    """
+    kind = "91token"
+    site_url = adapter.url or "https://91token.com/profile"
+    print(f"  91token flow: {adapter.name} -> {site_url}", flush=True)
+    if not await _91token_ensure_ui(page, site_url, adapter):
+        return fail_result("cloudflare", adapter=kind)
+
+    opened = await _91token_open_slider(page)
+    if opened == "already":
+        return confirmed_done_result("91token 今日已签到", adapter=kind)
+    if opened != "ok":
+        return fail_result(
+            "no_confirm",
+            detail="91token 未铺出安全验证弹窗(会话失效或签到入口变更)",
+            adapter=kind, stage="ui",
+        )
+
+    last_err = ""
+    for attempt in range(1, _91TOKEN_SLIDE_MAX_TRIES + 1):
+        try:
+            solved = await page.evaluate(_91TOKEN_SOLVE_JS)
+        except Exception as e:
+            last_err = f"solve JS: {e}"
+            break
+        if not isinstance(solved, dict) or solved.get("err"):
+            last_err = f"solve: {(solved or {}).get('err')}"
+            break
+        iou_x, ncc_x = int(solved["iouX"]), int(solved["nccX"])
+        agree = abs((ncc_x - 7) - iou_x) <= 6
+        print(
+            f"  91token: attempt {attempt} solve x={iou_x} "
+            f"(iou={solved['iou']:.2f}, ncc={ncc_x}({solved['ncc']:.2f}), agree={agree})",
+            flush=True,
+        )
+        # IoU 是主判据(4/4 样本精确); NCC 与 IoU-7 互证时再 strengthen 日志。
+        ok, posted = await _91token_verify_via_ui(page, solved)
+        if ok:
+            txt = await page_text(page, 600) or ""
+            m = re.search(r"(?:今天|今日)\s*\+\s*[¥￥$]?\s*([\d.]+)", txt)
+            reward = m.group(1) if m else None
+            detail = "91token 滑块验证通过并签到成功"
+            if reward:
+                detail += f" (+¥{reward})"
+            return ok_result(
+                "OK", adapter=kind, detail=detail,
+                action=ActionEvidence(
+                    kind="cdp_drag", target=".slider__thumb → captcha/verify",
+                    attempted_at=datetime.now().isoformat(timespec="seconds"),
+                ),
+                confirmation=dom_confirmation(
+                    f"签到成功 今天 +¥{reward}" if reward else "已签到", done_state=True
+                ),
+                pre_state="PENDING", post_state="DONE", transition="PENDING_TO_DONE",
+                attribution="runner",
+            )
+        last_err = f"verify x={posted} not accepted (iou={solved['iou']:.2f})"
+        if attempt < _91TOKEN_SLIDE_MAX_TRIES:
+            if not await _91token_refresh_puzzle(page):
+                break
+            await page.wait_for_timeout(2200)
+    return fail_result(
+        "captcha_failed", detail=f"91token {last_err}", adapter=kind, stage="confirm",
+        keep_pending=True,
+    )
 
 
 def is_howtofix_site(site_url: str) -> bool:
@@ -14742,6 +15161,11 @@ async def legacy_checkin_on_page(
         # 走还原的三段式 API 流程(challenge → slide → checkin POST)。
         if kind == "liuguang" or is_liuguang_site(site_url) or is_liuguang_name(adapter.name):
             return await liuguang_checkin(page, adapter, browser=browser)
+        # 91token 2026-11-27: /profile 立即签到弹自研拼图安全验证,通用
+        # newapi_profile 通道停在 no_confirm(拖动滑块完成拼图)。专用通道页内
+        # IoU 定位缺口 + CDP 真拖 thumb,释放自动 verify → 签到成功。
+        if kind == "91token" or is_91token_site(site_url) or is_91token_name(adapter.name):
+            return await _91token_checkin(page, adapter, browser=browser)
         # fengwind 专属窗口守卫(业务根因,2026-09-07):读服务端 /api/checkin/status 的
         # next_reset_at。今日新周期未开时页面残留昨日「已签到」,通用 already 会误判
         # ALREADY 并把 daily_tasks 标 done,使 cron 跳过真实可签时段。本轮守卫只作用于

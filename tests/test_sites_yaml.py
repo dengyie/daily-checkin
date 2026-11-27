@@ -1160,8 +1160,10 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIsNone(get_account_credential("ajimage"))
 
     def test_yaml_registers_91token_entry(self):
-        """91token(91token.com) 2026-11-13 接入:标准 LinuxDO/GitHub OAuth + New API 站,
-        newapi_profile 通道,/profile,prefer_catalog_url,无自定义选择器。"""
+        """91token(91token.com) 2026-11-13 接入,2026-11-27 改专用通道:
+        /profile「立即签到」弹自研拼图安全验证(React Aria .slider__thumb),
+        通用 newapi_profile 停在 no_confirm,走 _91token_checkin(IoU 定位 +
+        CDP 真拖 thumb 释放自动 verify)。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -1174,22 +1176,119 @@ class TestSitesYaml(unittest.TestCase):
             _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
         )
         a = _adapter_from_yaml_entry(entry)
-        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.kind, "91token")
         self.assertEqual(a.url, "https://91token.com/profile")
-        self.assertEqual(a.login_url, "")
-        # 标准 New API 默认前端:走通用「签到/已签到」判定,无需自定义选择器
-        self.assertIn("签到", " ".join(a.sign_selectors))
+        # 91token 专用通道:signs 锁「立即签到」按钮,已签判定用「已签到」
+        self.assertIn("立即签到", " ".join(a.sign_selectors))
         self.assertIn("已签到", " ".join(a.already_selectors))
         self.assertTrue(a.prefer_catalog_url)
         resolved = resolve_site("91token", "https://91token.com/profile")
         self.assertEqual(resolved.url, "https://91token.com/profile")
-        self.assertEqual(resolved.kind, "newapi_profile")
+        self.assertEqual(resolved.kind, "91token")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "91token"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 91token")
-        self.assertEqual(builtin_entry.kind, "newapi_profile")
+        self.assertEqual(builtin_entry.kind, "91token")
         self.assertEqual(builtin_entry.url, "https://91token.com/profile")
         # LinuxDO/GitHub OAuth 站:不应登记账密(依赖共享 9222 会话)
         self.assertIsNone(get_account_credential("91token"))
+
+    def test_yaml_registers_birdman_entry(self):
+        """birdman(birdman.ipv64.de / 社会你鸟人) 2026-11-27 接入:
+        标准 New API v1.0.0-rc.51 / LinuxDO OAuth,通用 newapi_profile 通道。
+        """
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "birdman"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 birdman 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://birdman.ipv64.de/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("birdman", "https://birdman.ipv64.de/profile")
+        self.assertEqual(resolved.url, "https://birdman.ipv64.de/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "birdman"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 birdman")
+        self.assertEqual(builtin.url, "https://birdman.ipv64.de/profile")
+        # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("birdman"))
+
+    def test_yaml_registers_717333_entry(self):
+        """717333(717333.xyz / Cortex AI 创作工作台) 2026-11-27 接入:
+        自研 SPA 非 New API,LinuxDO 登录,/#/account「签到」→ POST
+        /api/auth/me/check-in(+50 次/天),已签翻「已签到」disabled。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "717333"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 717333 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://717333.xyz/#/account")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertIn("签到", " ".join(a.sign_selectors))
+        self.assertIn("已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("717333", "https://717333.xyz/#/account")
+        self.assertEqual(resolved.url, "https://717333.xyz/#/account")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "717333"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 717333")
+        self.assertEqual(builtin.url, "https://717333.xyz/#/account")
+        # LinuxDO 登录站:依赖共享 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("717333"))
+
+    def test_yaml_xuehua_2_removed(self):
+        """xuehua-2 2026-11-27 删除:站方换库 @mangoqqq 无账号需邀请码注册,
+        yaml 与内置 adapter 都不得再登记(墓碑在 DB,防复活)。"""
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        names = [e.get("name") for e in data.get("sites", [])]
+        self.assertNotIn("xuehua-2", names)
+        from stealth_checkin_runner import _BUILTIN_SITE_ADAPTERS
+        self.assertNotIn("xuehua-2", [b.name for b in _BUILTIN_SITE_ADAPTERS])
+
+    def test_91token_slider_channel_contract(self):
+        """91token 自研滑块通道合同:_91token_checkin 页内 IoU 求解 + CDP 拖动。
+
+        锁定的关键事实(2026-11-27 真机取证):
+        - 判定函数认 91token.com 域与名称;
+        - 求解 JS 用缺口暗列形状 vs piece alpha 的 IoU 做主判据(masked-NCC 在
+          压暗背景上会偏左 5~7px,仅互证);
+        - 拖动按「相对 thumb 中心位移 × trackW/(W-PS)」(React Aria 相对抓取点
+          缩放,不能按 track 绝对坐标);
+        - verify 由释放自动触发(协议 {id,x}),失败点「刷新拼图」换题重试。
+        """
+        import inspect
+        import stealth_checkin_runner as r
+        self.assertTrue(r.is_91token_site("https://91token.com/profile"))
+        self.assertTrue(r.is_91token_name("91token"))
+        self.assertFalse(r.is_91token_site("https://example.com/profile"))
+        self.assertEqual(r._91TOKEN_SLIDE_MAX_TRIES, 4)
+        src = inspect.getsource(r._91token_checkin)
+        self.assertIn("_91TOKEN_SOLVE_JS", src)
+        self.assertIn("刷新拼图", src)
+        drag_src = inspect.getsource(r._91token_verify_via_ui)
+        self.assertIn("slider__thumb", drag_src)
+        self.assertIn("delta", drag_src)
+        # 求解 JS 合同:IoU 主判据 + NCC 互证,读 piece.style.top 对齐 y 带;
+        # DOM 选择器(img.block.w-full / img.pointer-events-none.absolute)锁定
+        js = r._91TOKEN_SOLVE_JS
+        self.assertIn("iouX", js)
+        self.assertIn("nccX", js)
+        self.assertIn("pc.style.top", js)
+        self.assertIn("img.pointer-events-none.absolute", js)
 
     def test_yaml_registers_howtofix_entry(self):
         """howtofix(howtofix.id) 2026-11-14 接入:New API 外壳但网页签到被服务端
@@ -2465,10 +2564,10 @@ class TestSitesYaml(unittest.TestCase):
         )
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "liuguang", "自研滑块走 liuguang_checkin 专用通道")
-        self.assertEqual(a.url, "https://liuguang.ai/chat?view=assets")
+        self.assertEqual(a.url, "https://llmlux.com/chat?view=assets")
         self.assertTrue(a.prefer_catalog_url)
         resolved = resolve_site("liuguang", "https://liuguang.ai/chat?view=assets")
-        self.assertEqual(resolved.url, "https://liuguang.ai/chat?view=assets")
+        self.assertEqual(resolved.url, "https://llmlux.com/chat?view=assets")
         self.assertEqual(resolved.kind, "liuguang")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "liuguang"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 liuguang")
@@ -2538,6 +2637,32 @@ class TestSitesYaml(unittest.TestCase):
                 else:
                     os.environ[k] = v
 
+    def test_liuguang_domain_migration_fallback(self):
+        """2026-11-27 品牌迁移 liuguang.ai → llmlux.com:旧域会话 cookie 失效
+        (只剩 aijuhe_nav,/api/account/checkin 401),新域 API 200。锁定:
+        1) is_liuguang_site 两域都认(迁移期 yaml/DB 旧 URL 正确路由);
+        2) 迁移常量指向新域;3) attachUrlMatch 是纯子串匹配(solver.py
+        `match in candidate.url`),必须用单域串 llmlux.com——带 `|` 的
+        多域串永远匹配不到。"""
+        from stealth_checkin_runner import (
+            is_liuguang_site,
+            _LIUGUANG_MIGRATED_URL,
+            _LIUGUANG_LEGACY_HOST,
+        )
+
+        self.assertTrue(is_liuguang_site("https://liuguang.ai/chat?view=assets"))
+        self.assertTrue(is_liuguang_site("https://llmlux.com/chat?view=assets"))
+        self.assertFalse(is_liuguang_site("https://ai.chatflowsai.com/custom/daily-checkin"))
+        self.assertTrue(_LIUGUANG_MIGRATED_URL.startswith("https://llmlux.com/"))
+        self.assertEqual(_LIUGUANG_LEGACY_HOST, "liuguang.ai")
+
+        # attachUrlMatch 契约: 读 runner 源码里的 payload 字面量,确认单域子串
+        import inspect
+        import stealth_checkin_runner as r
+        src = inspect.getsource(r._liuguang_slidex_remote_solve)
+        self.assertIn('"attachUrlMatch": "llmlux.com"', src)
+        self.assertNotIn("|", src.split("attachUrlMatch")[1].split("}")[0])
+
     def test_liuguang_slider_ui_preparation_dispatches_clicks(self):
         """P0 修复回归(2026-11-25 review):slidex slider_cdp 是附着式求解,
         远端只操作已有 DOM —— _liuguang_open_slider_ui 必须先把 UI 铺到
@@ -2569,6 +2694,24 @@ class TestSitesYaml(unittest.TestCase):
         # 铺 UI 成功 → solve 才有机会被调
         page2 = _FakePage({"ok": True})
         self.assertTrue(asyncio.run(r._liuguang_open_slider_ui(page2)))
+
+    def test_liuguang_slider_ui_llmlux_selectors(self):
+        """2026-11-27 llmlux 改版 UI 铺层修复:页面有两个 .chat-asset-navigation
+        (「返回创作」+「更多功能」),querySelector 命中前者会导航到 /chat,
+        菜单不出(no_tile);且新站默认弹「公告中心」遮罩拦截后续点击。
+        锁定铺层 JS:1) 优先 .chat-assets-entry 精确定位;2) 先关公告
+        (.notice-close 或「我知道了」)。"""
+        import inspect
+        import stealth_checkin_runner as r
+
+        src = inspect.getsource(r._liuguang_open_slider_ui)
+        # 公告关闭必须在菜单打开之前
+        self.assertIn("notice-close", src)
+        self.assertIn("我知道了", src)
+        self.assertLess(src.index("notice-close"), src.index("chat-assets-entry"))
+        # 入口选择器优先级:assets-entry 优先,旧版 navigation 兜底
+        self.assertIn("button.chat-assets-entry", src)
+        self.assertIn("|| document.querySelector('button.chat-asset-navigation')", src)
 
 
 if __name__ == "__main__":

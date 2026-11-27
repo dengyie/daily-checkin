@@ -1686,16 +1686,21 @@ sites:
     already:
       - 'text=今日已签到'
       - 'button:has-text("今日已签到")'
-  # 91token(91token.com / 91Token工厂)—— 2026-11-13 接入。
-  # 标准 New API(version=v1.0.0-rc.40, checkin_enabled=true, linuxdo_oauth=true,
-  # github_oauth=true, password_login_enabled=true, turnstile_check=true)。
-  # /api/user/checkin 接口 401 AUTH_UNAUTHORIZED。
-  # 签到入口 /profile，走标准 newapi_profile 流程：/profile → 点「立即签到」+ 确认门。
-  # LinuxDO/GitHub OAuth 站，依赖共享 9222 会话，不登记账密。
+  # 91token(91token.com / 91Token工厂)—— 2026-11-13 接入,2026-11-27 改专用通道。
+  # New API(v1.0.0-rc.40)二开 fork,但 /profile「立即签到」先弹自研拼图安全验证
+  # (React Aria .slider__thumb + POST /api/user/daily-reward/captcha/verify {id,x}),
+  # 通用 newapi_profile 只能停在 no_confirm(拖动滑块完成拼图)。
+  # 走 _91token_checkin:页内 IoU 缺口定位 + CDP 真拖 thumb 释放自动 verify。
+  # LinuxDO/GitHub OAuth 站,依赖共享 9222 会话,不登记账密。
   - name: '91token'
     url: https://91token.com/profile
-    kind: newapi_profile
+    kind: 91token
     prefer_catalog_url: true
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'text=今日已签到'
+      - 'text=已签到'
 
   # iodevo(api.iodevo.com / IODEVO API)—— 2026-11-16 接入。
   # 标准 New API(version=v1.0.0-rc.49, checkin_enabled=true, linuxdo_oauth=true,
@@ -1730,15 +1735,32 @@ sites:
     kind: newapi_profile
     prefer_catalog_url: true
 
-  # xuehua-2(api.209422.xyz / 雪花公益·第二账号,仅 Windows)—— 2026-11-23 接入。
-  # 双账号同站后缀命名先例(hiyo-2/apikey.casa-2):独立条目与主条目同构,
-  # dispatch site_nodes 指派 win(pxed dispatch.db),Mac DB 不登记任务行避免双跑,
-  # 不投影 Obsidian(用户决策,同 hiyo/relayfor)。
-  # win 侧 LinuxDO 账号 @mangoqqq(9222 会话已登录),未登录时 newapi_profile 通道
-  # 自带 LinuxDO SSO 兜底自动登录。
-  - name: 'xuehua-2'
-    url: https://api.209422.xyz/profile
+  # xuehua-2(api.209422.xyz / 雪花公益·第二账号,仅 Windows)—— 2026-11-23 接入,
+  # 2026-11-27 删除:站方换库/清号后 @mangoqqq 无账号,再登录需邀请码注册(非自动化可解),用户决定弃用。
+  # 双账号后缀命名先例(hiyo-2/apikey.casa-2)保留:独立条目与主条目同构,
+  # dispatch site_nodes 指派 win,Mac DB 不登记任务行避免双跑,不投影 Obsidian。
+
+  # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API v1.0.0-rc.51
+  # (checkin_enabled=true, linuxdo_oauth=true, turnstile_check=false, quota_per_unit=500000),
+  # 签到入口 /profile,通用 newapi_profile 通道 + LinuxDO SSO 兜底(9222 会话复用)。
+  - name: 'birdman'
+    url: https://birdman.ipv64.de/profile
     kind: newapi_profile
+    prefer_catalog_url: true
+
+  # 717333(717333.xyz / Cortex AI 创作工作台)—— 2026-11-27 接入。自研 SPA
+  # (title「Cortex · AI 创作工作台」, 非 New API:/api/status 需 admin key),
+  # LinuxDO Connect 登录(9222 已登录 mango),不登记账密。签到入口 /#/account:
+  # button「签到」→ POST /api/auth/me/check-in(取证 28→78, +50 次/天),
+  # 已签后按钮翻「已签到」disabled(每日额度 08:00 重置)。通用 browser 通道。
+  - name: '717333'
+    url: https://717333.xyz/#/account
+    kind: browser
+    signs:
+      - 'button:has-text("签到")'
+    already:
+      - 'button:has-text("已签到")'
+      - 'text=已签到'
     prefer_catalog_url: true
 
   # chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系)—— 2026-11-24 接入。
@@ -1879,10 +1901,10 @@ sites:
       - 'button.ck-go:has-text("今日已签到")'
       - 'text=今天已签到'
 
-  # liuguang(liuguang.ai / 流光集)—— 2026-11-25 接入。
-  # Next.js SPA,签到入口藏在顶部 banner「更多功能」→「每日签到」浮层,claim
-  # 需过自研拼图滑块(非第三方 SDK),通用 browser 通道不可覆盖。专用流程
-  # liuguang_checkin 走三段式 API(页面内 fetch,同源会话):
+  # liuguang(liuguang.ai → llmlux.com / 流光集 → LLMlux)—— 2026-11-25 接入,
+  # 2026-11-27 品牌迁移:旧域跳新域,会话 cookie 只在 llmlux.com 有效(旧域
+  # /api/account/checkin 401),runner 内置旧域 401 自动切新域 fallback。
+  # Next.js SPA,签到走三段式 API(页面内 fetch,同源会话):
   #   GET /api/account/checkin → POST /api/security/captcha {purpose:'checkin'}
   #   → 求解缺口(masked-NCC,挑战图 2x 分辨率,x 按 scale 归一到拼图坐标)
   #   → POST /api/security/captcha/slide {purpose,nonce,x,track} → 拿 ticket
@@ -1891,7 +1913,8 @@ sites:
   # (429/401/403 除外)。9222 已登录 mangoqwq,LinuxDO OAuth,不登记账密。
   # 奖励 0.1 积分/天,北京 0 点重置(每日 00:00 更新)。
   - name: 'liuguang'
-    url: https://liuguang.ai/chat?view=assets
+    url: https://llmlux.com/chat?view=assets
+    login_url: https://llmlux.com/login
     kind: liuguang
     prefer_catalog_url: true
     signs:

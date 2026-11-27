@@ -72,12 +72,16 @@ class TestDynamicAdapterInheritance(unittest.TestCase):
         self.assertIn('button:has-text("今日已签到")', resolved.already_selectors)
 
     def test_resolve_site_inherits_newapi_profile(self):
-        """91token-win should inherit 91token's newapi_profile configuration and url."""
+        """91token-win should inherit 91token's slider-channel configuration and url.
+
+        2026-11-27 起 91token 走自研拼图滑块专用通道(kind=91token),派生站
+        (-win/-2)经 resolve_derivative_base_name 继承同款配置。
+        """
         resolved = resolve_site("91token-win", "")
         self.assertIsNotNone(resolved)
         self.assertEqual(resolved.name, "91token-win")
         self.assertEqual(resolved.url, "https://91token.com/profile")
-        self.assertEqual(resolved.kind, "newapi_profile")
+        self.assertEqual(resolved.kind, "91token")
         self.assertTrue(resolved.prefer_catalog_url)
 
     def test_resolve_site_respects_explicit_catalog_entry_over_inheritance(self):
