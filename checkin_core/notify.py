@@ -9,8 +9,8 @@ import urllib.request
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 MAX_TG_TEXT_LEN = 4000
 
-# AutoNexus Agent 告警委派配置
-AUTONEXUS_ALERT_URL = os.environ.get("AUTONEXUS_ALERT_URL", "http://10.144.144.31:9230/api/v1/alerts/ingest")
+# AutoNexus Agent 告警委派配置（面板宿主 2026-11-26 起 = tencent-lh mesh .1；pxed .31 已报废销毁）
+AUTONEXUS_ALERT_URL = os.environ.get("AUTONEXUS_ALERT_URL", "http://10.144.144.1:9230/api/v1/alerts/ingest")
 AUTONEXUS_ALERT_TOKEN = os.environ.get("AUTONEXUS_ALERT_TOKEN") or os.environ.get("FLEET_AUTH_TOKEN") or ""
 AUTONEXUS_AGENT_ENABLED = os.environ.get("AUTONEXUS_AGENT_ENABLED", "true").lower() in ("1", "true", "yes", "on")
 

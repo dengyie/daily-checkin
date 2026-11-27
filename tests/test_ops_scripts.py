@@ -60,8 +60,8 @@ class SyncDbToPanelContractTests(unittest.TestCase):
 
     def test_env_defaults_and_skip_guard(self):
         text = _read("sync-db-to-panel.ps1")
-        self.assertIn("pxed-direct", text)
-        self.assertIn("/data/daily-checkin/data/system-win.db", text)
+        self.assertIn("tencent-lh", text)
+        self.assertIn("/opt/daily-checkin/data/system-win.db", text)
         self.assertIn("DAILY_CHECKIN_DB not set or missing, skip", text)
 
 
@@ -89,10 +89,19 @@ class RunCheckinWinContractTests(unittest.TestCase):
         self.assertIn("stealth_checkin_runner.py", text)
         self.assertIn('"--cdp", "9222"', text)
 
+    def test_cdp_connect_timeout_widened_for_cold_start(self):
+        """2026-11-27: 晨批 CDP 冷连接瞬态导致 run81 exit=2,
+        ps1 放宽 CONNECT_TIMEOUT_S/RETRIES 抗冷连(实测冷 15s/热 0.5s)。"""
+        text = _read("run-checkin-win.ps1")
+        self.assertIn("CONNECT_TIMEOUT_S", text)
+        self.assertIn("45.0", text)
+        self.assertIn("CONNECT_RETRIES", text)
+        self.assertIn('"4"', text)
+
     def test_post_batch_sync_targets_win_replica(self):
         text = _read("run-checkin-win.ps1")
         self.assertIn("DAILY_CHECKIN_SYNC_REMOTE_PATH", text)
-        self.assertIn("/data/daily-checkin/data/system-win.db", text)
+        self.assertIn("/opt/daily-checkin/data/system-win.db", text)
         self.assertIn("sync-db-to-panel.ps1", text)
 
 

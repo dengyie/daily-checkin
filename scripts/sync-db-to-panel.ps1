@@ -3,15 +3,15 @@
 # panel host renames it into place, so panel readers never see a torn DB.
 # Env (set by launch-dispatch-agent-win.ps1 / deployment):
 #   DAILY_CHECKIN_DB                local authoritative DB
-#   DAILY_CHECKIN_SYNC_SSH_ALIAS    panel ssh alias (default pxed-direct)
+#   DAILY_CHECKIN_SYNC_SSH_ALIAS    panel ssh alias (default tencent-lh; pxed 已报废)
 #   DAILY_CHECKIN_SYNC_REMOTE_PATH  replica path (default system-win.db)
 
 $ErrorActionPreference = "Stop"
 $env:PYTHONUTF8 = "1"
 
 $Db          = $env:DAILY_CHECKIN_DB
-$SshAlias    = if ($env:DAILY_CHECKIN_SYNC_SSH_ALIAS) { $env:DAILY_CHECKIN_SYNC_SSH_ALIAS } else { "pxed-direct" }
-$RemotePath  = if ($env:DAILY_CHECKIN_SYNC_REMOTE_PATH) { $env:DAILY_CHECKIN_SYNC_REMOTE_PATH } else { "/data/daily-checkin/data/system-win.db" }
+$SshAlias    = if ($env:DAILY_CHECKIN_SYNC_SSH_ALIAS) { $env:DAILY_CHECKIN_SYNC_SSH_ALIAS } else { "tencent-lh" }
+$RemotePath  = if ($env:DAILY_CHECKIN_SYNC_REMOTE_PATH) { $env:DAILY_CHECKIN_SYNC_REMOTE_PATH } else { "/opt/daily-checkin/data/system-win.db" }
 $RemoteDir   = ($RemotePath -replace '/[^/]+$', '')
 $RemoteTmp   = "$RemoteDir/.system.db.incoming"
 

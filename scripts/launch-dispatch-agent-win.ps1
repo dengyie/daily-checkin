@@ -33,13 +33,13 @@ if (-not $env:DAILY_CHECKIN_DISPATCH_TOKEN) {
 }
 $env:DAILY_CHECKIN_DISPATCH_CALLBACK_URL = "https://check-api.mangoqwq.com"
 $env:DAILY_CHECKIN_DISPATCH_BIND = "127.0.0.1"
-$env:DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS = "pxed-direct"
+$env:DAILY_CHECKIN_DISPATCH_TUNNEL_ALIAS = "tencent-lh"  # 2026-11-26 pxed 报废
 $env:DAILY_CHECKIN_DISPATCH_TUNNEL_REMOTE_PORT = "19778"   # per-node tunnel port on the panel host
 # Node-side proxies (clash/sing-box) intermittently kill outbound TLS to the
 # panel's public domain — route result/heartbeat callbacks through a second
 # ssh -L loopback tunnel to the panel API instead (agent rewrites its
 # callback URL automatically when this alias is set).
-$env:DAILY_CHECKIN_CALLBACK_TUNNEL_ALIAS = "pxed-direct"
+$env:DAILY_CHECKIN_CALLBACK_TUNNEL_ALIAS = "tencent-lh"
 $env:DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT = "19780"
 # Windows morning batch (DailyCheckinRun) also fires at 08:10 -> same quiet window.
 $env:DAILY_CHECKIN_AGENT_QUIET_WINDOW = "07:30-08:45"

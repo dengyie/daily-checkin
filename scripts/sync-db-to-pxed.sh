@@ -23,8 +23,8 @@ set -uo pipefail
 export PATH="/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 DB="${DAILY_CHECKIN_DB:-}"
-SSH_ALIAS="${DAILY_CHECKIN_SYNC_SSH_ALIAS:-pxed-direct}"
-REMOTE_PATH="${DAILY_CHECKIN_SYNC_REMOTE_PATH:-/data/daily-checkin/data/system.db}"
+SSH_ALIAS="${DAILY_CHECKIN_SYNC_SSH_ALIAS:-tencent-vps}"
+REMOTE_PATH="${DAILY_CHECKIN_SYNC_REMOTE_PATH:-/opt/daily-checkin/data/system.db}"
 # POSIX dirname, not zsh's `${path}` + history-modifier syntax: the shebang
 # only governs direct execution — `bash script.sh` (e.g. an operator one-liner
 # sourcing env.sh) would die with "h: unbound variable" under `set -u`
