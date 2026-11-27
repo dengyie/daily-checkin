@@ -367,6 +367,21 @@ class TestRelayForLoanCycle(unittest.TestCase):
         self.assertNotIn("clear_localstorage", lower)
         self.assertNotIn("clear_all", lower)
 
+    def test_session_expiry_gate_before_no_button(self):
+        """2026-11-28 P2-4: LinuxDO 会话逸出落 /auth/?mode=login 时页面无借/还
+        按钮,旧逻辑一路走到第 10 步误报 no_button(误导运维查 DOM 漂移)。
+        契约:第 9.5 步先按 URL/页面文案判登录态,走 try_linuxdo_sso 修复,
+        SSO 失败报 auth_required(经 result_from_sso_failure),不再裸报 no_button。"""
+        import inspect
+        src = inspect.getsource(self.m.relayfor_checkin)
+        self.assertIn("mode=login", src)
+        self.assertIn("try_linuxdo_sso", src)
+        self.assertIn("result_from_sso_failure", src)
+        self.assertIn('"auth_required"', src)
+        # SSO 重探复用既有按钮池,不另造 selector
+        self.assertIn("RELAYFOR_BORROW_SELECTORS", src)
+        self.assertIn("RELAYFOR_REPAY_SELECTORS", src)
+
     def _run_handler(self, fake_locators_by, page_text="", page_text_after=None, click_error=None, adapter=None,
                      repay_grace_s=0.0, click_error_after=None):
         """Run relayfor_checkin against a controllable FakePage.

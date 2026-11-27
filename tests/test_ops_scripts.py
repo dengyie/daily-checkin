@@ -33,6 +33,14 @@ class SyncDbToPxedContractTests(unittest.TestCase):
         # rename happens on the remote host after scp succeeds
         self.assertIn("mv", text)
 
+    def test_default_targets_tencent_vps(self):
+        """2026-11-26 pxed 报废迁移:默认别名/路径必须钉在面板宿主新址,
+        防止回退到已下线的 pxed-direct(该串不得再出现在活跃赋值中)。"""
+        text = _read("sync-db-to-pxed.sh")
+        self.assertIn("tencent-vps", text)
+        self.assertIn("/opt/daily-checkin/data/system.db", text)
+        self.assertNotIn("pxed-direct =", text)
+
     def test_missing_db_env_skips(self):
         text = _read("sync-db-to-pxed.sh")
         self.assertIn("DAILY_CHECKIN_DB", text)
@@ -103,6 +111,8 @@ class RunCheckinWinContractTests(unittest.TestCase):
         self.assertIn("DAILY_CHECKIN_SYNC_REMOTE_PATH", text)
         self.assertIn("/opt/daily-checkin/data/system-win.db", text)
         self.assertIn("sync-db-to-panel.ps1", text)
+        # alias 必须显式钉到面板宿主:2026-11-26 pxed 报废后旧别名静默超时
+        self.assertIn('DAILY_CHECKIN_SYNC_SSH_ALIAS = "tencent-lh"', text)
 
 
 class WinLauncherContractTests(unittest.TestCase):
@@ -122,6 +132,23 @@ class WinLauncherContractTests(unittest.TestCase):
         self.assertIn("GetEnvironmentVariable", text)  # never hardcodes the token
         # keeps the executor-node DB independent from the Mac node
         self.assertIn("E:\\project\\daily-checkin\\data\\system.db", text)
+
+    def test_dispatch_agent_launcher_sync_targets_panel_replica(self):
+        """2026-11-28 P1-1: launcher 是 resident agent 的顶层 env,压过
+        sync-db-to-panel.ps1 的默认值;漏迁 pxed-direct 会让 agent 回调后的
+        _sync_db 全部打到已报废主机,晨批外 win 副本永久 stale。"""
+        text = _read("launch-dispatch-agent-win.ps1")
+        self.assertIn('DAILY_CHECKIN_SYNC_SSH_ALIAS = "tencent-lh"', text)
+        self.assertNotIn("pxed-direct", text)
+        self.assertIn('DAILY_CHECKIN_SYNC_REMOTE_PATH = "/opt/daily-checkin/data/system-win.db"', text)
+        self.assertNotIn("/data/daily-checkin/data/system-win.db", text)
+
+    def test_dispatch_agent_launcher_cdp_cold_connect_widened(self):
+        """2026-11-28 P2-1: agent 派发的 runner 子进程继承本 env,冷连参数
+        必须与晨批(run-checkin-win.ps1)一致,否则面板直推作业复现 run81 exit=2。"""
+        text = _read("launch-dispatch-agent-win.ps1")
+        self.assertIn('$env:CONNECT_TIMEOUT_S = "45.0"', text)
+        self.assertIn('$env:CONNECT_RETRIES = "4"', text)
 
     def test_hidden_vbs_launcher_targets_agent_ps1(self):
         text = _read("start-dispatch-agent-win-hidden.vbs")

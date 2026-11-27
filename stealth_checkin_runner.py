@@ -8759,6 +8759,103 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             attribution="precheck",
         )
 
+    # 9.5 会话过期守门:2026-11-28 实证,LinuxDO SSO 会话逸出时站点落在
+    # /auth/?mode=login,页面上借/还按钮全部不存在 → 流程一路走到这里被误报
+    # no_button。登录页是硬证据,先走 SSO 修复再重探一轮,仍无按钮才报
+    # auth_required(而非 no_button 误导运维去查 DOM 漂移)。
+    if not actions_executed and not done and not card_settled:
+        body_text = await _try_page_text(page, RELAYFOR_TEXT_WINDOW)
+        u_now = (getattr(page, "url", "") or "").lower()
+        on_login_page = "/auth/" in u_now and "mode=login" in u_now
+        if not on_login_page:
+            on_login_page = looks_logged_out(body_text)
+        if on_login_page:
+            print("  relayfor: session expired (login page), trying LinuxDO SSO...", flush=True)
+            status = await try_linuxdo_sso(page, origin_host="relayfor.xyz", browser=browser)
+            if status != "OK":
+                return result_from_sso_failure(status, kind)
+            # SSO 成功后回到福利面板重探一轮(按钮/完结态/结清)
+            try:
+                await page.goto(RELAYFOR_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+            except Exception:
+                pass
+            try:
+                await wait_text_ready(page, 30, max(adapter.ready_rounds, 10))
+            except Exception:
+                pass
+            await dismiss_obstructing_dialogs(page)
+            await _ensure_relayfor_benefits_panel(page)
+            borrow = await _relayfor_available_button(page, RELAYFOR_BORROW_SELECTORS)
+            repay = await _relayfor_available_button(page, RELAYFOR_REPAY_SELECTORS)
+            if borrow or repay:
+                if borrow and not repay:
+                    repay = await _wait_relayfor_repay_button(page, RELAYFOR_REPAY_GRACE_S)
+                action_sel = repay or borrow
+            if action_sel:
+                if repay == action_sel:
+                    which = "repay"
+                else:
+                    which = "borrow"
+                err, detail_e, act = await _relayfor_click_and_confirm(
+                    page, action_sel, which,
+                    wait_s=(
+                        RELAYFOR_REPAY_CONFIRM_WAIT_S
+                        if which == "repay"
+                        else RELAYFOR_ACTION_CONFIRM_WAIT_S
+                    ),
+                )
+                if err:
+                    return fail_result(
+                        "no_confirm" if err == "no_confirm" else "action_failed",
+                        detail=f"relayfor SSO 后{('还款' if which == 'repay' else '借款')}失败: {detail_e[:120]}",
+                        adapter=kind,
+                        action=act,
+                    )
+                actions_executed.append("SSO 修复后还款成功" if which == "repay" else "SSO 修复后借款成功")
+                action_evidence = act
+            else:
+                done = await _relayfor_done_state(page)
+                if await _relayfor_today_done(page):
+                    return ok_result(
+                        "ALREADY",
+                        adapter=kind,
+                        detail="relayfor SSO 修复后今日已处理",
+                        action=ActionEvidence(kind="none"),
+                        confirmation=dom_confirmation(done or "今日已处理", done_state=True),
+                        pre_state="DONE",
+                        post_state="DONE",
+                        transition="NONE",
+                        attribution="runner",
+                    )
+                try:
+                    card_payload = await page.evaluate("""() => {
+                        const card = document.querySelector("[data-token-loan-card]");
+                        const remaining = document.querySelector("[data-token-loan-remaining]");
+                        return {
+                            present: Boolean(card),
+                            hidden: card ? card.classList.contains("hidden") : false,
+                            remaining: (remaining && remaining.textContent) || "",
+                        };
+                    }""")
+                except Exception:
+                    card_payload = None
+                if _relayfor_card_settled(card_payload):
+                    return ok_result(
+                        "ALREADY",
+                        detail="relayfor SSO 修复后无可借/无待还(词元贷已结清)",
+                        adapter=kind,
+                        confirmation=dom_confirmation("词元贷已结清", done_state=True),
+                        pre_state="DONE",
+                        post_state="DONE",
+                        transition="NONE",
+                        attribution="runner",
+                    )
+                return fail_result(
+                    "auth_required",
+                    detail="relayfor SSO 后仍未找到借/还/活动按钮且未见已处理证据",
+                    adapter=kind,
+                )
+
     # 10. 既无可操作按钮，又无任何已处理/结清证据 → 判定为 no_button，不再静默假阳性 ALREADY
     return fail_result(
         "no_button",

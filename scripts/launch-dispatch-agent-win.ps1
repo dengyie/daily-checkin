@@ -6,7 +6,8 @@
 # Prerequisites (one-time, see docs/dispatch-test-plan.md L17):
 #   1. ssh key authorized on the panel host for the reverse tunnel + sync
 #      (ssh-keygen -t ed25519, then append pubkey to panel's authorized_keys).
-#   2. ~/.ssh/config alias "pxed-direct" pointing at the panel host.
+#   2. ~/.ssh/config alias "tencent-lh" pointing at the panel host
+#      (2026-11-26 pxed 报废迁移; tunnel/callback/sync 均走该别名).
 #   3. DAILY_CHECKIN_DISPATCH_TOKEN exported below (from panel add-node win).
 
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
@@ -51,8 +52,12 @@ $env:DAILY_CHECKIN_AGENT_CDP = "http://127.0.0.1:9222"
 $env:DAILY_CHECKIN_AGENT_LOG_FILE = "E:\project\daily-checkin\log\dispatch-agent.log"
 
 # --- per-node replica sync target (panel displays task rows per node later) ---
-$env:DAILY_CHECKIN_SYNC_SSH_ALIAS = "pxed-direct"
-$env:DAILY_CHECKIN_SYNC_REMOTE_PATH = "/data/daily-checkin/data/system-win.db"
+$env:DAILY_CHECKIN_SYNC_SSH_ALIAS = "tencent-lh"  # 2026-11-26 pxed 报废，面板迁 tencent-lh
+$env:DAILY_CHECKIN_SYNC_REMOTE_PATH = "/opt/daily-checkin/data/system-win.db"
+# 2026-11-27: CDP 冷连放宽与晨批对齐（run-checkin-win.ps1 同参）；agent 派发的
+# runner 子进程继承本 env，否则面板直推作业遇冷连瞬态仍走默认 3x25s 报 exit=2。
+$env:CONNECT_TIMEOUT_S = "45.0"
+$env:CONNECT_RETRIES = "4"
 
 Set-Location "E:\project\daily-checkin"
 

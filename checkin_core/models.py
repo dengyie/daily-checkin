@@ -15,7 +15,7 @@ EvidenceKind = Literal[
     "dom_strong",
     "dom_done_state",
 ]
-ActionKind = Literal["api_post", "native_click", "dom_click", "none"]
+ActionKind = Literal["api_post", "native_click", "dom_click", "cdp_drag", "none"]
 
 
 @dataclass
