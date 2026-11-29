@@ -112,6 +112,98 @@ class DispatchStoreTests(unittest.TestCase):
         self.assertIn("delivery_failed", job["message"])
         self.assertEqual(job["exit_code"], 2)
 
+    def test_supersede_stale_propagation_jobs(self):
+        """2026-11-30 review F2: a newer click must win over an older queued
+        propagation job for the same (site, day) — otherwise exponential
+        backoff can deliver the older job last and overwrite the user's
+        latest decision."""
+        j1 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-11-30", "action": "mark_done"}
+        )
+        j2 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-11-30", "action": "revert"}
+        )
+        self.assertEqual(self.store.supersede_stale_propagation_jobs(j2), 1)
+        self.assertEqual(self.store.get_job(j1)["status"], "failed")
+        self.assertIn("superseded", self.store.get_job(j1)["message"])
+        self.assertEqual(self.store.get_job(j2)["status"], "queued")
+        # A different day is unaffected.
+        j3 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-12-01", "action": "mark_done"}
+        )
+        self.assertEqual(self.store.supersede_stale_propagation_jobs(j3), 0)
+        self.assertEqual(self.store.get_job(j3)["status"], "queued")
+        # delete_site jobs are keyed by site only (no day).
+        d1 = self.store.enqueue("delete_site", payload={"site": "b", "ignore_missing": True})
+        d2 = self.store.enqueue("delete_site", payload={"site": "b", "ignore_missing": True})
+        self.assertEqual(self.store.supersede_stale_propagation_jobs(d2), 1)
+        self.assertEqual(self.store.get_job(d1)["status"], "failed")
+        self.assertEqual(self.store.get_job(d2)["status"], "queued")
+
+    def test_superseded_before_delivery_gate(self):
+        """Delivery-time gate catches a same-target job enqueued after the
+        enqueue-time supersede pass (two rapid clicks between sweeps)."""
+        j1 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-11-30", "action": "mark_done"}
+        )
+        j2 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-11-30", "action": "revert"}
+        )
+        # Skip the enqueue-time pass; simulate the delivery-time scan.
+        self.assertTrue(self.store.superseded_before_delivery(self.store.get_job(j1)))
+        self.assertEqual(self.store.get_job(j1)["status"], "failed")
+        self.assertEqual(self.store.get_job(j2)["status"], "queued")
+        # Non-propagation jobs are never gated.
+        site_job = self.store.enqueue("site", site_names=["a"])
+        self.assertFalse(self.store.superseded_before_delivery(self.store.get_job(site_job)))
+
+    def test_reenqueue_cooled_propagation(self):
+        """2026-11-30 review F4: a delivery_failed propagation job earns a
+        bounded retry after cooldown; superseded jobs are never retried."""
+        j1 = self.store.enqueue(
+            "manual", payload={"site": "a", "day": "2026-11-30", "action": "mark_done"}
+        )
+        # Drive to exhaustion so the message carries |retry=0.
+        for _ in range(3):
+            self.store.increment_delivery_attempt(j1, max_attempts=3)
+        self.assertEqual(self.store.get_job(j1)["status"], "failed")
+        self.assertIn("retry=0", self.store.get_job(j1)["message"])
+        # Not cooled yet → no requeue.
+        self.assertEqual(self.store.reenqueue_cooled_propagation(cooldown_s=900), [])
+        # Backdate finished_at past the cooldown.
+        old = (datetime.now() - timedelta(seconds=1000)).strftime("%Y-%m-%dT%H:%M:%S")
+        with self.store.connect() as db:
+            db.execute("UPDATE dispatch_jobs SET finished_at=? WHERE id=?", (old, j1))
+        self.assertEqual(self.store.reenqueue_cooled_propagation(cooldown_s=900), [j1])
+        job = self.store.get_job(j1)
+        self.assertEqual(job["status"], "queued")
+        self.assertEqual(job["delivery_attempts"], 0)
+        self.assertIn("retry round 1", job["message"])
+        # Exhaust again; second round requeues, then abandoned.
+        for _ in range(3):
+            self.store.increment_delivery_attempt(j1, max_attempts=3)
+        with self.store.connect() as db:
+            db.execute("UPDATE dispatch_jobs SET finished_at=? WHERE id=?", (old, j1))
+        self.assertEqual(self.store.reenqueue_cooled_propagation(cooldown_s=900, max_rounds=2), [j1])
+        for _ in range(3):
+            self.store.increment_delivery_attempt(j1, max_attempts=3)
+        with self.store.connect() as db:
+            db.execute("UPDATE dispatch_jobs SET finished_at=? WHERE id=?", (old, j1))
+        self.assertEqual(self.store.reenqueue_cooled_propagation(cooldown_s=900, max_rounds=2), [])
+        self.assertIn("abandoned", self.store.get_job(j1)["message"])
+        # A superseded job is never retried.
+        j2 = self.store.enqueue(
+            "manual", payload={"site": "b", "day": "2026-11-30", "action": "mark_done"}
+        )
+        for _ in range(3):
+            self.store.increment_delivery_attempt(j2, max_attempts=3)
+        with self.store.connect() as db:
+            db.execute(
+                "UPDATE dispatch_jobs SET finished_at=?, message=? WHERE id=?",
+                (old, "superseded: newer job wins", j2),
+            )
+        self.assertEqual(self.store.reenqueue_cooled_propagation(cooldown_s=900), [])
+
     def test_reap_stale_running(self):
         job_id = self.store.enqueue("all", node="mac")
         # Fresh running job must survive the reaper.

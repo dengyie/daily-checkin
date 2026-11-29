@@ -14,7 +14,7 @@
 #   DAILY_CHECKIN_SYNC_SSH_ALIAS        ssh alias of the panel host (default tencent-vps;
 #                                       tencent-lh = same host short alias)
 #   DAILY_CHECKIN_SYNC_REMOTE_PATH      replica path on the panel host
-#                                       (default /data/daily-checkin/data/system.db;
+#                                       (default /opt/daily-checkin/data/system.db;
 #                                        e.g. Windows node -> system-win.db)
 #
 # Best-effort by contract: callers (daily batch, dispatch agent) treat a

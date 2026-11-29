@@ -935,6 +935,9 @@ function openSiteDetailDrawer(siteName) {
           await load();
           return;
         }
+        if (res.propagated === false) {
+          showToast(`看板已删除，但同步到执行节点失败——下次 DB 同步可能复活该站点，请联系维护者。`, "error");
+        }
         showToast(`站点「${task.name}」已成功删除`, "success");
         closeSiteDrawer();
         await load();
@@ -2877,6 +2880,9 @@ async function markTaskManuallyComplete(siteName, clickedBtn = null) {
       showToast(reverted
         ? `站点「${siteName}」已取消打卡，恢复为未打卡状态。`
         : `站点「${siteName}」已成功标记为完成！`, reverted ? "info" : "success");
+      if (res.propagated === false) {
+        showToast(`看板已记录，但同步到执行节点失败——下次 DB 同步可能回退，请联系维护者。`, "error");
+      }
       await load();
       if ($("#site-drawer-panel")?.classList.contains("is-open") && $("#site-drawer-title")?.textContent === siteName) {
         openSiteDetailDrawer(siteName);

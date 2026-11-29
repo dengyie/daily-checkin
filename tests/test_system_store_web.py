@@ -2793,6 +2793,39 @@ class DispatchRemoteWebTests(unittest.TestCase):
             [{"name": "a", "node": "mac"}],
         )
 
+    def test_dedupe_fresher_row_wins_over_stale_owner(self):
+        """2026-11-30 review F3: the panel's own direct write is fresher than
+        the pinned node's stale replica — a just-confirmed click must not be
+        masked by the owner's not-yet-synced copy."""
+        from checkin_core.web import _dedupe_tasks_by_owner
+
+        rows = [
+            # panel replica (mac, pinned owner): fresher manual_confirmed row
+            {"name": "a", "node": "mac", "status": "done",
+             "last_reason": "manual_confirmed", "updated_at": "2026-11-30T10:00:00"},
+            # win replica (pinned owner): stale pre-click row
+            {"name": "a", "node": "win", "status": "pending",
+             "last_reason": "", "updated_at": "2026-11-30T09:00:00"},
+        ]
+        out = _dedupe_tasks_by_owner(rows, {"a": "win"})
+        self.assertEqual(len(out), 1)
+        self.assertEqual(out[0]["node"], "mac")
+        self.assertEqual(out[0]["status"], "done")
+        # Equal timestamps keep the owner preference (win row arrives last).
+        rows_tie = [
+            {"name": "a", "node": "mac", "status": "done", "updated_at": "2026-11-30T10:00:00"},
+            {"name": "a", "node": "win", "status": "pending", "updated_at": "2026-11-30T10:00:00"},
+        ]
+        out_tie = _dedupe_tasks_by_owner(rows_tie, {"a": "win"})
+        self.assertEqual(out_tie[0]["node"], "win")
+        # Owner fresher than fallback still wins normally.
+        rows_owner_fresh = [
+            {"name": "b", "node": "mac", "status": "pending", "updated_at": "2026-11-30T09:00:00"},
+            {"name": "b", "node": "win", "status": "done", "updated_at": "2026-11-30T10:00:00"},
+        ]
+        out_owner = _dedupe_tasks_by_owner(rows_owner_fresh, {"b": "win"})
+        self.assertEqual(out_owner[0]["node"], "win")
+
     def test_state_missing_replica_is_tolerated(self):
         os.environ["DAILY_CHECKIN_NODE_REPLICAS"] = (
             f"win={Path(self.td.name) / 'nonexistent.db'}"
@@ -3017,6 +3050,66 @@ class DispatchRemoteWebTests(unittest.TestCase):
         state = self.request_json("GET", "/api/state", auth=self.app.auth_token)[1]
         task = next(t for t in state["tasks"] if t["name"] == "echo-site")
         self.assertEqual(task["status"], "pending")
+
+    def test_manual_complete_reports_propagated_false_when_enqueue_fails(self):
+        """2026-11-30 review F1: an enqueue failure must not be swallowed —
+        the response still 200s (the panel row IS authoritative) but carries
+        propagated=false so the frontend can warn about possible resurrection
+        by the next sync."""
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.store.upsert_task(day, "swallow-site", "https://s.example")
+        original_enqueue = self.app.dispatch.enqueue
+
+        def exploding_enqueue(*args, **kwargs):
+            raise sqlite3.OperationalError("dispatch db locked")
+
+        self.app.dispatch.enqueue = exploding_enqueue
+        try:
+            status, data = self.request_json(
+                "POST", "/api/tasks/complete", {"name": "swallow-site", "day": day},
+                self.app.csrf, auth=self.app.auth_token,
+            )
+        finally:
+            self.app.dispatch.enqueue = original_enqueue
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "done")
+        self.assertFalse(data["propagated"])
+        task = next(t for t in self.store.tasks(day) if t["name"] == "swallow-site")
+        self.assertEqual(task["status"], "done")
+        # Healthy path keeps propagated=True.
+        status, data = self.request_json(
+            "POST", "/api/tasks/complete", {"name": "swallow-site", "day": day},
+            self.app.csrf, auth=self.app.auth_token,
+        )
+        self.assertEqual(status, 200)
+        self.assertTrue(data["propagated"])
+        self.assertEqual(data["action"], "revert")
+
+    def test_rapid_double_click_supersedes_older_propagation(self):
+        """2026-11-30 review F2 end-to-end: complete → revert in quick
+        succession must leave only the newest propagation job queued; the
+        older one is marked superseded and can never flip the node's DB back
+        after a backoff-delayed retry."""
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.store.upsert_task(day, "race-site", "https://r.example")
+        status, _ = self.request_json(
+            "POST", "/api/tasks/complete", {"name": "race-site", "day": day},
+            self.app.csrf, auth=self.app.auth_token,
+        )
+        self.assertEqual(status, 200)
+        status, _ = self.request_json(
+            "POST", "/api/tasks/complete", {"name": "race-site", "day": day},
+            self.app.csrf, auth=self.app.auth_token,
+        )
+        self.assertEqual(status, 200)
+        manual_jobs = [j for j in self.app.dispatch.jobs(10) if j["kind"] == "manual"]
+        self.assertEqual(len(manual_jobs), 2)
+        by_id = {j["id"]: j for j in manual_jobs}
+        older, newer = min(by_id), max(by_id)
+        self.assertEqual(by_id[older]["status"], "failed")
+        self.assertIn("superseded", by_id[older]["message"])
+        self.assertEqual(by_id[newer]["status"], "queued")
+        self.assertEqual(by_id[newer]["payload"]["action"], "revert")
 
     def test_update_site_result_echoes_to_panel_replica(self):
         """update_site reported done is replayed locally (same contract as

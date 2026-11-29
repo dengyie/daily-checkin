@@ -34,7 +34,7 @@ from checkin_core.dispatch import (
 
 # Unified multi-node panel (2026-11-06): additional executor nodes' replica
 # DBs to merge into /api/state's task list, as "node=path" pairs separated by
-# commas (e.g. "win=/data/daily-checkin/data/system-win.db"). The default
+# commas (e.g. "win=/opt/daily-checkin/data/system-win.db"). The default
 # node's tasks come from the primary store; every row gets a "node" field —
 # the execution channel is just an attribute of the task, the frontend stays
 # one unified list.
@@ -195,6 +195,12 @@ def _dedupe_tasks_by_owner(
     so a pinned-but-not-yet-synced site never vanishes (replica rows are appended
     after the default node's rows, so "last seen" prefers the replica).
 
+    2026-11-30 (review F3): when rows carry ``updated_at``, the freshest row
+    wins — the panel's own direct manual write must not be masked by the
+    pinned node's stale not-yet-synced replica copy. Owner preference survives
+    as the tie-breaker (equal or missing timestamps keep the legacy behaviour:
+    owner row wins, fallback rows go last-seen).
+
     When a site name appears across multiple executor nodes, cross-node collision
     is detected and tagged with ``cross_node_conflict=True`` and ``competing_nodes``
     so that multi-account masking is observable in the dashboard / API.
@@ -206,20 +212,38 @@ def _dedupe_tasks_by_owner(
         if name and node:
             node_names_by_site.setdefault(name, set()).add(node)
 
+    def _prefers(new: dict, cur: dict, new_is_owner: bool, cur_is_owner: bool) -> bool:
+        na = str(new.get("updated_at") or "")
+        ua = str(cur.get("updated_at") or "")
+        if na and ua:
+            if na > ua:
+                return True
+            if na < ua:
+                return False
+            # Tie: owner preference (a late owner row replaces a fallback).
+            return new_is_owner and not cur_is_owner
+        # Timestamps unknown: legacy behaviour — later arrival wins unless it
+        # would demote a locked owner row.
+        return not (cur_is_owner and not new_is_owner)
+
     chosen: dict[str, dict] = {}
-    locked: set[str] = set()
+    owner_seen: set[str] = set()
     for task in rows:
         name = str(task.get("name") or "")
         if not name:
             continue
         owner = pinned.get(name) or convention_node_for_site(name)
-        if owner and str(task.get("node")) != owner:
-            if name not in locked:
-                chosen[name] = task  # fallback until the owner row arrives
+        is_owner = bool(owner) and str(task.get("node")) == owner
+        current = chosen.get(name)
+        if current is None:
+            chosen[name] = task
+            if is_owner:
+                owner_seen.add(name)
             continue
-        chosen[name] = task
-        if owner:
-            locked.add(name)
+        if _prefers(task, current, is_owner, name in owner_seen):
+            chosen[name] = task
+        if is_owner:
+            owner_seen.add(name)
 
     # Tag conflicts if a site had multiple competing nodes
     tagged: list[dict] = []
@@ -955,10 +979,11 @@ class CheckinWebApp:
                         # executor's DB is reconciled by a background propagation job
                         # so the next full-DB sync cannot resurrect the row as pending.
                         res = app.store.complete_task_manually(day, name, project_obsidian=False)
+                        res["propagated"] = True
                         if app.dispatch_mode == "remote":
                             try:
                                 node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
-                                app.dispatch.enqueue(
+                                job_id = app.dispatch.enqueue(
                                     "manual",
                                     payload={
                                         "site": name, "day": day,
@@ -966,7 +991,17 @@ class CheckinWebApp:
                                     },
                                     node=node,
                                 )
+                                # 2026-11-30 F2: an older queued propagation job
+                                # for the same (site, day) can never win — this
+                                # new job carries the user's latest decision.
+                                app.dispatch.supersede_stale_propagation_jobs(job_id)
                             except Exception:
+                                # 2026-11-30 F1: never swallow silently — the
+                                # panel row is authoritative, but without a
+                                # propagation job the next full-DB sync can
+                                # resurrect the old state. Surface it so the
+                                # frontend can warn the operator.
+                                res["propagated"] = False
                                 logging.exception("manual completion propagation enqueue failed for %s", name)
                         self.send_json(res)
                         return
@@ -1073,6 +1108,7 @@ class CheckinWebApp:
                         # cleanup run via a background propagation job so the
                         # next full-DB sync cannot resurrect the site.
                         res = app.store.delete_site(name, ignore_missing=ignore_missing)
+                        res["propagated"] = True
                         cred_refs = res.get("credential_refs") or ([res.get("credential_ref")] if res.get("credential_ref") else [])
                         for c_ref in cred_refs:
                             if c_ref:
@@ -1083,14 +1119,21 @@ class CheckinWebApp:
                         if app.dispatch_mode == "remote":
                             try:
                                 node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
-                                app.dispatch.enqueue(
+                                job_id = app.dispatch.enqueue(
                                     "delete_site",
                                     payload={"site": name, "ignore_missing": ignore_missing},
                                     node=node,
                                 )
+                                app.dispatch.supersede_stale_propagation_jobs(job_id)
                             except Exception:
+                                # F1: same contract as manual completion — a
+                                # swallowed enqueue failure would let the next
+                                # sync resurrect the deleted site.
+                                res["propagated"] = False
                                 logging.exception("site deletion propagation enqueue failed for %s", name)
-                        self.send_json({"ok": True, "name": name, "deleted_tasks": res["deleted_tasks"]})
+                        res["ok"] = True
+                        res.setdefault("deleted_tasks", 0)
+                        self.send_json(res)
                         return
                     if path == "/api/credentials":
                         site = _clean_site_name(body.get("site"))

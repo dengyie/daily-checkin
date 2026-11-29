@@ -37,6 +37,7 @@ SWEEP_INTERVAL_ENV = "DAILY_CHECKIN_DISPATCH_SWEEP_INTERVAL"
 DELIVER_TIMEOUT_ENV = "DAILY_CHECKIN_DISPATCH_DELIVER_TIMEOUT"
 MAX_ATTEMPTS_ENV = "DAILY_CHECKIN_DISPATCH_MAX_DELIVERY_ATTEMPTS"
 STALE_RUNNING_S_ENV = "DAILY_CHECKIN_DISPATCH_STALE_RUNNING_S"
+PROPAGATION_COOLDOWN_ENV = "DAILY_CHECKIN_DISPATCH_PROPAGATION_COOLDOWN_S"
 AUTO_WAKE_ENV = "DAILY_CHECKIN_DISPATCH_AUTO_WAKE"
 
 DEFAULT_NODE = "mac"
@@ -67,6 +68,12 @@ VALID_JOB_KINDS = (
     "update_config", "update_balance",
 )
 VALID_FINAL_STATUSES = ("done", "failed")
+# Propagation jobs reconcile a node's authoritative DB toward a user decision
+# for one (site, day). Only the newest such job may execute: a failed delivery
+# puts an older job into exponential backoff while a later click enqueues a
+# fresh one, and without a gate the retried older job can overwrite the newer
+# decision (2026-11-30 review F2).
+PROPAGATION_JOB_KINDS = frozenset({"manual", "delete_site"})
 _MAX_MESSAGE_LEN = 4000
 
 
@@ -244,6 +251,111 @@ class DispatchStore:
             ).fetchone()
             return self._row_to_job(row) if row else None
 
+    @staticmethod
+    def _propagation_key(job: dict) -> tuple[str, str, str] | None:
+        """Identity key for propagation jobs: (kind-class, site, day).
+
+        delete_site has no day (it cascades all days); its key day is ''.
+        Returns None for non-propagation jobs — they keep legacy semantics.
+        """
+        if job.get("kind") not in PROPAGATION_JOB_KINDS:
+            return None
+        payload = job.get("payload") or {}
+        site = str(payload.get("site") or "").strip()
+        if not site:
+            return None
+        day = str(payload.get("day") or "").strip() if job.get("kind") == "manual" else ""
+        return (str(job["kind"]), site, day)
+
+    def supersede_stale_propagation_jobs(self, keep_job_id: int) -> int:
+        """Mark older queued propagation jobs for the same target superseded.
+
+        Called right after enqueueing a fresh manual/delete propagation job:
+        any still-queued job with the same (kind, site, day) and a lower id
+        can never win — the new job carries the user's latest decision. The
+        delivery sweeper re-checks this gate before pushing (a job enqueued
+        between two sweeps still cannot jump the queue order), so both the
+        enqueue-time and delivery-time races are closed.
+        """
+        key_of_new = None
+        new_job = self.get_job(keep_job_id)
+        if new_job:
+            key_of_new = self._propagation_key(new_job)
+        if key_of_new is None:
+            return 0
+        kind, site, day = key_of_new
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id, payload_json FROM dispatch_jobs
+                   WHERE kind=? AND status='queued' AND id<?
+                   ORDER BY id ASC""",
+                (kind, int(keep_job_id)),
+            ).fetchall()
+            superseded = 0
+            for row in rows:
+                payload = {}
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    pass
+                probe = {"kind": kind, "payload": payload}
+                if self._propagation_key(probe) != key_of_new:
+                    continue
+                cur = db.execute(
+                    """UPDATE dispatch_jobs SET status='failed', finished_at=?,
+                           exit_code=2, message=?
+                       WHERE id=? AND status='queued'""",
+                    (
+                        _now(),
+                        f"superseded: newer propagation job #{int(keep_job_id)} "
+                        f"carries the latest decision for {site}"
+                        + (f" ({day})" if day else ""),
+                        int(row["id"]),
+                    ),
+                )
+                superseded += cur.rowcount
+            return superseded
+
+    def superseded_before_delivery(self, job: dict) -> bool:
+        """Delivery-time gate: is a newer queued propagation job waiting?
+
+        Closes the gap between enqueue-time superseding and the sweep: if a
+        newer same-target job is queued, this one is stale regardless of any
+        backoff that delayed it. Idempotent — marks it failed in place.
+        """
+        key = self._propagation_key(job)
+        if key is None:
+            return False
+        kind, site, day = key
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id, payload_json FROM dispatch_jobs
+                   WHERE kind=? AND status='queued' AND id>?
+                   ORDER BY id ASC""",
+                (kind, int(job["id"])),
+            ).fetchall()
+            for newer in rows:
+                payload = {}
+                try:
+                    payload = json.loads(newer["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    pass
+                if self._propagation_key({"kind": kind, "payload": payload}) == key:
+                    db.execute(
+                        """UPDATE dispatch_jobs SET status='failed', finished_at=?,
+                               exit_code=2, message=?
+                           WHERE id=? AND status='queued'""",
+                        (
+                            _now(),
+                            f"superseded: newer propagation job #{int(newer['id'])} "
+                            f"carries the latest decision for {site}"
+                            + (f" ({day})" if day else ""),
+                            int(job["id"]),
+                        ),
+                    )
+                    return True
+        return False
+
     def queued_jobs(self, node: str | None = None, *, backoff: bool = False) -> list[dict]:
         """Oldest-first queued jobs for the delivery sweeper.
 
@@ -339,24 +451,39 @@ class DispatchStore:
         """
         now = _now()
         with self.connect() as db:
+            # Carry the retry round across every message rewrite: the hint
+            # reason changes on each failed push, but the round counter is
+            # what decides whether a delivery_failed job gets another budget
+            # after cooldown (2026-11-30 F4).
+            row = db.execute(
+                "SELECT message FROM dispatch_jobs WHERE id=?", (int(job_id),)
+            ).fetchone()
+            prev_message = str(row["message"] or "") if row else ""
+            match = re.search(r"\|retry=(\d+)$", prev_message)
+            retry_round = int(match.group(1)) if match else 0
+            suffix = f"|retry={retry_round}" if retry_round else ""
+            hint = str(reason or "")[:max(1, _MAX_MESSAGE_LEN - len(suffix))] + suffix
             db.execute(
                 """UPDATE dispatch_jobs SET delivery_attempts=delivery_attempts+1,
                        last_delivery_at=?, message=?
                    WHERE id=? AND status='queued'""",
-                (now, str(reason or "")[:_MAX_MESSAGE_LEN], int(job_id)),
+                (now, hint, int(job_id)),
             )
-            row = db.execute(
+            attempts_row = db.execute(
                 "SELECT delivery_attempts FROM dispatch_jobs WHERE id=?", (int(job_id),)
             ).fetchone()
-            attempts = int(row["delivery_attempts"]) if row else 0
+            attempts = int(attempts_row["delivery_attempts"]) if attempts_row else 0
             if attempts >= max_attempts:
+                # |retry=N (F4): reenqueue_cooled_propagation parses this
+                # round counter to grant another delivery budget after
+                # cooldown, or abandon the job once max_rounds is reached.
                 db.execute(
                     """UPDATE dispatch_jobs SET status='failed', finished_at=?,
                            exit_code=2, message=?
                        WHERE id=? AND status='queued'""",
                     (
                         now,
-                        f"delivery_failed: 节点连续 {attempts} 次不可达（离线/休眠或网络中断），已放弃投递",
+                        f"delivery_failed: 节点连续 {attempts} 次不可达（离线/休眠或网络中断），已放弃投递|retry={retry_round}",
                         int(job_id),
                     ),
                 )
@@ -389,6 +516,52 @@ class DispatchStore:
                 ),
             )
             return cur.rowcount > 0
+
+    def reenqueue_cooled_propagation(self, cooldown_s: int = 900, max_rounds: int = 2) -> list[int]:
+        """Requeue delivery_failed propagation jobs after a cooldown (2026-11-30 F4).
+
+        A node that was offline for the whole 2h delivery window used to leave
+        the panel's synchronous decision and the node's authoritative DB
+        permanently forked: the job sat in ``failed`` with no retry path. This
+        gives propagation jobs a bounded number of extra rounds, each starting
+        after ``cooldown_s`` and with a fresh delivery budget. Superseded jobs
+        (message starts with ``superseded:``) are never retried — a newer click
+        already carries the authoritative decision.
+        """
+        cutoff = (datetime.now() - timedelta(seconds=int(cooldown_s))).strftime("%Y-%m-%dT%H:%M:%S")
+        requeued: list[int] = []
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id, message FROM dispatch_jobs
+                   WHERE status='failed' AND kind IN ('manual','delete_site')
+                     AND finished_at IS NOT NULL AND finished_at < ?
+                     AND message LIKE 'delivery_failed:%'
+                     AND message NOT LIKE '%|abandoned'
+                   ORDER BY id ASC""",
+                (cutoff,),
+            ).fetchall()
+            for row in rows:
+                message = str(row["message"] or "")
+                match = re.search(r"\|retry=(\d+)$", message)
+                rounds = int(match.group(1)) if match else 0
+                if rounds >= int(max_rounds):
+                    db.execute(
+                        "UPDATE dispatch_jobs SET message=? WHERE id=? AND status='failed'",
+                        (message + "|abandoned", int(row["id"])),
+                    )
+                    continue
+                cur = db.execute(
+                    """UPDATE dispatch_jobs SET status='queued', delivery_attempts=0,
+                           last_delivery_at=NULL, started_at=NULL, finished_at=NULL,
+                           exit_code=NULL, message=?
+                       WHERE id=? AND status='failed'""",
+                    # Keep the round suffix so the next exhaustion writes it
+                    # back (increment_delivery_attempt carries it forward).
+                    (f"retry round {rounds + 1} after cooldown|retry={rounds + 1}", int(row["id"])),
+                )
+                if cur.rowcount:
+                    requeued.append(int(row["id"]))
+        return requeued
 
     def record_delivery_message(self, job_id: int, message: str) -> None:
         """Set/clear the delivery-failure hint on a queued job (2026-11-17).
@@ -678,6 +851,11 @@ class DeliveryWorker:
             stale_max_age_s if stale_max_age_s is not None
             else os.environ.get(STALE_RUNNING_S_ENV, DEFAULT_STALE_RUNNING_S)
         )
+        # Cooldown before a delivery_failed propagation job earns another
+        # delivery round (2026-11-30 F4). 15 min: short enough to heal an
+        # overnight outage before the next day's batch, long enough not to
+        # burn a second 2h budget against a node that is still down.
+        self.propagation_cooldown_s = _env_int(PROPAGATION_COOLDOWN_ENV, 900)
         # Retry backoff for failing pushes (exponential, capped 10m). Tests
         # pass retry_backoff=False to sweep in a tight loop without wall time.
         self.backoff = (
@@ -723,8 +901,13 @@ class DeliveryWorker:
         and a delivery attempt is counted; a node-result that beat us wins.
         """
         self.store.reap_stale_running(self.stale_max_age_s)
+        self.store.reenqueue_cooled_propagation(self.propagation_cooldown_s)
         pushed = 0
         for job in self.store.queued_jobs(backoff=self.backoff):
+            # F2: a newer same-target propagation job supersedes this one,
+            # regardless of any backoff that delayed it.
+            if self.store.superseded_before_delivery(job):
+                continue
             node = self.store.node_record(job["node"])
             if not node:
                 self.store.increment_delivery_attempt(

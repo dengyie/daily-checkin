@@ -1805,7 +1805,9 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _B(
         "runtoken",
         "https://www.runtoken.ai/wallet#daily-checkin",
-        signs=['button:has-text("立即签到")'],
+        # :not([disabled]) 与 apikey.casa/qulink 先例对齐（2026-11-30 review F7）：
+        # 已签态按钮 disabled 仍带「立即签到」文案时不误点。
+        signs=['button:has-text("立即签到"):not([disabled])'],
         already=['button:has-text("已签到")', 'text=已签到'],
         prefer_catalog_url=True,
     ),

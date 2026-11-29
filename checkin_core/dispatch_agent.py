@@ -605,7 +605,10 @@ class DispatchAgent:
                     "JOIN sites s ON s.id=dt.site_id WHERE dt.day=? AND s.name=?",
                     (day, site),
                 ).fetchone()
-            done_states = ("done", "OK", "ALREADY")
+            # daily_tasks.status only ever stores 'done' for completed rows
+            # ('OK'/'ALREADY' are runner CheckinResult statuses, never stored
+            # — 2026-11-30 review F8).
+            done_states = ("done",)
             if action == "mark_done" and (cur and cur["status"] in done_states):
                 res = {"ok": True, "site": site, "day": day, "status": "done",
                        "action": "mark_done", "propagation": "noop"}
