@@ -1248,6 +1248,35 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO 登录站:依赖共享 9222 会话,不登记账密
         self.assertIsNone(get_account_credential("717333"))
 
+    def test_yaml_registers_runtoken_entry(self):
+        """runtoken(www.runtoken.ai / RunToken 焕新版) 2026-11-29 接入:
+        New API 二开 fork(checkin_enabled=true, linuxdo_oauth=true,
+        turnstile_check=true 仅登录侧),签到入口 /wallet#daily-checkin
+        「立即签到」→ POST /api/user/checkin(Bearer);已签「已签到今天 +$X」。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "runtoken"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 runtoken 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://www.runtoken.ai/wallet#daily-checkin")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertIn("立即签到", " ".join(a.sign_selectors))
+        self.assertIn("已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("runtoken", "https://www.runtoken.ai/wallet#daily-checkin")
+        self.assertEqual(resolved.url, "https://www.runtoken.ai/wallet#daily-checkin")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "runtoken"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 runtoken")
+        self.assertEqual(builtin.url, "https://www.runtoken.ai/wallet#daily-checkin")
+        # LinuxDO 登录站:依赖共享 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("runtoken"))
+
     def test_yaml_xuehua_2_removed(self):
         """xuehua-2 2026-11-27 删除:站方换库 @mangoqqq 无账号需邀请码注册,
         yaml 与内置 adapter 都不得再登记(墓碑在 DB,防复活)。"""

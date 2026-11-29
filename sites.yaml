@@ -1763,6 +1763,21 @@ sites:
       - 'text=已签到'
     prefer_catalog_url: true
 
+  # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
+  # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧,
+  # quota_per_unit=500000),9222 已登录 mango(uid=4816),不登记账密。签到入口
+  # /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer);已签文案
+  # 「已签到今天 +$X」+ 按钮 disabled。通用 browser 通道。
+  - name: 'runtoken'
+    url: https://www.runtoken.ai/wallet#daily-checkin
+    kind: browser
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'button:has-text("已签到")'
+      - 'text=已签到'
+    prefer_catalog_url: true
+
   # chatflowsai(ai.chatflowsai.com / ChatflowsAI, Sub2API 产品系)—— 2026-11-24 接入。
   # /custom/daily-checkin 主页 iframe 内嵌同源 /checkin/ 签到页(带 user_id+JWT token),
   # 与 sub2api.0api.me 同构但 iframe 特征(/checkin/)与按钮 id(btn)不同:

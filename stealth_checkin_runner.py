@@ -1798,6 +1798,17 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API
     # v1.0.0-rc.51, linuxdo_oauth=true,签到入口 /profile。通用 newapi_profile。
     _N("birdman", "https://birdman.ipv64.de/profile", prefer_catalog_url=True),
+    # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
+    # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
+    # 签到入口 /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer)。
+    # 9222 已登录 mango(uid=4816),已签文案「已签到今天 +$X」;已签按钮翻 disabled。
+    _B(
+        "runtoken",
+        "https://www.runtoken.ai/wallet#daily-checkin",
+        signs=['button:has-text("立即签到")'],
+        already=['button:has-text("已签到")', 'text=已签到'],
+        prefer_catalog_url=True,
+    ),
     # 717333(717333.xyz / Cortex AI 创作工作台)—— 2026-11-27 接入。自研 SPA
     # 非 New API,LinuxDO Connect 登录,签到入口 /#/account,button「签到」
     # → POST /api/auth/me/check-in(+50 次/天);已签翻「已签到」disabled。
