@@ -272,6 +272,25 @@ class AcceptExecuteReportFlowTests(AgentTestBase):
         self.assertTrue(self.agent._job_mutex.acquire(blocking=False))
 
         class FakeStore:
+            # _run_manual always consults the current row status first, even
+            # for the noop shortcut.
+            class _Conn:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def execute(self, sql, params):
+                    class _Cur:
+                        def fetchone(self):
+                            return None
+
+                    return _Cur()
+
+            def connect(self):
+                return self._Conn()
+
             def complete_task_manually(self, day, site):
                 return {"ok": True, "status": "done", "site": site, "day": day}
 
@@ -279,7 +298,7 @@ class AcceptExecuteReportFlowTests(AgentTestBase):
         # patch must land on checkin_core.store (resolved at call time).
         with mock.patch.object(self.agent, "_sync_db"), \
              mock.patch("checkin_core.store.store_from_env", return_value=FakeStore()):
-            self.agent.execute_job(12, "manual", {"payload": {"site": "pmcat", "day": "2026-11-06"}})
+            self.agent.execute_job(12, "manual", {"payload": {"site": "pmcat", "day": "2026-11-06", "action": "mark_done"}})
         result = next(r for r in self.panel.received if r["path"] == "/api/dispatch/result")
         self.assertEqual(result["body"]["status"], "done")
         self.assertEqual(result["body"]["exit_code"], 0)
@@ -339,7 +358,11 @@ class AcceptExecuteReportFlowTests(AgentTestBase):
         store = self._PropagationFakeStore(current_status)
         with mock.patch("checkin_core.store.store_from_env", return_value=store):
             status, code, message = self.agent._run_manual({"payload": payload})
-        return store, status, json.loads(message)
+        try:
+            res = json.loads(message)
+        except (TypeError, ValueError):
+            res = message  # validation failures are plain-text messages
+        return store, status, res
 
     def test_manual_propagation_mark_done_noop_when_already_done(self):
         store, status, res = self._run_manual_with_store(
@@ -368,11 +391,15 @@ class AcceptExecuteReportFlowTests(AgentTestBase):
         self.assertEqual(status, "done")
         self.assertEqual(store.calls, [("revert", "pmcat", "2026-11-29")])
 
-    def test_manual_propagation_legacy_toggle_unchanged(self):
+    def test_manual_propagation_rejects_action_less_legacy_job(self):
+        """2026-11-30 (D4): the legacy blind-toggle flow is gone — no producer
+        enqueues action-less manual jobs, so the agent rejects them loudly
+        instead of flipping a row based on stale replica state."""
         store, status, res = self._run_manual_with_store(
             {"site": "pmcat", "day": "2026-11-29"}, "pending")
-        self.assertEqual(status, "done")
-        self.assertEqual(store.calls, [("mark", "pmcat", "2026-11-29")])
+        self.assertEqual(status, "failed")
+        self.assertIn("payload.action", res)
+        self.assertEqual(store.calls, [])
 
     def test_delete_site_job_cascades_credentials_and_reports(self):
         """delete_site runs the authoritative DB cascade + keychain delete on

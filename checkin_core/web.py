@@ -511,7 +511,7 @@ class CheckinWebApp:
         node = node_hint
         site = str(payload.get("site") or "").strip()
         if not node and site:
-            node = self.dispatch.node_for_site(site)
+            node = self.dispatch.node_for_site_with_evidence(site)
         if not node:
             node = self.dispatch.default_node()
         job_id = self.dispatch.enqueue(kind, payload=payload, node=node)
@@ -662,37 +662,23 @@ class CheckinWebApp:
                     return
                 kind = job.get("kind")
                 payload = job.get("payload") or {}
-                message = str(job.get("message") or "")
                 try:
-                    if kind == "manual":
-                        day = str(payload.get("day") or "").strip()
+                    if kind in ("manual", "delete_site"):
+                        # 2026-11-30 (D4): both kinds are propagation-only since
+                        # the direct-write contract (2026-11-29). Every "manual"
+                        # job enqueued by the panel carries an explicit "action"
+                        # (/api/tasks/complete) and the agent's _run_manual
+                        # reconciles the authoritative DB toward that already-
+                        # recorded decision — replaying here would be a no-op at
+                        # best and a toggle race at worst. Same for delete_site:
+                        # the replica already holds the tombstone (replay would
+                        # raise on the missing row). Nothing to echo.
                         site = str(payload.get("site") or "").strip()
-                        if not (re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day) and site):
-                            return
-                        # 2026-11-29: jobs enqueued by the panel's own direct-write
-                        # manual completion carry an explicit "action" — the panel
-                        # already applied the user's confirmation before enqueueing,
-                        # so replaying here would toggle the fresh row back to the
-                        # opposite state. Echo only serves the legacy flow.
-                        if payload.get("action"):
-                            return
-                        # complete_task_manually is a TOGGLE; blind replay could
-                        # land the opposite of what the node actually did when
-                        # the replica lags. The agent reports its resolved
-                        # action in the result message JSON — replay that.
-                        action = None
-                        try:
-                            action = str(json.loads(message).get("action") or "")
-                        except (TypeError, ValueError):
-                            pass
-                        if action == "revert":
-                            app.store.revert_task_manually(day, site, project_obsidian=False)
-                        else:
-                            # No parseable message → assume the common path
-                            # (mark_done); a stale-replica revert would then be
-                            # corrected by the scp sync seconds later.
-                            app.store.complete_task_manually(day, site, project_obsidian=False)
-                        self._checkpoint_replica_wal()
+                        if site:
+                            logging.info(
+                                "%s job #%s reported done for %s; panel applied it directly",
+                                kind, job_id, site,
+                            )
                     elif kind == "update_site":
                         site = str(payload.get("site") or "").strip()
                         if not site:
@@ -705,18 +691,6 @@ class CheckinWebApp:
                         if updates:
                             app.store.update_site_config(site, **updates)
                             self._checkpoint_replica_wal()
-                    elif kind == "delete_site":
-                        # 2026-11-29: every delete_site job originates from the
-                        # panel's own synchronous delete (propagation only) —
-                        # the panel replica already has the tombstone, replay
-                        # would be a no-op at best (and raises with
-                        # ignore_missing=False). Nothing to echo.
-                        site = str(payload.get("site") or "").strip()
-                        if site:
-                            logging.info(
-                                "delete_site job #%s reported done for %s; panel applied it directly",
-                                job_id, site,
-                            )
                 except Exception:
                     # Echo is an optimization; the scp sync is the source of truth.
                     logging.exception(
@@ -955,7 +929,7 @@ class CheckinWebApp:
                                         "site": name, "url": url, "provider": provider,
                                         "checkin_mode": checkin_mode, "tags": tags, "day": day,
                                     },
-                                    node_hint=app.dispatch.node_for_site(name),
+                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -982,7 +956,13 @@ class CheckinWebApp:
                         res["propagated"] = True
                         if app.dispatch_mode == "remote":
                             try:
-                                node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
+                                # D1 (2026-11-30): evidence-first routing — a site
+                                # only another node's replica runs must not fall to
+                                # the default node (ghost-row class bug).
+                                node = (
+                                    app.dispatch.node_for_site_with_evidence(name)
+                                    or app.dispatch.default_node()
+                                )
                                 job_id = app.dispatch.enqueue(
                                     "manual",
                                     payload={
@@ -1043,7 +1023,7 @@ class CheckinWebApp:
                             self.send_json(
                                 app._dispatch_write(
                                     "update_site", {"site": name, **updates},
-                                    node_hint=app.dispatch.node_for_site(name),
+                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -1078,7 +1058,7 @@ class CheckinWebApp:
                                         "site": name, "amount": amount_raw,
                                         "currency": currency, "raw_text": raw_text, "day": day,
                                     },
-                                    node_hint=app.dispatch.node_for_site(name),
+                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -1118,7 +1098,12 @@ class CheckinWebApp:
                                     logging.warning("failed to delete keychain ref %s for site %s: %s", c_ref, name, exc)
                         if app.dispatch_mode == "remote":
                             try:
-                                node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
+                                # D1: evidence-first routing (same as manual
+                                # completion above).
+                                node = (
+                                    app.dispatch.node_for_site_with_evidence(name)
+                                    or app.dispatch.default_node()
+                                )
                                 job_id = app.dispatch.enqueue(
                                     "delete_site",
                                     payload={"site": name, "ignore_missing": ignore_missing},
@@ -1150,7 +1135,7 @@ class CheckinWebApp:
                                 app._dispatch_write(
                                     "set_credential",
                                     {"site": site, "kind": kind, "secret": secret, "label": label},
-                                    node_hint=app.dispatch.node_for_site(site),
+                                    node_hint=app.dispatch.node_for_site_with_evidence(site),
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )

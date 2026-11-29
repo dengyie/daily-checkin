@@ -671,6 +671,50 @@ class DispatchStore:
                 return None
         return inferred
 
+    def node_for_site_with_evidence(self, site_name: str) -> str | None:
+        """Route by evidence first, convention second, default last (D1, 2026-11-30).
+
+        ``node_for_site`` only consults the site-list provider to *veto* a
+        convention guess; a site with no suffix hit (hiyo-2 relayfor
+        apikey.casa-2 were the live misses) silently fell to the default node
+        even when another node's replica plainly runs it — the panel then
+        upserts a ghost row into the wrong node's DB and the real owner never
+        receives the reconcile. Here the provider's evidence is also a
+        *positive* signal: if exactly one registered node runs the site,
+        route there.
+        """
+        name = str(site_name or "").strip()
+        if not name:
+            return None
+        pinned = self.node_for_site(name)
+        if pinned is not None:
+            return pinned
+        provider = self.node_sites_provider
+        if provider is None:
+            return None
+        try:
+            known = provider() or {}
+        except Exception:
+            logger.exception("node_sites_provider failed; no evidence routing for %r", name)
+            return None
+        owners = sorted(n for n, sites in known.items() if name in sites)
+        if len(owners) == 1:
+            with self.connect() as db:
+                registered = db.execute(
+                    "SELECT 1 FROM dispatch_nodes WHERE name=?", (owners[0],)
+                ).fetchone()
+            if registered:
+                return owners[0]
+        elif len(owners) > 1:
+            # Ambiguous: two nodes claim the same site (multi-account pairs).
+            # Convention/default routing stays in charge; the panel surfaces
+            # cross_node_conflict for the operator instead of guessing here.
+            logger.warning(
+                "site %r runs on multiple nodes %s; no evidence-based routing",
+                name, owners,
+            )
+        return None
+
     def _memoize_node_sites(
         self, provider: Callable[[], dict[str, set[str]]], ttl_s: float = 30.0
     ) -> Callable[[], dict[str, set[str]]]:

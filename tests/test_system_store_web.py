@@ -2424,32 +2424,57 @@ class DispatchUiContractTests(unittest.TestCase):
         self.index_html = (web / "index.html").read_text(encoding="utf-8")
         self.style_css = (web / "style.css").read_text(encoding="utf-8")
 
+    def test_dispatch_call_sites_use_evidence_routing(self):
+        """2026-11-30 D1 regression net: every site-scoped dispatch decision in
+        web.py must route through node_for_site_with_evidence — the plain
+        node_for_site silently fell back to the default node for sites that
+        only another node's replica runs (hiyo-2/relayfor/apikey.casa-2 class
+        ghost-row bug). Source-anchored because these call sites have no
+        HTTP-level fixture with a second node replica."""
+        web_src = (Path(__file__).resolve().parents[1] / "checkin_core" / "web.py").read_text(encoding="utf-8")
+        # Match a bare dispatch call, not the substring inside
+        # node_for_site_with_evidence( or convention_node_for_site(.
+        self.assertNotIn("dispatch.node_for_site(", web_src,
+                         "plain node_for_site must not be called from web.py; "
+                         "use node_for_site_with_evidence")
+        self.assertEqual(web_src.count("node_for_site_with_evidence("), 7,
+                         "all 7 site-scoped dispatch call sites must use evidence routing")
+
     def test_trigger_run_renders_remote_push_toast_without_hardcoded_cdp(self):
         self.assertIn('data.mode === "remote"', self.app_js)
         self.assertIn("已直推对应节点执行", self.app_js)
         # 误导性写死文案必须移除（作业 #420 根因之一）。
         self.assertNotIn("正在附着 Chrome 9222", self.app_js)
 
-    def test_manual_complete_handles_dispatch_queue_response(self):
-        self.assertIn('res.queued && res.mode === "remote"', self.app_js)
-        self.assertIn("已发布手动完成指令至节点", self.app_js)
+    def test_manual_complete_uses_direct_write_contract(self):
+        """2026-11-30 D2: the old `res.queued && res.mode === "remote"` RPC
+        branch is dead — /api/tasks/complete writes the panel replica
+        synchronously and returns 200 with propagated true/false. The frontend
+        must handle that shape and surface enqueue failures, not publish a job
+        and wait for an echo."""
+        m = self.app_js.index("async function markTaskManuallyComplete")
+        block = self.app_js[m:self.app_js.index("async function", m + 10)]
+        self.assertNotIn('res.queued && res.mode === "remote"', block)
+        self.assertIn("res.ok", block)
+        self.assertIn("/api/tasks/complete", block)
+        self.assertIn("res.propagated === false", block)
+        self.assertIn("已成功标记为完成", block)
 
-    def test_site_delete_optimistic_hide_and_revert(self):
-        """删除交互与手动完成同款：受理即乐观隐藏卡片（作业 #189 卡片滞留
-        根因），节点作业失败时回滚显示，终态后清除 overlay 让权威副本接管。"""
-        self.assertIn("optimisticDeleteTask", self.app_js)
-        self.assertIn("applyOptimisticDeletes", self.app_js)
-        self.assertIn("clearOptimisticDelete", self.app_js)
-        # load() 每次替换 state 后都要重新应用删除隐藏，否则卡片闪回
-        self.assertIn("applyOptimisticDeletes();", self.app_js)
-        self.assertGreaterEqual(
-            self.app_js.count("applyOptimisticDeletes();"), 2,
-            "applyOptimisticDeletes 必须在 load() 与 optimisticDeleteTask 两处调用",
-        )
-        # 失败回滚 + 成功确认锚点
-        self.assertIn("waitForSiteGone", self.app_js)
-        self.assertIn("已从节点", self.app_js)
-        self.assertIn("节点删除失败", self.app_js)
+    def test_site_delete_uses_direct_write_contract(self):
+        """2026-11-30 D2: delete is a synchronous panel tombstone write plus
+        fire-and-forget propagation, so the optimistic-delete overlay and its
+        waitForSiteGone/revert machinery are gone. The handler must check the
+        propagated flag and warn on a failed reconcile."""
+        m = self.app_js.index('$("#site-drawer-delete-site-btn")?.addEventListener')
+        block = self.app_js[m:self.app_js.index('$("#site-drawer-config-form")', m)]
+        self.assertNotIn('res.queued && res.mode === "remote"', block)
+        self.assertIn('api("/api/sites/delete"', block)
+        self.assertIn("res.propagated === false", block)
+        self.assertIn("已成功删除", block)
+        # Orphaned optimistic-delete helpers must not linger.
+        for orphan in ("optimisticDeleteTask", "applyOptimisticDeletes",
+                       "clearOptimisticDelete", "waitForSiteGone"):
+            self.assertNotIn(orphan, self.app_js)
 
     def test_queue_view_renders_dispatch_node_bar(self):
         self.assertIn('id="dispatch-node-bar"', self.index_html)
@@ -2997,10 +3022,11 @@ class DispatchRemoteWebTests(unittest.TestCase):
         self.assertEqual(self.app.dispatch.jobs(10), [])
 
     def test_manual_done_result_echoes_to_panel_replica(self):
-        """2026-11-29: the panel writes manual completion synchronously; the
-        propagation job it enqueues carries an explicit "action" and its done
-        result MUST NOT be echoed (a replay would toggle the fresh row back
-        to pending). Legacy action-less jobs (if any) still echo."""
+        """2026-11-30 (D4): manual propagation is echo-free. The panel writes
+        completion synchronously and every job carries an explicit "action";
+        replaying a done result would toggle the fresh row back. The agent
+        reconciles the authoritative DB instead, so this test pins that even
+        a stale action-less job payload never mutates the panel replica."""
         day = datetime.now().strftime("%Y-%m-%d")
         self.store.upsert_task(day, "echo-site", "https://echo.example",
                                checkin_mode="manual", tags="manual",

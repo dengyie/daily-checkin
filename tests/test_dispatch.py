@@ -112,6 +112,47 @@ class DispatchStoreTests(unittest.TestCase):
         self.assertIn("delivery_failed", job["message"])
         self.assertEqual(job["exit_code"], 2)
 
+    def test_evidence_routing_precedence_and_ambiguity(self):
+        """2026-11-30 D1: node_for_site_with_evidence routes by pin first,
+        then provider evidence (exactly one registered owner), and never
+        guesses when evidence is ambiguous or the owning node is unregistered.
+        Live misses this fixes: hiyo-2 / relayfor / apikey.casa-2."""
+        self.store.add_node("mac", "http://mac:8766")
+        self.store.add_node("win", "http://win:8766")
+
+        def _provider():
+            return {
+                "mac": {"pinned-mac", "shared"},
+                "win": {"hiyo-2", "shared"},
+            }
+
+        store = DispatchStore(Path(self.td.name) / "dispatch.db",
+                              node_sites_provider=_provider)
+        # Evidence: hiyo-2 runs only on win → route to win even without a pin
+        # or a _win naming convention.
+        self.assertEqual(store.node_for_site_with_evidence("hiyo-2"), "win")
+        # Pin wins over evidence.
+        store.set_site_node("pinned-mac", "mac")
+        self.assertEqual(store.node_for_site_with_evidence("pinned-mac"), "mac")
+        # Ambiguous (two nodes claim "shared") → no evidence guess, None.
+        self.assertIsNone(store.node_for_site_with_evidence("shared"))
+        # Unknown site everywhere → None.
+        self.assertIsNone(store.node_for_site_with_evidence("ghost-site"))
+        # Empty name → None.
+        self.assertIsNone(store.node_for_site_with_evidence("  "))
+        # Provider raising must not crash — falls back to None.
+        def _boom():
+            raise RuntimeError("provider down")
+        boom_store = DispatchStore(Path(self.td.name) / "boom.db",
+                                   node_sites_provider=_boom)
+        self.assertIsNone(boom_store.node_for_site_with_evidence("hiyo-2"))
+        # Unregistered owner is not a route target.
+        def _ghost_owner():
+            return {"ghost-node": {"orphan-site"}}
+        ghost_store = DispatchStore(Path(self.td.name) / "ghost.db",
+                                    node_sites_provider=_ghost_owner)
+        self.assertIsNone(ghost_store.node_for_site_with_evidence("orphan-site"))
+
     def test_supersede_stale_propagation_jobs(self):
         """2026-11-30 review F2: a newer click must win over an older queued
         propagation job for the same (site, day) — otherwise exponential
