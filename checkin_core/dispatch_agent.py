@@ -592,8 +592,33 @@ class DispatchAgent:
         day = str(body.get("payload", {}).get("day") or "").strip()
         if not site or not day:
             return "failed", 2, "kind=manual requires payload.site and payload.day"
-        _log(f"manual complete: site={site} day={day}")
-        res = store_from_env().complete_task_manually(day, site)
+        # 2026-11-29: panel applies manual completion synchronously on its own
+        # replica first; jobs it enqueues carry an explicit "action" so this
+        # propagation must NOT toggle — it reconciles the authoritative DB
+        # toward the user's already-recorded decision instead.
+        action = str(body.get("payload", {}).get("action") or "").strip()
+        store = store_from_env()
+        if action in ("mark_done", "revert"):
+            with store.connect() as db:
+                cur = db.execute(
+                    "SELECT dt.status FROM daily_tasks dt "
+                    "JOIN sites s ON s.id=dt.site_id WHERE dt.day=? AND s.name=?",
+                    (day, site),
+                ).fetchone()
+            done_states = ("done", "OK", "ALREADY")
+            if action == "mark_done" and (cur and cur["status"] in done_states):
+                res = {"ok": True, "site": site, "day": day, "status": "done",
+                       "action": "mark_done", "propagation": "noop"}
+            elif action == "revert" and (not cur or cur["status"] not in done_states):
+                res = {"ok": True, "site": site, "day": day, "status": "pending",
+                       "action": "revert", "propagation": "noop"}
+            elif action == "revert":
+                res = store.revert_task_manually(day, site)
+            else:
+                res = store.complete_task_manually(day, site)
+        else:
+            _log(f"manual complete: site={site} day={day}")
+            res = store.complete_task_manually(day, site)
         return "done", 0, json.dumps(res, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
     def _run_delete_site(self, body: dict) -> tuple[str, int, str]:

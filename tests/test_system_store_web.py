@@ -2816,6 +2816,8 @@ class DispatchRemoteWebTests(unittest.TestCase):
         self.assertEqual(data["node"], "mac")
 
     def test_manual_complete_routes_via_site_node_map(self):
+        """2026-11-29: manual completion applies on the panel synchronously;
+        the site_nodes map only routes the background propagation job."""
         self.app.dispatch.add_node("win", "http://127.0.0.1:19778")
         self.app.dispatch.set_site_node("hiyo", "win")
         day = datetime.now().strftime("%Y-%m-%d")
@@ -2824,29 +2826,45 @@ class DispatchRemoteWebTests(unittest.TestCase):
             "POST", "/api/tasks/complete", {"name": "hiyo", "day": day},
             self.app.csrf, auth=self.app.auth_token,
         )
-        self.assertEqual(status, 202)
-        self.assertEqual(data["node"], "win")
-        job = self.app.dispatch.get_job(data["job_id"])
-        self.assertEqual(job["node"], "win")
-        self.assertEqual(job["payload"], {"site": "hiyo", "day": day})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "done")
+        # The panel replica row itself was written — no RPC gate.
+        task = next(t for t in self.store.tasks(day) if t["name"] == "hiyo")
+        self.assertEqual(task["status"], "done")
+        # Propagation job still routes to the pinned node, with an explicit
+        # non-toggle action.
+        jobs = [j for j in self.app.dispatch.jobs(10) if j["kind"] == "manual"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["node"], "win")
+        self.assertEqual(
+            jobs[0]["payload"],
+            {"site": "hiyo", "day": day, "action": "mark_done"},
+        )
 
     def test_tasks_complete_enqueues_manual_dispatch_job(self):
+        """2026-11-29 contract: click → synchronous panel write (200), then a
+        fire-and-forget propagation job reconciles the executor DB. The old
+        202/queued-only RPC gate stranded jobs on an unreachable node."""
         self.store.upsert_task(datetime.now().strftime("%Y-%m-%d"), "pmcat", "")
         day = datetime.now().strftime("%Y-%m-%d")
         status, data = self.request_json(
             "POST", "/api/tasks/complete", {"name": "pmcat", "day": day},
             self.app.csrf, auth=self.app.auth_token,
         )
-        self.assertEqual(status, 202)
-        self.assertTrue(data["queued"])
-        self.assertEqual(data["mode"], "remote")
-        job = self.app.dispatch.get_job(data["job_id"])
-        self.assertEqual(job["kind"], "manual")
-        self.assertEqual(job["payload"], {"site": "pmcat", "day": day})
-        # The replica DB must stay untouched by the panel itself.
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "done")
+        self.assertEqual(data["action"], "mark_done")
+        # The panel replica row is authoritative the moment the click lands.
         row = self.store.tasks(day)
         statuses = [t["status"] for t in row if t["name"] == "pmcat"]
-        self.assertEqual(statuses, ["pending"])
+        self.assertEqual(statuses, ["done"])
+        # Propagation job carries the explicit non-toggle action.
+        jobs = [j for j in self.app.dispatch.jobs(10) if j["kind"] == "manual"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(
+            jobs[0]["payload"],
+            {"site": "pmcat", "day": day, "action": "mark_done"},
+        )
 
     def test_remote_mode_blocks_authoritative_writes(self):
         """Only Obsidian sync stays hard-blocked: everything else now
@@ -2882,22 +2900,30 @@ class DispatchRemoteWebTests(unittest.TestCase):
             self.assertEqual(job["status"], "queued", path)
 
     def test_sites_delete_enqueues_delete_site_dispatch_job(self):
-        """Remote deletion dispatches to the executor node owning the
-        authoritative DB + credentials backend; the panel replica stays
-        untouched until the node executes and syncs back."""
+        """2026-11-29 contract: deletion applies on the panel synchronously
+        (tombstone + cascade in the replica), then a background propagation
+        job runs the executor-side cascade + keychain cleanup so the next
+        full-DB sync cannot resurrect the site."""
         self.app.dispatch.add_node("win", "http://127.0.0.1:19778")
         self.app.dispatch.set_site_node("hiyo", "win")
+        day = datetime.now().strftime("%Y-%m-%d")
+        self.store.upsert_task(day, "hiyo", "")
         status, data = self.request_json(
             "POST", "/api/sites/delete", {"name": "hiyo"},
             self.app.csrf, auth=self.app.auth_token,
         )
-        self.assertEqual(status, 202)
-        self.assertTrue(data["queued"])
-        self.assertEqual(data["mode"], "remote")
-        self.assertEqual(data["node"], "win")
-        job = self.app.dispatch.get_job(data["job_id"])
-        self.assertEqual(job["kind"], "delete_site")
-        self.assertEqual(job["payload"], {"site": "hiyo", "ignore_missing": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(data["deleted_tasks"], 1)
+        # Panel replica is already cleaned — site gone, tombstone recorded.
+        self.assertEqual(
+            [t["name"] for t in self.store.tasks(day) if t["name"] == "hiyo"], []
+        )
+        self.assertTrue(self.store.is_site_deleted("hiyo"))
+        # Propagation job routes to the pinned node.
+        jobs = [j for j in self.app.dispatch.jobs(10) if j["kind"] == "delete_site"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["node"], "win")
+        self.assertEqual(jobs[0]["payload"], {"site": "hiyo", "ignore_missing": True})
 
     def test_node_callback_requires_token(self):
         status, data = self.request_json("POST", "/api/dispatch/result", {"job_id": 1, "status": "done"})
@@ -2938,14 +2964,11 @@ class DispatchRemoteWebTests(unittest.TestCase):
         self.assertEqual(self.app.dispatch.jobs(10), [])
 
     def test_manual_done_result_echoes_to_panel_replica(self):
-        """A manual completion reported done by the node is replayed on the
-        panel replica immediately, so the UI flips without waiting for the
-        node's scp DB sync (~2-10s). Echo must be idempotent-safe: the later
-        sync carries identical state."""
+        """2026-11-29: the panel writes manual completion synchronously; the
+        propagation job it enqueues carries an explicit "action" and its done
+        result MUST NOT be echoed (a replay would toggle the fresh row back
+        to pending). Legacy action-less jobs (if any) still echo."""
         day = datetime.now().strftime("%Y-%m-%d")
-        # The panel replica in production already carries the site row plus
-        # today's pending daily_task; /api/state only shows sites that have a
-        # daily_tasks row for the day (tasks() joins on it).
         self.store.upsert_task(day, "echo-site", "https://echo.example",
                                checkin_mode="manual", tags="manual",
                                status="pending", source="manual")
@@ -2953,14 +2976,14 @@ class DispatchRemoteWebTests(unittest.TestCase):
             "POST", "/api/tasks/complete", {"name": "echo-site", "day": day},
             self.app.csrf, auth=self.app.auth_token,
         )
-        self.assertEqual(status, 202)
-        self.assertTrue(data["queued"])
-        job_id = data["job_id"]
-        self.assertEqual(self.app.dispatch.get_job(job_id)["kind"], "manual")
-        # Replica untouched while the job is only queued.
-        task = next(t for t in self.store.tasks(day) if t["name"] == "echo-site")
-        self.assertEqual(task["status"], "pending")
-        # Node reports done → panel echoes the write locally.
+        self.assertEqual(status, 200)
+        self.assertEqual(data["status"], "done")
+        jobs = [j for j in self.app.dispatch.jobs(10) if j["kind"] == "manual"]
+        self.assertEqual(len(jobs), 1)
+        job_id = jobs[0]["id"]
+        self.assertEqual(jobs[0]["payload"].get("action"), "mark_done")
+        # Node reports done → echo must be skipped (row already done; a replay
+        # would toggle it back to pending).
         status, data = self.request_json(
             "POST", "/api/dispatch/result",
             {"job_id": job_id, "status": "done", "exit_code": 0,
@@ -2973,23 +2996,27 @@ class DispatchRemoteWebTests(unittest.TestCase):
         task = next(t for t in state["tasks"] if t["name"] == "echo-site")
         self.assertEqual(task["status"], "done")
         self.assertEqual(task["last_reason"], "manual_confirmed")
-        # Echo is toggle-safe: a second complete (already done) would revert
-        # on the node, but the echo must never crash the result endpoint.
+        # A failed propagation result must not corrupt the panel row either:
+        # re-click (toggle to pending → new propagation job), report it failed.
         status, data = self.request_json(
             "POST", "/api/tasks/complete", {"name": "echo-site", "day": day},
             self.app.csrf, auth=self.app.auth_token,
         )
-        job_id2 = data["job_id"]
-        # A failed manual result must NOT echo anything.
+        self.assertEqual(status, 200)
+        self.assertEqual(data["action"], "revert")
+        jobs = [j for j in self.app.dispatch.jobs(10)
+                if j["kind"] == "manual" and j["status"] == "queued"]
+        self.assertEqual(len(jobs), 1)
+        self.assertEqual(jobs[0]["payload"].get("action"), "revert")
         status, _ = self.request_json(
             "POST", "/api/dispatch/result",
-            {"job_id": job_id2, "status": "failed", "exit_code": 2, "message": "boom"},
+            {"job_id": jobs[0]["id"], "status": "failed", "exit_code": 2, "message": "boom"},
             node_token=self.node_token,
         )
         self.assertEqual(status, 200)
         state = self.request_json("GET", "/api/state", auth=self.app.auth_token)[1]
         task = next(t for t in state["tasks"] if t["name"] == "echo-site")
-        self.assertEqual(task["status"], "done")
+        self.assertEqual(task["status"], "pending")
 
     def test_update_site_result_echoes_to_panel_replica(self):
         """update_site reported done is replayed locally (same contract as

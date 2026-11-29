@@ -645,6 +645,13 @@ class CheckinWebApp:
                         site = str(payload.get("site") or "").strip()
                         if not (re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day) and site):
                             return
+                        # 2026-11-29: jobs enqueued by the panel's own direct-write
+                        # manual completion carry an explicit "action" — the panel
+                        # already applied the user's confirmation before enqueueing,
+                        # so replaying here would toggle the fresh row back to the
+                        # opposite state. Echo only serves the legacy flow.
+                        if payload.get("action"):
+                            return
                         # complete_task_manually is a TOGGLE; blind replay could
                         # land the opposite of what the node actually did when
                         # the replica lags. The agent reports its resolved
@@ -675,13 +682,17 @@ class CheckinWebApp:
                             app.store.update_site_config(site, **updates)
                             self._checkpoint_replica_wal()
                     elif kind == "delete_site":
+                        # 2026-11-29: every delete_site job originates from the
+                        # panel's own synchronous delete (propagation only) —
+                        # the panel replica already has the tombstone, replay
+                        # would be a no-op at best (and raises with
+                        # ignore_missing=False). Nothing to echo.
                         site = str(payload.get("site") or "").strip()
                         if site:
-                            app.store.delete_site(
-                                site,
-                                ignore_missing=bool(payload.get("ignore_missing", False)),
+                            logging.info(
+                                "delete_site job #%s reported done for %s; panel applied it directly",
+                                job_id, site,
                             )
-                            self._checkpoint_replica_wal()
                 except Exception:
                     # Echo is an optimization; the scp sync is the source of truth.
                     logging.exception(
@@ -937,29 +948,26 @@ class CheckinWebApp:
                         day = str(body.get("day") or datetime.now().strftime("%Y-%m-%d")).strip()
                         if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day):
                             raise ValueError(f"invalid day format (expected YYYY-MM-DD): {day}")
+                        # 2026-11-29: user-confirmed manual completion is authoritative
+                        # on the panel itself — the click applies synchronously (the
+                        # old RPC round-trip stranded jobs on an unreachable node:
+                        # 16 queued / zero delivered, 2026-11-29). The owning
+                        # executor's DB is reconciled by a background propagation job
+                        # so the next full-DB sync cannot resurrect the row as pending.
+                        res = app.store.complete_task_manually(day, name, project_obsidian=False)
                         if app.dispatch_mode == "remote":
-                            # Manual completion must land on the executor whose
-                            # authoritative DB owns the task (and its Obsidian
-                            # projection), so it is dispatched like a check-in
-                            # run and routed via the site_nodes map.
-                            node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
-                            job_id = app.dispatch.enqueue(
-                                "manual",
-                                payload={"site": name, "day": day},
-                                node=node,
-                            )
-                            self.send_json(
-                                {
-                                    "ok": True,
-                                    "queued": True,
-                                    "job_id": job_id,
-                                    "node": node,
-                                    "mode": "remote",
-                                },
-                                HTTPStatus.ACCEPTED,
-                            )
-                            return
-                        res = app.store.complete_task_manually(day, name)
+                            try:
+                                node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
+                                app.dispatch.enqueue(
+                                    "manual",
+                                    payload={
+                                        "site": name, "day": day,
+                                        "action": str(res.get("action") or "mark_done"),
+                                    },
+                                    node=node,
+                                )
+                            except Exception:
+                                logging.exception("manual completion propagation enqueue failed for %s", name)
                         self.send_json(res)
                         return
                     if path == "/api/sync/obsidian":
@@ -1059,28 +1067,11 @@ class CheckinWebApp:
                         # failure — the site was already deleted (job #189
                         # incident, 2026-11-15).
                         ignore_missing = bool(body.get("ignore_missing", True))
-                        if app.dispatch_mode == "remote":
-                            # Deletion must run where the authoritative DB and
-                            # the credentials backend (keychain) live, then the
-                            # node's DB sync erases the row from the panel
-                            # replica — same contract as manual completion.
-                            node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
-                            job_id = app.dispatch.enqueue(
-                                "delete_site",
-                                payload={"site": name, "ignore_missing": ignore_missing},
-                                node=node,
-                            )
-                            self.send_json(
-                                {
-                                    "ok": True,
-                                    "queued": True,
-                                    "job_id": job_id,
-                                    "node": node,
-                                    "mode": "remote",
-                                },
-                                HTTPStatus.ACCEPTED,
-                            )
-                            return
+                        # 2026-11-29: deletion applies synchronously on the panel
+                        # (same contract as manual completion): user confirmation
+                        # is authoritative, the executor-node cascade + keychain
+                        # cleanup run via a background propagation job so the
+                        # next full-DB sync cannot resurrect the site.
                         res = app.store.delete_site(name, ignore_missing=ignore_missing)
                         cred_refs = res.get("credential_refs") or ([res.get("credential_ref")] if res.get("credential_ref") else [])
                         for c_ref in cred_refs:
@@ -1089,6 +1080,16 @@ class CheckinWebApp:
                                     app.credentials.delete(c_ref)
                                 except Exception as exc:
                                     logging.warning("failed to delete keychain ref %s for site %s: %s", c_ref, name, exc)
+                        if app.dispatch_mode == "remote":
+                            try:
+                                node = app.dispatch.node_for_site(name) or app.dispatch.default_node()
+                                app.dispatch.enqueue(
+                                    "delete_site",
+                                    payload={"site": name, "ignore_missing": ignore_missing},
+                                    node=node,
+                                )
+                            except Exception:
+                                logging.exception("site deletion propagation enqueue failed for %s", name)
                         self.send_json({"ok": True, "name": name, "deleted_tasks": res["deleted_tasks"]})
                         return
                     if path == "/api/credentials":

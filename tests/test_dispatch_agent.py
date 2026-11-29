@@ -294,6 +294,86 @@ class AcceptExecuteReportFlowTests(AgentTestBase):
         self.assertEqual(result["body"]["status"], "failed")
         self.assertIn("payload", result["body"]["message"])
 
+    # --------------------------------------------------------------
+    # 2026-11-29: propagation semantics. The panel applies manual
+    # completion synchronously first; jobs it enqueues carry an explicit
+    # "action" and _run_manual must reconcile (NOT toggle) the
+    # authoritative DB toward that decision.
+
+    class _PropagationFakeStore:
+        def __init__(self, current_status):
+            self._current_status = current_status
+            self.calls = []
+
+        class _Conn:
+            def __init__(self, status):
+                self._status = status
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                return False
+
+            def execute(self, sql, params):
+                status = self._status
+
+                class _Cur:
+                    def fetchone(self):
+                        return {"status": status} if status is not None else None
+
+                return _Cur()
+
+        def connect(self):
+            return self._Conn(self._current_status)
+
+        def complete_task_manually(self, day, site, project_obsidian=True):
+            self.calls.append(("mark", site, day))
+            return {"ok": True, "status": "done", "action": "mark_done"}
+
+        def revert_task_manually(self, day, site, project_obsidian=True):
+            self.calls.append(("revert", site, day))
+            return {"ok": True, "status": "pending", "action": "revert"}
+
+    def _run_manual_with_store(self, payload, current_status):
+        store = self._PropagationFakeStore(current_status)
+        with mock.patch("checkin_core.store.store_from_env", return_value=store):
+            status, code, message = self.agent._run_manual({"payload": payload})
+        return store, status, json.loads(message)
+
+    def test_manual_propagation_mark_done_noop_when_already_done(self):
+        store, status, res = self._run_manual_with_store(
+            {"site": "pmcat", "day": "2026-11-29", "action": "mark_done"}, "done")
+        self.assertEqual(status, "done")
+        self.assertEqual(res["propagation"], "noop")
+        self.assertEqual(store.calls, [])
+
+    def test_manual_propagation_mark_done_applies_when_pending(self):
+        store, status, res = self._run_manual_with_store(
+            {"site": "pmcat", "day": "2026-11-29", "action": "mark_done"}, "pending")
+        self.assertEqual(status, "done")
+        self.assertNotIn("propagation", res)
+        self.assertEqual(store.calls, [("mark", "pmcat", "2026-11-29")])
+
+    def test_manual_propagation_revert_noop_when_pending(self):
+        store, status, res = self._run_manual_with_store(
+            {"site": "pmcat", "day": "2026-11-29", "action": "revert"}, "pending")
+        self.assertEqual(status, "done")
+        self.assertEqual(res["propagation"], "noop")
+        self.assertEqual(store.calls, [])
+
+    def test_manual_propagation_revert_applies_when_done(self):
+        store, status, res = self._run_manual_with_store(
+            {"site": "pmcat", "day": "2026-11-29", "action": "revert"}, "done")
+        self.assertEqual(status, "done")
+        self.assertEqual(store.calls, [("revert", "pmcat", "2026-11-29")])
+
+    def test_manual_propagation_legacy_toggle_unchanged(self):
+        store, status, res = self._run_manual_with_store(
+            {"site": "pmcat", "day": "2026-11-29"}, "pending")
+        self.assertEqual(status, "done")
+        self.assertEqual(store.calls, [("mark", "pmcat", "2026-11-29")])
+
     def test_delete_site_job_cascades_credentials_and_reports(self):
         """delete_site runs the authoritative DB cascade + keychain delete on
         the executor node, reporting a summary through the result callback."""
