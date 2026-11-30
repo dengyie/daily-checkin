@@ -1220,6 +1220,34 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
         self.assertIsNone(get_account_credential("birdman"))
 
+    def test_yaml_registers_igrok_entry(self):
+        """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
+        标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,
+        linuxdo_oauth=true, quota_per_unit=500000),签到入口 /profile,
+        通用 newapi_profile 通道(会话走 new_api_has_session cookie)。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "igrok"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 igrok 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://igrok.lvyrix.com/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("igrok", "https://igrok.lvyrix.com/profile")
+        self.assertEqual(resolved.url, "https://igrok.lvyrix.com/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "igrok"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 igrok")
+        self.assertEqual(builtin.url, "https://igrok.lvyrix.com/profile")
+        # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("igrok"))
+
     def test_yaml_registers_717333_entry(self):
         """717333(717333.xyz / Cortex AI 创作工作台) 2026-11-27 接入:
         自研 SPA 非 New API,LinuxDO 登录,/#/account「签到」→ POST

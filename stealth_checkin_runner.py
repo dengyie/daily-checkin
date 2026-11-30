@@ -1798,6 +1798,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API
     # v1.0.0-rc.51, linuxdo_oauth=true,签到入口 /profile。通用 newapi_profile。
     _N("birdman", "https://birdman.ipv64.de/profile", prefer_catalog_url=True),
+    # igrok(igrok.lvyrix.com / iGrok)—— 2026-11-30 接入。标准 New API fork
+    # (fork-17b5bafb1e7e, checkin_enabled=true, linuxdo_oauth=true),
+    # 签到入口 /profile。通用 newapi_profile(会话走 new_api_has_session cookie)。
+    _N("igrok", "https://igrok.lvyrix.com/profile", prefer_catalog_url=True),
     # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
     # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
     # 签到入口 /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer)。
@@ -14804,7 +14808,9 @@ def signin_api_result(adapter: SiteAdapter, status_text: str) -> CheckinResult:
 
 async def handle_post_click_dialogs_if_needed(page) -> bool:
     """处理点击「立即签到」后弹出的确认规则/免责弹窗(例如咕嘎咕嘎 xmiaom 等站点)。
-    特征:弹出 alertdialog/dialog,包含「阅读并同意/签到规则」的勾选框,以及「确认并签到」按钮。
+    特征:弹出 alertdialog/dialog,包含「阅读并同意/签到规则」的勾选框,以及「确认并签到」按钮;
+    或 New API fork 的「签到奖励说明」奖励弹窗(igrok 2026-11-30 实证:radix
+    alert-dialog,确认键 data-slot 非 cancel 或文案「领取当前奖励」)。
     若存在,自动勾选复选框并点击确认按钮。返回是否触发了二次确认。"""
     try:
         dialog = page.locator('[role="alertdialog"], [data-slot="alert-dialog-content"], [role="dialog"]').first
@@ -14822,6 +14828,19 @@ async def handle_post_click_dialogs_if_needed(page) -> bool:
                 confirm_btn = dialog.locator('button:has-text("确认并签到"), button:has-text("确认签到"), button:has-text("确定")').first
                 if await confirm_btn.count() > 0:
                     print("  clicking confirmation button in dialog...", flush=True)
+                    await confirm_btn.click()
+                    await asyncio.sleep(1.5)
+                    return True
+            elif "签到奖励" in text or "领取" in text:
+                # New API fork 奖励说明弹窗(igrok「签到奖励说明」):确认键是
+                # 非 cancel 的 radix button(「领取当前奖励」),取消键带
+                # data-slot="alert-dialog-cancel"。绝不点取消。
+                print("  reward-explainer dialog detected after CTA click", flush=True)
+                confirm_btn = dialog.locator(
+                    'button:not([data-slot="alert-dialog-cancel"]):has-text("领取")'
+                ).first
+                if await confirm_btn.count() > 0 and await confirm_btn.is_visible(timeout=1000):
+                    print("  clicking reward claim button in dialog...", flush=True)
                     await confirm_btn.click()
                     await asyncio.sleep(1.5)
                     return True
