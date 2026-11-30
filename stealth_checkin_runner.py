@@ -1158,14 +1158,14 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         signs=['button:has-text("立即签到")', '[role="button"]:has-text("立即签到")'],
         already=['text=今日已签到', 'text=签到成功', 'text=今日已签'],
     ),
-    _B(
+    # 2026-11-30 改版: /console 自动签到(signin_api)下线,站点换典型 New API
+    # fork(v1.0.0-rc.52, checkin_enabled=true),签到入口 /profile「立即签到」。
+    # 通用 newapi_profile(会话走 new_api_has_session cookie)。注意:弹「签到
+    # 奖励说明」类 AlertDialog 由 handle_post_click_dialogs_if_needed 兜底。
+    _N(
         "anyrouter",
-        "https://anyrouter.top/console",
-        signs=['button:has-text("签到")', 'button:has-text("Check in")'],
-        already=['text=今日已签到', 'text=签到成功', 'text=Checked in today', 'text=already checked in'],
-        # anyrouter 无「签到」CTA 也无「已签到」文本——console 加载时前端自动
-        # POST /api/user/sign_in 并静默加额度。直接调该 API(幂等,已登录即可签到)。
-        signin_api="/api/user/sign_in",
+        "https://anyrouter.top/profile",
+        prefer_catalog_url=True,
     ),
     # agentrouter.org 签到触发机制特殊:必须登出后重新登录一次才触发。
     # 双账号(GitHub + Linux.do OAuth)由专属 agentrouter_checkin 流程处理,

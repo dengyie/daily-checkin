@@ -1220,6 +1220,38 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
         self.assertIsNone(get_account_credential("birdman"))
 
+    def test_yaml_registers_anyrouter_newapi_entry(self):
+        """anyrouter 2026-11-30 改版: /console 自动签到(signin_api)下线,
+        站点换典型 New API fork(v1.0.0-rc.52, checkin_enabled=true,
+        linuxdo_oauth=true),签到入口 /profile「立即签到」→ POST
+        /api/user/checkin。yaml+builtin 均切 newapi_profile 通道。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "anyrouter"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 anyrouter 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://anyrouter.top/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("anyrouter", "https://anyrouter.top/profile")
+        self.assertEqual(resolved.url, "https://anyrouter.top/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "anyrouter"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含改版后的 newapi_profile 版")
+        self.assertEqual(builtin.url, "https://anyrouter.top/profile")
+        self.assertEqual(builtin.kind, "newapi_profile")
+        # 旧 signin_api 通道必须已移除(防目录漂移)
+        self.assertFalse(
+            getattr(builtin, "signin_api", None),
+            "builtin adapter 不应再保留 signin_api(旧 /console 自动签到已下线)",
+        )
+
     def test_yaml_registers_igrok_entry(self):
         """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
         标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,

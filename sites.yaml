@@ -593,18 +593,14 @@ sites:
       - 'text=今日已签到'
       - 'text=签到成功'
       - 'text=今日已签'
+  # 2026-11-30 改版: /console 自动签到下线,站点换典型 New API fork
+  # (v1.0.0-rc.52, checkin_enabled=true, linuxdo_oauth=true,
+  # quota_per_unit=500000),签到入口 /profile「立即签到」→ POST
+  # /api/user/checkin(401 实证端点存在)。通用 newapi_profile 通道。
   - name: 'anyrouter'
-    url: https://anyrouter.top/console
-    kind: browser
-    signs:
-      - 'button:has-text("签到")'
-      - 'button:has-text("Check in")'
-    already:
-      - 'text=今日已签到'
-      - 'text=签到成功'
-      - 'text=Checked in today'
-      - 'text=already checked in'
-    signin_api: /api/user/sign_in
+    url: https://anyrouter.top/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
   # agentrouter.org:签到须先登出再重新登录才触发。双账号(GitHub + Linux.do OAuth)
   # 由专属 agentrouter_checkin 流程处理,不挂账密凭据(登录态在 staging Chrome profile)。
   - name: 'agentrouter'
