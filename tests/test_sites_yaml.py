@@ -1365,6 +1365,40 @@ class TestSitesYaml(unittest.TestCase):
         # cookie 会话(auth_token),不登记账密
         self.assertIsNone(get_account_credential("supxh"))
 
+    def test_yaml_registers_pipiwangcom_2_entry(self):
+        """pipiwangcom-2(皮皮智绘 第二账号) 2026-12-01 接入:仅 Windows 节点
+        执行(win 9222 已登录第二 LinuxDO 账号 Mangoqqq),与主条目同构,
+        登录态在 home-win 9222 会话;Mac 不登记任务行避免双跑,不投影 Obsidian。
+
+        选择器经 `inherit: pipiwangcom` 声明而非复制——主条目改版后本账号
+        自动跟随。专属登录前置(is_pipiwangcom_site URL 判定)对 -2 同样生效。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "pipiwangcom-2"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 pipiwangcom-2 条目")
+        self.assertEqual(entry.get("inherit"), "pipiwangcom")
+        self.assertNotIn("signs", entry)
+        self.assertNotIn("already", entry)
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://img.pipiwangcom.com/")
+        self.assertIn("签到", " ".join(a.sign_selectors))
+        self.assertIn("今日已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("pipiwangcom-2", "https://img.pipiwangcom.com/")
+        self.assertEqual(resolved.url, "https://img.pipiwangcom.com/")
+        self.assertEqual(resolved.kind, "browser")
+        # 继承必须与主账号逐字段同源
+        main = resolve_site("pipiwangcom", "https://img.pipiwangcom.com/")
+        self.assertEqual(resolved.sign_selectors, main.sign_selectors)
+        self.assertEqual(resolved.already_selectors, main.already_selectors)
+        self.assertIsNone(get_account_credential("pipiwangcom-2"))
+
     def test_yaml_registers_igrok_entry(self):
         """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
         标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,

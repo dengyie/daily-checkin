@@ -868,6 +868,15 @@ sites:
       - 'text=签到成功'
       - 'text=今日已签'
       - 'button:has-text("已签到")'
+  # pipiwangcom-2(img.pipiwangcom.com / 皮皮智绘 第二账号)—— 2026-12-01 接入,
+  # 仅 Windows 节点执行(win 9222 已登录第二 LinuxDO 账号 Mangoqqq)。与主条目
+  # 同构,命名遵循双账号后缀先例(hiyo-2/apikey.casa-2)。节点归属: dispatch
+  # site_nodes 指派 win;Mac staging DB 不登记任务行避免双跑,不投影 Obsidian
+  # 每日任务行(用户决策,同 hiyo-2/apikey.casa-2 模式)。选择器经 inherit 声明
+  # 而非复制——主条目改版后本账号自动跟随,杜绝配置漂移。专属登录前置
+  # (is_pipiwangcom_site URL 判定)对 -2 同样生效(URL 同域)。
+  - name: 'pipiwangcom-2'
+    inherit: pipiwangcom
   - name: '白鸽'
     url: https://new-api.pigeonw.com/profile
     kind: newapi_profile
