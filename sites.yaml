@@ -1976,3 +1976,21 @@ sites:
     url: https://api456.me/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # supxh(Sean AI / 肖恩AI, free.supxh.xin)—— 2026-12-01 接入,mac 节点
+  # (9222 已登录 @mangoqwq)。自定义 Next.js 站(非 New API):/api/status
+  # 返回业务字段而非系统名;签到端点 POST /api/user/signin(cookie 会话
+  # auth_token),dashboard「每日签到领额度」按钮即触发它。用 signin_api
+  # 通道(同 ddcat):API POST 是主路径,FAIL 时回落通用 CTA 扫描(按钮
+  # button:has-text("签到") 兜底)。额度制:固定额度长期 + 签到额度当日有效;
+  # 新账号首日不可签(400「首日已享专属体验额度」,归 no_grant 属正确业务)。
+  - name: 'supxh'
+    url: https://free.supxh.xin/dashboard
+    kind: browser
+    signin_api: /api/user/signin
+    signs:
+      - 'button:has-text("每日签到领额度")'
+      - 'button:has-text("签到")'
+    already:
+      - 'text=今日已签到'
+      - 'text=已签到'
+      - 'button:has-text("已签到")'

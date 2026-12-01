@@ -1815,6 +1815,11 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # @mangoqwq)。New API 变体(refresh-token 流:Bearer 由页面自取,UI 点击
     # 无需感知),签到入口 /profile。通用 newapi_profile。
     _N("api456", "https://api456.me/profile", prefer_catalog_url=True),
+    # supxh(Sean AI / 肖恩AI, free.supxh.xin)—— 2026-12-01 接入,mac 节点
+    # (9222 已登录 @mangoqwq)。自定义 Next.js 站(非 New API):签到端点
+    # POST /api/user/signin(cookie 会话),signin_api 通道主路径 + CTA 兜底。
+    _B("supxh", "https://free.supxh.xin/dashboard",
+       signin_api="/api/user/signin"),
     # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
     # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
     # 签到入口 /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer)。

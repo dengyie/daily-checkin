@@ -1337,6 +1337,34 @@ class TestSitesYaml(unittest.TestCase):
         # 页面自管 refresh-token 会话,不登记账密
         self.assertIsNone(get_account_credential("api456"))
 
+    def test_yaml_registers_supxh_entry(self):
+        """supxh(Sean AI / 肖恩AI, free.supxh.xin) 2026-12-01 接入: mac 节点
+        (9222 已登录 @mangoqwq)。自定义 Next.js 站(非 New API):签到端点
+        POST /api/user/signin(cookie 会话 auth_token),signin_api 通道
+        (同 ddcat 模式),dashboard「每日签到领额度」按钮兜底 CTA。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "supxh"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 supxh 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://free.supxh.xin/dashboard")
+        self.assertEqual(a.signin_api, "/api/user/signin")
+        self.assertTrue(a.sign_selectors)
+        resolved = resolve_site("supxh", "https://free.supxh.xin/dashboard")
+        self.assertEqual(resolved.url, "https://free.supxh.xin/dashboard")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "supxh"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 supxh")
+        self.assertEqual(builtin.signin_api, "/api/user/signin")
+        # cookie 会话(auth_token),不登记账密
+        self.assertIsNone(get_account_credential("supxh"))
+
     def test_yaml_registers_igrok_entry(self):
         """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
         标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,
