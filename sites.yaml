@@ -1964,3 +1964,15 @@ sites:
     url: https://gy.linuxdo.si/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # api456(可萌中转站, api456.me)—— 2026-12-01 接入,mac 节点(9222 已登录
+  # @mangoqwq 主账号)。New API 变体(version v1.0.0-rc.45-api456.1,
+  # checkin_enabled=true, linuxdo_oauth=false, quota_per_unit=500000),
+  # 认证走新版 refresh-token 流:new_api_refresh httpOnly cookie +
+  # POST /api/user/auth/refresh 换 JWT,请求须 Authorization: Bearer <token>
+  # (裸 cookie 401);refresh 接口有 ~60s 窗口 429 限速。签到入口
+  # /profile「立即签到」,UI 点击由页面自行携带 Bearer(通用通道无需感知)。
+  # 不登记账密。通用 newapi_profile 通道。
+  - name: 'api456'
+    url: https://api456.me/profile
+    kind: newapi_profile
+    prefer_catalog_url: true

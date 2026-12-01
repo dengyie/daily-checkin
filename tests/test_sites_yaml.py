@@ -1308,6 +1308,35 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO OAuth 站:依赖 win 9222 会话,不登记账密
         self.assertIsNone(get_account_credential("209422"))
 
+    def test_yaml_registers_api456_entry(self):
+        """api456(可萌中转站, api456.me) 2026-12-01 接入: mac 节点(9222
+        已登录 @mangoqwq 主账号)。New API 变体(version v1.0.0-rc.45-api456.1,
+        checkin_enabled=true, linuxdo_oauth=false, quota_per_unit=500000),
+        认证走新版 refresh-token 流(Bearer 由页面自取),签到入口 /profile
+        「立即签到」,通用 newapi_profile 通道。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "api456"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 api456 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://api456.me/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("api456", "https://api456.me/profile")
+        self.assertEqual(resolved.url, "https://api456.me/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "api456"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 api456")
+        self.assertEqual(builtin.url, "https://api456.me/profile")
+        # 页面自管 refresh-token 会话,不登记账密
+        self.assertIsNone(get_account_credential("api456"))
+
     def test_yaml_registers_igrok_entry(self):
         """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
         标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,

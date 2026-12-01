@@ -1811,6 +1811,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # @mangoqwq)。标准 New API(checkin_enabled=true),签到入口 /profile。
     # 通用 newapi_profile(会话走 cookie)。
     _N("gy", "https://gy.linuxdo.si/profile", prefer_catalog_url=True),
+    # api456(可萌中转站, api456.me)—— 2026-12-01 接入,mac 节点(9222 已登录
+    # @mangoqwq)。New API 变体(refresh-token 流:Bearer 由页面自取,UI 点击
+    # 无需感知),签到入口 /profile。通用 newapi_profile。
+    _N("api456", "https://api456.me/profile", prefer_catalog_url=True),
     # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
     # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
     # 签到入口 /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer)。
