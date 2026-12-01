@@ -310,9 +310,12 @@ class TestSigninApi(unittest.TestCase):
 
     def test_anyrouter_has_signin_api(self):
         # resolve the anyrouter adapter from the site catalog
-        resolved = self.m.resolve_site("anyrouter", "https://anyrouter.top/console")
+        # 2026-11-30 改版: /console 自动签到(signin_api)下线,切 newapi_profile
+        # /profile 通道(见 test_yaml_registers_anyrouter_newapi_entry)。
+        resolved = self.m.resolve_site("anyrouter", "https://anyrouter.top/profile")
         self.assertIsNotNone(resolved)
-        self.assertEqual(resolved.signin_api, "/api/user/sign_in")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        self.assertEqual(resolved.url, "https://anyrouter.top/profile")
 
     def test_try_signin_api_noop_without_api(self):
         adapter = self.m.SiteAdapter(name="plain", url="https://x")

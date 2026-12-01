@@ -314,13 +314,16 @@ class TestSuccessGate(unittest.TestCase):
         self.assertTrue(wxiai.use_native_click)
         self.assertFalse(wxiai.use_overlay_zapper)
 
-        # resolve_site must preserve signin_api when it re-derives an adapter from the catalog
-        anyrouter = self.m.resolve_site(
-            "anyrouter", "https://anyrouter.top/console"
+        # 2026-11-30 改版: /console 自动签到(signin_api)下线,resolve_site 切
+        # newapi_profile /profile 通道(signin_api 必须为空)。
+        adapter = self.m.resolve_site(
+            "anyrouter", "https://anyrouter.top/profile"
         )
-        self.assertIsNotNone(anyrouter)
-        assert anyrouter is not None
-        self.assertEqual(anyrouter.signin_api, "/api/user/sign_in")
+        self.assertIsNotNone(adapter)
+        assert adapter is not None
+        self.assertEqual(adapter.kind, "newapi_profile")
+        self.assertEqual(adapter.url, "https://anyrouter.top/profile")
+        self.assertFalse(adapter.signin_api)
 
         # hcnsec 2026-09-24 重构为 newapi_profile: resolve_site 指向 /profile 且保留 login_url
         hcnsec = self.m.resolve_site(

@@ -1819,6 +1819,8 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # (9222 已登录 @mangoqwq)。自定义 Next.js 站(非 New API):签到端点
     # POST /api/user/signin(cookie 会话),signin_api 通道主路径 + CTA 兜底。
     _B("supxh", "https://free.supxh.xin/dashboard",
+       signs=['button:has-text("每日签到领额度")', 'button:has-text("签到")'],
+       already=['text=今日已签到', 'text=已签到', 'button:has-text("已签到")'],
        signin_api="/api/user/signin"),
     # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
     # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
