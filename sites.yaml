@@ -1945,3 +1945,22 @@ sites:
     url: https://igrok.lvyrix.com/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # 209422(雪花公益, api.209422.xyz)—— 2026-12-01 接入,win 节点专属
+  # (第二 LinuxDO 账号登录在 win 9222 Chrome,站点只注册进 win DB,mac DB 无行,
+  # evidence 路由唯一 owner=win + 面板 site_nodes pin 双保险)。标准 New API
+  # (checkin_enabled=true, linuxdo_oauth=true, quota_per_unit=500000),
+  # 签到入口 /profile「立即签到」(POST /api/user/checkin,401 实证端点存在)。
+  # 会话走 cookie,不登记账密。通用 newapi_profile 通道。
+  - name: '209422'
+    url: https://api.209422.xyz/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+  # gy(工艺站, gy.linuxdo.si)—— 2026-12-01 接入,mac 节点(9222 已登录
+  # @mangoqwq)。标准 New API(version dev-20261116, checkin_enabled=true,
+  # linuxdo_oauth=true, github_oauth=true, quota_per_unit=500000),签到入口
+  # /profile「立即签到」(POST /api/user/checkin,401 实证端点存在)。
+  # 会话走 cookie,不登记账密。通用 newapi_profile 通道。
+  - name: 'gy'
+    url: https://gy.linuxdo.si/profile
+    kind: newapi_profile
+    prefer_catalog_url: true

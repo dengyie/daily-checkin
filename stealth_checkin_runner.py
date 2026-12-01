@@ -1802,6 +1802,15 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # (fork-17b5bafb1e7e, checkin_enabled=true, linuxdo_oauth=true),
     # 签到入口 /profile。通用 newapi_profile(会话走 new_api_has_session cookie)。
     _N("igrok", "https://igrok.lvyrix.com/profile", prefer_catalog_url=True),
+    # 209422(雪花公益, api.209422.xyz)—— 2026-12-01 接入,win 节点专属
+    # (第二 LinuxDO 账号登录在 win 9222 Chrome,站点只注册进 win DB)。
+    # 标准 New API(checkin_enabled=true),签到入口 /profile「立即签到」。
+    # 通用 newapi_profile(会话走 cookie)。
+    _N("209422", "https://api.209422.xyz/profile", prefer_catalog_url=True),
+    # gy(工艺站, gy.linuxdo.si)—— 2026-12-01 接入,mac 节点(9222 已登录
+    # @mangoqwq)。标准 New API(checkin_enabled=true),签到入口 /profile。
+    # 通用 newapi_profile(会话走 cookie)。
+    _N("gy", "https://gy.linuxdo.si/profile", prefer_catalog_url=True),
     # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
     # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧),
     # 签到入口 /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer)。

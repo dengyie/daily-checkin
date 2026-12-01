@@ -1252,6 +1252,62 @@ class TestSitesYaml(unittest.TestCase):
             "builtin adapter 不应再保留 signin_api(旧 /console 自动签到已下线)",
         )
 
+    def test_yaml_registers_gy_entry(self):
+        """gy(工艺站, gy.linuxdo.si) 2026-12-01 接入: mac 节点(9222 已登录
+        @mangoqwq)。标准 New API(checkin_enabled, linuxdo_oauth,
+        quota_per_unit=500000),签到入口 /profile「立即签到」,通用
+        newapi_profile 通道。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "gy"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 gy 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://gy.linuxdo.si/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("gy", "https://gy.linuxdo.si/profile")
+        self.assertEqual(resolved.url, "https://gy.linuxdo.si/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "gy"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 gy")
+        self.assertEqual(builtin.url, "https://gy.linuxdo.si/profile")
+        # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("gy"))
+
+    def test_yaml_registers_209422_entry(self):
+        """209422(雪花公益, api.209422.xyz) 2026-12-01 接入: win 节点专属
+        (第二 LinuxDO 账号在 win 9222 Chrome)。标准 New API(checkin_enabled,
+        linuxdo_oauth, quota_per_unit=500000),签到入口 /profile「立即签到」,
+        通用 newapi_profile 通道。
+        """
+        import yaml
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "209422"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 209422 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://api.209422.xyz/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("209422", "https://api.209422.xyz/profile")
+        self.assertEqual(resolved.url, "https://api.209422.xyz/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "209422"), None)
+        self.assertIsNotNone(builtin, "内置 adapter 应包含 209422")
+        self.assertEqual(builtin.url, "https://api.209422.xyz/profile")
+        # LinuxDO OAuth 站:依赖 win 9222 会话,不登记账密
+        self.assertIsNone(get_account_credential("209422"))
+
     def test_yaml_registers_igrok_entry(self):
         """igrok(igrok.lvyrix.com / iGrok) 2026-11-30 接入:
         标准 New API fork(fork-17b5bafb1e7e, checkin_enabled=true,
