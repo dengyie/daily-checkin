@@ -484,7 +484,7 @@ TERMS_CLICK_SELECTORS = [
 ]
 
 Status = Literal["OK", "ALREADY", "FAIL"]
-AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token"]
+AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token", "xiebanle"]
 
 
 @dataclass
@@ -966,6 +966,22 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
             'text=签到成功',
         ],
         kind="pool",
+        prefer_catalog_url=True,
+    ),
+    # xiebanle (Image Studio, xiebanle.xyz): 2026-12-02 接入。自研图像生成 SPA,
+    # LinuxDO 登录。签到藏在顶栏「积分 N」(button.nav-pill) 点击后的 .modal 弹层:
+    # button.modal-primary「签到领取积分」→ POST /api/checkin (随机 1~20 积分)。
+    # 首签实证 +13 (50→63);已签态按钮翻「今日已签到」disabled;重复 POST 幂等
+    # (checkedIn:false 不重复发)。专用两步点击流程见 xiebanle_checkin。
+    _B(
+        "xiebanle",
+        "https://xiebanle.xyz/",
+        signs=['button.modal-primary:has-text("签到领取积分")'],
+        already=[
+            'button.modal-primary:has-text("今日已签到")',
+            'text=今日已签到',
+        ],
+        kind="xiebanle",
         prefer_catalog_url=True,
     ),
     _B(
@@ -2204,6 +2220,18 @@ def _adapter_from_yaml_entry(
             ready_rounds=rr,
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             kind="pool",
+        )
+    if kind == "xiebanle":
+        # xiebanle.xyz 专用 xiebanle_checkin 流程:签到藏在顶栏「积分 N」按钮
+        # 点击后的 .modal 弹层内,首页无直接 CTA。kind 必须透传,否则落 browser
+        # 默认扫首页 no_button。
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            kind="xiebanle",
         )
     if kind == "sub2api":
         # sub2api.0api.me 专属 sub2api_checkin 流程:进入 /custom/activity
@@ -10109,6 +10137,169 @@ def is_pool_site(site_url: str) -> bool:
     return "pool.983698.xyz" in u or "983698.xyz" in u
 
 
+def is_xiebanle_site(site_url: str) -> bool:
+    """xiebanle.xyz (Image Studio) 专属站判定."""
+    u = (site_url or "").lower()
+    return "xiebanle.xyz" in u
+
+
+async def xiebanle_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """xiebanle.xyz (Image Studio) 专用签到流程.
+
+    自研图像生成 SPA（LinuxDO 登录）。签到入口不在页面 CTA：顶栏「积分 N」
+    (button.nav-pill) 点击弹出 .modal「每日签到」浮层，浮层内
+    button.modal-primary「签到领取积分」→ POST /api/checkin
+    → {checkedIn:true, awarded:N, credits:M}（首次取证 +13，50→63）。
+    已签态按钮翻成「今日已签到」disabled；重复 POST /api/checkin 幂等安全
+    （200 {checkedIn:false, awarded:0, credits 不变}，不重复发积分）。
+    严格遵守 P0: 复用共享 9222 profile 登录态,禁止全清 Cookie。
+    """
+    kind = adapter.kind or "xiebanle"
+    site_url = adapter.url or "https://xiebanle.xyz/"
+    print(f"  xiebanle flow: {adapter.name}", flush=True)
+
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 30, adapter.ready_rounds)
+
+    # 未登录 → LinuxDO SSO（本站 OAuth 落地邮箱形如 linuxdo_<uid>@id.xiebanle.xyz）
+    login_btn = page.locator(
+        'button:has-text("LinuxDO"), a:has-text("LinuxDO"), '
+        'button:has-text("登录"), a:has-text("登录")'
+    ).first
+    body_probe = await page_text(page, 600)
+    if await login_btn.count() > 0 and await login_btn.is_visible(timeout=1000) and "积分" not in body_probe:
+        print("  xiebanle: unauthenticated, attempting LinuxDO SSO...", flush=True)
+        try:
+            await login_btn.click()
+            await asyncio.sleep(1)
+        except Exception:
+            pass
+        status = await try_linuxdo_sso(page, origin_host="xiebanle.xyz", browser=browser)
+        if status not in ("OK", "ALREADY"):
+            return fail_result("auth_failed", detail=f"SSO: {status}", adapter=kind)
+        try:
+            await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+        except Exception:
+            pass
+        await wait_text_ready(page, 30, adapter.ready_rounds)
+
+    # 第一步：点顶栏「积分 N」按钮打开每日签到弹层
+    points_btn = page.locator(
+        'button.nav-pill:has-text("积分"), button:has-text("积分")'
+    ).first
+    if await points_btn.count() == 0 or not await points_btn.is_visible(timeout=4000):
+        body = await page_text(page, 800)
+        if "每日签到" in body:
+            print("  xiebanle: modal already open, skip points click", flush=True)
+        else:
+            return fail_result(
+                "no_button", detail=f"积分 entry not found: {body[:120]}",
+                adapter=kind, stage="action",
+            )
+    else:
+        print("  xiebanle: clicking 积分 entry...", flush=True)
+        action_open = ActionEvidence(
+            kind="dom_click",
+            target='button.nav-pill:has-text("积分")',
+            attempted_at=datetime.now().isoformat(timespec="seconds"),
+        )
+        try:
+            await points_btn.click()
+        except Exception as e:
+            return fail_result(
+                "click_failed", detail=f"click 积分 failed: {e}",
+                adapter=kind, action=action_open, stage="action",
+            )
+        await asyncio.sleep(0.8)
+
+    # 第二步：弹层内已签判定 → 未签则点「签到领取积分」
+    modal = page.locator("text=每日签到").first
+    if await modal.count() == 0 or not await modal.is_visible(timeout=4000):
+        body = await page_text(page, 800)
+        return fail_result(
+            "no_button", detail=f"每日签到 modal not open after 积分 click: {body[:120]}",
+            adapter=kind, stage="action",
+        )
+
+    already_btn = page.locator(
+        'button.modal-primary:has-text("今日已签到"), button:has-text("今日已签到")'
+    ).first
+    if await already_btn.count() > 0 and await already_btn.is_visible(timeout=1000):
+        return confirmed_done_result("今日已签到 (modal)", adapter=kind)
+
+    sign_btn = page.locator(
+        'button.modal-primary:has-text("签到领取积分"), button:has-text("签到领取积分")'
+    ).first
+    if await sign_btn.count() == 0 or not await sign_btn.is_visible(timeout=3000):
+        # 弹层开着但既无「签到领取积分」也无「今日已签到」——按弹层文案兜底判已签
+        modal_text = ""
+        try:
+            modal_text = await page.evaluate(
+                "() => Array.from(document.querySelectorAll('.modal')).map(m=>m.innerText||'').join(' ')"
+            )
+        except Exception:
+            pass
+        if "今日已签到" in (modal_text or ""):
+            return confirmed_done_result("今日已签到 (modal text)", adapter=kind)
+        return fail_result(
+            "no_button", detail=f"签到领取积分 not found in modal: {(modal_text or '')[:120]}",
+            adapter=kind, stage="action",
+        )
+
+    print("  xiebanle: clicking 签到领取积分...", flush=True)
+    action = ActionEvidence(
+        kind="dom_click",
+        target='button.modal-primary:has-text("签到领取积分")',
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    try:
+        await sign_btn.click()
+    except Exception as e:
+        return fail_result(
+            "click_failed", detail=f"click 签到领取积分 failed: {e}",
+            adapter=kind, action=action, stage="action",
+        )
+
+    confirm_started = time.monotonic()
+    confirmed = False
+    confirm_detail = ""
+    while time.monotonic() - confirm_started < 12.0:
+        await asyncio.sleep(0.5)
+        modal_text = ""
+        try:
+            modal_text = await page.evaluate(
+                "() => Array.from(document.querySelectorAll('.modal')).map(m=>m.innerText||'').join(' ')"
+            )
+        except Exception:
+            modal_text = ""
+        if "今日已签到" in (modal_text or ""):
+            confirmed = True
+            confirm_detail = (modal_text or "").strip().replace("\n", " ")[:120]
+            break
+        body_text = await page_text(page, 1200)
+        if "签到成功" in body_text or "今日已签到" in body_text:
+            confirmed = True
+            confirm_detail = "签到成功" if "签到成功" in body_text else "今日已签到"
+            break
+
+    if not confirmed:
+        after_text = await page_text(page, 500)
+        return fail_result(
+            "no_confirm", detail=f"clicked 签到领取积分 but no confirm: {after_text[:100]}",
+            adapter=kind, action=action, stage="confirm",
+        )
+
+    return confirmed_done_result(
+        f"xiebanle 签到成功 ({confirm_detail})",
+        adapter=kind,
+        action=action,
+    )
+
+
 async def pool_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """pool.983698.xyz 专用签到流程.
 
@@ -15274,6 +15465,8 @@ async def legacy_checkin_on_page(
             return await darkforger_checkin(page, adapter, browser=browser)
         if kind == "pool" or is_pool_site(site_url):
             return await pool_checkin(page, adapter, browser=browser)
+        if kind == "xiebanle" or is_xiebanle_site(site_url):
+            return await xiebanle_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):
             return await sub2api_checkin(page, adapter, browser=browser)
         # chatflowsai(ai.chatflowsai.com, Sub2API 产品系)—— 2026-11-24 接入:

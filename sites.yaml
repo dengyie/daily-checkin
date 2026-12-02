@@ -1162,6 +1162,21 @@ sites:
       - 'button:has-text("今日已签到")'
       - 'text=今日已签到'
       - 'text=签到成功'
+  # xiebanle (Image Studio / xiebanle.xyz) — 2026-12-02 接入（用户指定,mac 节点）。
+  # 自研图像生成 SPA,LinuxDO 登录。签到入口:顶栏「积分 N」(button.nav-pill)
+  # 点击弹 .modal「每日签到」→ button.modal-primary「签到领取积分」
+  # → POST /api/checkin {checkedIn,awarded,credits}(随机 1~20 积分/日)。
+  # 首签实证 +13(50→63);已签态按钮翻「今日已签到」disabled;重复 POST 幂等
+  # (checkedIn:false 不重复发)。xiebanle_checkin 专属两步点击流程。
+  - name: 'xiebanle'
+    url: https://xiebanle.xyz/
+    kind: xiebanle
+    prefer_catalog_url: true
+    signs:
+      - 'button.modal-primary:has-text("签到领取积分")'
+    already:
+      - 'button.modal-primary:has-text("今日已签到")'
+      - 'text=今日已签到'
   # sub2api(sub2api.0api.me Sub2API 站)—— 2026-09-25 接入。纯账号密码登录
   # (在 签到公益站账密.md 注册)。
   # 签到从旧 /profile 迁移至 /custom/activity 的 operations-ui iframe 中。

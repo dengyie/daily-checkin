@@ -2816,6 +2816,43 @@ class TestSitesYaml(unittest.TestCase):
         self.assertFalse(is_liuguang_site("https://ai.chatflowsai.com/custom/daily-checkin"))
         self.assertFalse(is_liuguang_name("chatflowsai"))
 
+    def test_yaml_registers_xiebanle_entry(self):
+        """xiebanle(xiebanle.xyz / Image Studio) 2026-12-02 接入:自研图像生成
+        SPA,LinuxDO 登录。签到入口:顶栏「积分 N」(button.nav-pill) 点击弹
+        .modal「每日签到」→ button.modal-primary「签到领取积分」→ POST
+        /api/checkin(随机 1~20 积分/日)。专用两步点击流程 xiebanle_checkin
+        (仿 pool_checkin)。首签实证 +13(50→63);已签态「今日已签到」;
+        重复 POST 幂等(checkedIn:false 不重复发)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "xiebanle"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 xiebanle 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential, is_xiebanle_site,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "xiebanle", "积分弹层走 xiebanle_checkin 专用通道")
+        self.assertEqual(a.url, "https://xiebanle.xyz/")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("xiebanle", "https://xiebanle.xyz/")
+        self.assertEqual(resolved.url, "https://xiebanle.xyz/")
+        self.assertEqual(resolved.kind, "xiebanle")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "xiebanle"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 xiebanle")
+        self.assertEqual(builtin_entry.kind, "xiebanle")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # LinuxDO OAuth 站:不登记账密(依赖共享 9222 会话)
+        self.assertIsNone(get_account_credential("xiebanle"))
+        # 站点判定不吞并其它站
+        self.assertTrue(is_xiebanle_site("https://xiebanle.xyz/"))
+        self.assertFalse(is_xiebanle_site("https://pool.983698.xyz/"))
+
     def test_liuguang_slidex_fallback_gating(self):
         """liuguang slidex 远端兜底三重门控(2026-11-25):CAPTCHA_RUN_KEY 未配
         → 直接 False 落回本地;主备端点缺省 huawei .9 + mango2 .88;转发端口
