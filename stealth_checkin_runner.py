@@ -484,7 +484,7 @@ TERMS_CLICK_SELECTORS = [
 ]
 
 Status = Literal["OK", "ALREADY", "FAIL"]
-AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token", "xiebanle"]
+AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token", "xiebanle", "switched"]
 
 
 @dataclass
@@ -982,6 +982,21 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
             'text=今日已签到',
         ],
         kind="xiebanle",
+        prefer_catalog_url=True,
+    ),
+    # switched (panel.switched.cloud) — 2026-12-02 接入。Filament/Laravel 面板
+    # (英文 UI),session 登录复用 9222 profile。签到 = /tokens「Claim today's
+    # Cloud Tokens」整页 form POST;已签态按钮消失 + streak「Day N · claimed」
+    # + .ph-streak-dot-done。专用流程见 switched_checkin。
+    _B(
+        "switched",
+        "https://panel.switched.cloud/tokens",
+        signs=['button:has-text("Claim today")'],
+        already=[
+            'span.ph-streak-dot-done',
+            'text=claimed',
+        ],
+        kind="switched",
         prefer_catalog_url=True,
     ),
     _B(
@@ -2232,6 +2247,18 @@ def _adapter_from_yaml_entry(
             ready_rounds=rr,
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             kind="xiebanle",
+        )
+    if kind == "switched":
+        # panel.switched.cloud 专用 switched_checkin 流程:Filament 面板英文 UI,
+        # Claim 按钮 form 整页提交;已签态按钮消失,靠 streak「claimed」文案判定。
+        # kind 必须透传,否则落 browser 默认扫首页 no_button。
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            kind="switched",
         )
     if kind == "sub2api":
         # sub2api.0api.me 专属 sub2api_checkin 流程:进入 /custom/activity
@@ -10300,6 +10327,104 @@ async def xiebanle_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     )
 
 
+def is_switched_site(site_url: str) -> bool:
+    """panel.switched.cloud (Cloud Tokens 每日 Claim) 专属站判定."""
+    u = (site_url or "").lower()
+    return "panel.switched.cloud" in u or "switched.cloud" in u
+
+
+async def switched_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """switched.cloud panel Cloud Tokens 每日 Claim — 2026-12-02 接入。
+
+    Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile
+    (已登录 qp2625451)。签到 = /tokens 页「Claim today's Cloud Tokens」
+    按钮,type=submit 整页 form POST(非 Livewire AJAX)→ 回跳 /tokens。
+    已签态 Claim 按钮整体从 DOM 消失,streak 文案翻
+    「Day N · claimed · come back tomorrow for X Cloud Tokens」且
+    .ph-streak-dot-done 出现 —— 「Claim once a day...」说明文案常驻,
+    绝不能当已签锚点。奖励 Day1~7 递增(0.25/日起步),<1 token 不入
+    Balance,攒到整数才进账。首签实证 2026-12-02: Day 1 · claimed (+0.25)。
+    """
+    kind = adapter.kind or "switched"
+    site_url = adapter.url or "https://panel.switched.cloud/tokens"
+    print(f"  switched flow: {adapter.name}", flush=True)
+
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 30, adapter.ready_rounds)
+
+    # 未登录 → Laravel 登录页(无账密注册,直接失败交人工)
+    cur_url = (await page_url(page) or "").lower()
+    has_login_form = await page.locator("input[type='password']").count() > 0
+    user_menu = await page.locator(".fi-user-menu-trigger").count()
+    if "/login" in cur_url or (has_login_form and user_menu == 0):
+        return fail_result(
+            "auth_required",
+            detail=f"switched: not logged in ({cur_url[:100]}); 9222 profile session lost",
+            adapter=kind, stage="auth",
+        )
+
+    # 已签判定:Claim 按钮消失 + streak 文案含 claimed / done-dot 出现
+    body = await page_text(page, 1200)
+    claim_btn = page.locator('button:has-text("Claim today")').first
+    claim_visible = await claim_btn.count() > 0 and await claim_btn.is_visible(timeout=1000)
+    if not claim_visible:
+        if "claimed" in body or "· claimed" in body:
+            streak_line = next((l for l in body.split("\n") if "claimed" in l), "")[:120]
+            return confirmed_done_result(f"switched 今日已领取 ({streak_line})", adapter=kind)
+        return fail_result(
+            "no_button",
+            detail=f"Claim button not found and no claimed marker: {body[:120]}",
+            adapter=kind, stage="action",
+        )
+
+    # 未签 → 点击 Claim(form submit 整页导航,click 后页面会跳转)
+    print("  switched: clicking Claim today's Cloud Tokens...", flush=True)
+    action = ActionEvidence(
+        kind="dom_click",
+        target='button:has-text("Claim today\'s Cloud Tokens")',
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    try:
+        await claim_btn.click()
+    except Exception as e:
+        return fail_result(
+            "click_failed", detail=f"click Claim failed: {e}",
+            adapter=kind, action=action, stage="action",
+        )
+
+    # 确认循环:整页 POST 回跳后按钮消失 + streak 文案出现 claimed
+    confirm_started = time.monotonic()
+    confirmed = False
+    confirm_detail = ""
+    while time.monotonic() - confirm_started < 20.0:
+        await asyncio.sleep(1.0)
+        body = await page_text(page, 1200)
+        if "claimed" in body:
+            still_btn = await page.locator('button:has-text("Claim today")').count() > 0
+            if not still_btn:
+                confirmed = True
+                streak_line = next((l for l in body.split("\n") if "claimed" in l), "")[:120]
+                confirm_detail = streak_line.strip().replace("\n", " ")
+                break
+
+    if not confirmed:
+        after_text = await page_text(page, 500)
+        return fail_result(
+            "no_confirm", detail=f"clicked Claim but no claimed marker: {after_text[:100]}",
+            adapter=kind, action=action, stage="confirm",
+        )
+
+    return confirmed_done_result(
+        f"switched Cloud Tokens 领取成功 ({confirm_detail})",
+        adapter=kind,
+        action=action,
+    )
+
+
 async def pool_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """pool.983698.xyz 专用签到流程.
 
@@ -15467,6 +15592,8 @@ async def legacy_checkin_on_page(
             return await pool_checkin(page, adapter, browser=browser)
         if kind == "xiebanle" or is_xiebanle_site(site_url):
             return await xiebanle_checkin(page, adapter, browser=browser)
+        if kind == "switched" or is_switched_site(site_url):
+            return await switched_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):
             return await sub2api_checkin(page, adapter, browser=browser)
         # chatflowsai(ai.chatflowsai.com, Sub2API 产品系)—— 2026-11-24 接入:

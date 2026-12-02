@@ -2853,6 +2853,44 @@ class TestSitesYaml(unittest.TestCase):
         self.assertTrue(is_xiebanle_site("https://xiebanle.xyz/"))
         self.assertFalse(is_xiebanle_site("https://pool.983698.xyz/"))
 
+    def test_yaml_registers_switched_entry(self):
+        """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:
+        Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile
+        (qp2625451,无 LinuxDO)。签到 = /tokens「Claim today's Cloud Tokens」
+        type=submit 整页 form POST → 回跳。已签态 Claim 按钮从 DOM 消失,
+        streak 翻「Day N · claimed」+ .ph-streak-dot-done。奖励 Day1~7 递增
+        (0.25/日起),<1 token 不入 Balance 攒到整数进账。专用流程
+        switched_checkin。首签实证 2026-12-02: Day 1 · claimed (+0.25)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "switched"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 switched 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential, is_switched_site,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "switched", "Claim form POST 走 switched_checkin 专用通道")
+        self.assertEqual(a.url, "https://panel.switched.cloud/tokens")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("switched", "https://panel.switched.cloud/tokens")
+        self.assertEqual(resolved.url, "https://panel.switched.cloud/tokens")
+        self.assertEqual(resolved.kind, "switched")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "switched"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 switched")
+        self.assertEqual(builtin_entry.kind, "switched")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # session 登录站(9222 共享 profile):不登记账密
+        self.assertIsNone(get_account_credential("switched"))
+        # 站点判定不吞并其它站
+        self.assertTrue(is_switched_site("https://panel.switched.cloud/tokens"))
+        self.assertFalse(is_switched_site("https://xiebanle.xyz/"))
+
     def test_liuguang_slidex_fallback_gating(self):
         """liuguang slidex 远端兜底三重门控(2026-11-25):CAPTCHA_RUN_KEY 未配
         → 直接 False 落回本地;主备端点缺省 huawei .9 + mango2 .88;转发端口

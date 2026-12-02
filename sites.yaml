@@ -1177,6 +1177,22 @@ sites:
     already:
       - 'button.modal-primary:has-text("今日已签到")'
       - 'text=今日已签到'
+  # switched (panel.switched.cloud Cloud Tokens) — 2026-12-02 接入（用户指定,mac 节点）。
+  # Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile(qp2625451)。
+  # 签到 = /tokens 页「Claim today's Cloud Tokens」按钮,type=submit 整页 form POST
+  # → 回跳 /tokens。已签态 Claim 按钮从 DOM 消失,streak 翻「Day N · claimed」
+  # + .ph-streak-dot-done;「Claim once a day...」说明文案常驻不能当已签锚点。
+  # 奖励 Day1~7 递增(0.25/日起),<1 token 不入 Balance 攒到整数进账。
+  # 首签实证 2026-12-02: Day 1 · claimed (+0.25)。switched_checkin 专属流程。
+  - name: 'switched'
+    url: https://panel.switched.cloud/tokens
+    kind: switched
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("Claim today")'
+    already:
+      - 'span.ph-streak-dot-done'
+      - 'text=claimed'
   # sub2api(sub2api.0api.me Sub2API 站)—— 2026-09-25 接入。纯账号密码登录
   # (在 签到公益站账密.md 注册)。
   # 签到从旧 /profile 迁移至 /custom/activity 的 operations-ui iframe 中。
