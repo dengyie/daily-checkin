@@ -681,6 +681,61 @@ class RunnerInvocationTests(AgentTestBase):
         self.assertLessEqual(len(message), 4000)
 
 
+class SyncDbLockTests(AgentTestBase):
+    """_sync_db must never hold _sync_lock past the sync deadline — a hung
+    ssh/scp grandchild must be tree-killed, not block the lock forever
+    (2026-12-02 real incident: one stuck `ssh mv` at 08:22 swallowed every
+    job-completion sync until 09:43, so the panel showed stale failed rows
+    and the user's manual completions appeared to never land)."""
+
+    def test_stuck_sync_child_is_tree_killed_and_lock_released(self):
+        # Sync child hangs: every communicate raises until the deadline.
+        proc_holder = {}
+
+        def fake_popen(cmd, **kwargs):
+            proc = FakeRunnerProc(0, raise_communicate=True)
+            proc_holder["proc"] = proc
+            return proc
+
+        with mock.patch.object(agent_module.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(agent_module.time, "monotonic",
+                               side_effect=[0, 0] + [121] * 200), \
+             mock.patch.object(self.agent, "_terminate_process_tree") as tree_kill:
+            self.agent._sync_db()
+        tree_kill.assert_called_once()
+        # Lock released: a follow-up sync acquires and runs instead of skipping.
+        with mock.patch.object(agent_module.subprocess, "Popen",
+                               side_effect=fake_popen), \
+             mock.patch.object(agent_module.time, "monotonic",
+                               side_effect=[0, 0] + [121] * 200), \
+             mock.patch.object(self.agent, "_terminate_process_tree"):
+            self.agent._sync_db()  # must not log "already in flight" / raise
+
+    def test_exited_child_with_orphaned_pipes_releases_lock(self):
+        # The 2026-12-02 exact hang shape: child exited long ago but orphaned
+        # grandchildren hold the pipe handles — communicate never returns EOF.
+        def fake_popen(cmd, **kwargs):
+            return FakeRunnerProc(0, raise_communicate=True, exited=True)
+
+        with mock.patch.object(agent_module.subprocess, "Popen", side_effect=fake_popen), \
+             mock.patch.object(agent_module.time, "monotonic",
+                               side_effect=[0, 0] + [121] * 200), \
+             mock.patch.object(self.agent, "_terminate_process_tree",
+                               side_effect=lambda proc: setattr(proc, "killed", True)):
+            self.agent._sync_db()
+        # If the lock leaked, this acquire(blocking=False) would fail.
+        self.assertTrue(self.agent._sync_lock.acquire(blocking=False))
+        self.agent._sync_lock.release()
+
+    def test_failed_sync_still_releases_lock(self):
+        # Spawn itself explodes: the lock must go back regardless.
+        with mock.patch.object(agent_module.subprocess, "Popen",
+                               side_effect=OSError("spawn failed")):
+            self.agent._sync_db()
+        self.assertTrue(self.agent._sync_lock.acquire(blocking=False))
+        self.agent._sync_lock.release()
+
+
 class ResultReportingTests(AgentTestBase):
     def test_transient_panel_failure_is_retried(self):
         # First result attempt 500s, second succeeds → exactly 2 attempts and

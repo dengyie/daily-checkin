@@ -99,6 +99,10 @@ _VALID_KINDS = (
 _RESULT_BACKOFF_S = (2, 4, 8, 16, 30, 30, 30, 30)
 
 
+class _SyncTimeout(RuntimeError):
+    """Sync script exceeded its deadline / pipes stayed open after tree-kill."""
+
+
 def _env_float(name: str, default: float) -> float:
     try:
         return float(os.environ.get(name, "") or default)
@@ -836,15 +840,61 @@ class DispatchAgent:
                     return
                 cmd = ["/bin/zsh", str(script)]
             try:
-                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-                if proc.returncode == 0:
-                    _log("panel DB sync ok")
-                else:
-                    _log(f"panel DB sync failed rc={proc.returncode}: {(proc.stderr or '')[-300:]}")
+                self._run_sync_command(cmd, timeout_s=120)
+                _log("panel DB sync ok")
+            except _SyncTimeout as exc:
+                _log(f"panel DB sync timeout: {exc}")
             except Exception as exc:
                 _log(f"panel DB sync error: {type(exc).__name__}: {exc}")
         finally:
             self._sync_lock.release()
+
+    def _run_sync_command(self, cmd: list[str], timeout_s: float) -> None:
+        """Run the sync script under a hard deadline that reaps the whole
+        process tree.
+
+        Plain subprocess.run(timeout=...) is not safe here: on timeout it
+        kills only the direct child (powershell/zsh), but on Windows the
+        orphaned ssh/scp grandchildren keep the inherited stdout/stderr pipe
+        handles open, so the follow-up communicate() blocks forever — the
+        caller's finally never runs and the sync lock is held for good
+        (reproduced 2026-12-02: every job-completion sync from 08:59 to 09:43
+        was skipped as "already in flight" while a stuck `ssh mv` from 08:22
+        held the pipes). This mirrors the _run_sites communicate-loop +
+        _terminate_process_tree contract: kill the tree, drain once, and
+        always return so the lock is released.
+        """
+        popen_kwargs: dict = {}
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+        else:
+            popen_kwargs["start_new_session"] = True
+        proc = subprocess.Popen(
+            cmd, cwd=str(ROOT), text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, **popen_kwargs,
+        )
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                proc.communicate(timeout=15)
+                return
+            except subprocess.TimeoutExpired:
+                if proc.poll() is not None:
+                    # Exited but pipe EOF never arrived — orphaned
+                    # grandchildren hold the inherited handles.
+                    self._terminate_process_tree(proc)
+                    try:
+                        proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        raise _SyncTimeout("process tree reaped; pipes not drainable") from None
+                    return
+                if time.monotonic() >= deadline:
+                    self._terminate_process_tree(proc)
+                    try:
+                        proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        raise _SyncTimeout(f"process tree terminated after {int(timeout_s)}s") from None
+                    return
 
     # ------------------------------------------------------------- heartbeat
 
