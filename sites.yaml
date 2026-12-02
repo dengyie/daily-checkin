@@ -976,13 +976,15 @@ sites:
     already:
       - 'button:text-is("已签到")'
       - 'button:text-is("今日已签到")'
-  # fluxionai.space(Fluxion AI / 流元AI):Sub2API 系福利站(非 New API),
+  # fluxion(Fluxion AI / 流元AI → Sidrune / 流元AI):Sub2API 系福利站(非 New API),
   # LinuxDo OAuth 登录(共享 9222 profile 的 Linux.do 会话),走标准
   # maybe_sso_if_needed → try_linuxdo_sso 流程。福利中心 /welfare,签到按钮
   # 「立即签到」,成功回执「签到成功(连续第 N 天)」/ toast「签到成功」,已签
   # 状态按钮变「今日已签到」(disabled)。时区 UTC+8。需先有 API 调用(本站已满足)。
+  # 2026-12-02 迁移:fluxionai.space → cn.sidrune.ai(用户通知换网址),UI 同构,
+  # 仅改 url;通用 browser 通道不变。
   - name: 'fluxion'
-    url: https://fluxionai.space/welfare
+    url: https://cn.sidrune.ai/welfare
     kind: browser
     signs:
       - 'button:has-text("立即签到")'
