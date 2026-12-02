@@ -10374,6 +10374,7 @@ async def switched_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     if not claim_visible:
         if "claimed" in body or "· claimed" in body:
             streak_line = next((l for l in body.split("\n") if "claimed" in l), "")[:120]
+            await switched_add_runtime_if_enabled(page, kind)
             return confirmed_done_result(f"switched 今日已领取 ({streak_line})", adapter=kind)
         return fail_result(
             "no_button",
@@ -10418,11 +10419,45 @@ async def switched_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
             adapter=kind, action=action, stage="confirm",
         )
 
+    await switched_add_runtime_if_enabled(page, kind)
     return confirmed_done_result(
         f"switched Cloud Tokens 领取成功 ({confirm_detail})",
         adapter=kind,
         action=action,
     )
+
+
+async def switched_add_runtime_if_enabled(page, kind: str) -> str:
+    """switched.cloud Add runtime 追加动作(2026-12-02 用户要求)。
+
+    /tokens 页 Runtime 卡片的「Add runtime」按钮(Filament ac-btn-action):
+    余额 0 token 时后端渲染 disabled(aria-disabled=true);攒够整数 token
+    后启用,点击会把 token 兑换成 runtime(每 token +1 天,Plus +2)。
+    签到确认后调用:enabled 才点,disabled 静默跳过(常态)。
+    追加动作失败不反噬签到结果 —— 只记日志,不抛不 fail。
+    """
+    try:
+        add_btn = page.locator('button:has-text("Add runtime")').first
+        if await add_btn.count() == 0 or not await add_btn.is_visible(timeout=2000):
+            return "absent"
+        if await add_btn.is_disabled(timeout=1000):
+            return "disabled"
+        before = await page_text(page, 600)
+        m = re.search(r"Runtime\n([\d.]+ ?d[^\n]*)", before)
+        before_runtime = m.group(1).strip() if m else "?"
+        print(f"  switched: Add runtime enabled (runtime was {before_runtime}), clicking...", flush=True)
+        await add_btn.click()
+        await asyncio.sleep(3)
+        after = await page_text(page, 800)
+        if "claimed" in after or "Add runtime" in after:
+            # 点后可能跳 VPS 页(选择目标)或原地弹确认 —— 无论哪种,点击已发生,
+            # 兑换语义由站点自身保证(token 余额 >= 1 才可点)。
+            print("  switched: Add runtime clicked (post state unchanged detection skipped)", flush=True)
+            return "clicked"
+        return "clicked"
+    except Exception as exc:
+        print(f"  switched: Add runtime skipped ({str(exc)[:80]})", flush=True)
+        return "error"
 
 
 async def pool_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
