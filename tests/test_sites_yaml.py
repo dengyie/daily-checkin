@@ -1080,6 +1080,44 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(resolved.prefer_catalog_url, main.prefer_catalog_url)
         self.assertIsNone(get_account_credential("hiyo-2"))
 
+    def test_yaml_registers_yeelo_2_entry(self):
+        """yeelo-2(demo.yeelo.fun 第二账号) 2026-12-03 接入:仅 Windows 节点执行
+        (dispatch site_nodes 指派 win),与主条目同构(/admin/user-info + browser
+        通道),登录态在 home-win 9222 会话;Mac 不登记任务行避免双跑,不投影
+        Obsidian。选择器经 `inherit: yeelo` 声明而非复制——主条目改版后本账号
+        自动跟随;已签态判据(:disabled 伪类)必须原样继承,不得换成文本类
+        selector(改版站点已签态无文案翻转,文本判据会假 ALREADY)。
+        """
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "yeelo-2"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 yeelo-2 条目")
+        # 必须用 inherit 而不是复制选择器,否则主站改版会留下配置漂移
+        self.assertEqual(entry.get("inherit"), "yeelo")
+        self.assertNotIn("signs", entry)
+        self.assertNotIn("already", entry)
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://demo.yeelo.fun/admin/user-info")
+        self.assertIn(":not(:disabled)", " ".join(a.sign_selectors))
+        self.assertIn(":disabled", " ".join(a.already_selectors))
+        resolved = resolve_site("yeelo-2", "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(resolved.url, "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(resolved.kind, "browser")
+        # 继承必须与主账号逐字段同源(而非与另一份拷贝同源)
+        main = resolve_site("yeelo", "https://demo.yeelo.fun/admin/user-info")
+        self.assertEqual(resolved.sign_selectors, main.sign_selectors)
+        self.assertEqual(resolved.already_selectors, main.already_selectors)
+        self.assertEqual(resolved.prefer_catalog_url, main.prefer_catalog_url)
+        self.assertEqual(resolved.prefer_cta_before_auth, main.prefer_cta_before_auth)
+        self.assertIsNone(get_account_credential("yeelo-2"))
+
     def test_yaml_registers_teleai_entry(self):
         """teleai(TeleAgent 星辰超级智能体 agent.teleai.com.cn/teleagent)
         2026-11-12 接入:中国电信自研 SPA(opencowork),非 New API、无

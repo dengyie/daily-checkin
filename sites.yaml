@@ -331,6 +331,15 @@ sites:
     already:
       - 'button:has-text("今日签到"):disabled'
       - 'button.ck-go:has-text("今日已签到")'
+  # yeelo-2(demo.yeelo.fun 第二账号)—— 2026-12-03 接入,仅 Windows 节点执行。
+  # 与主条目完全同构(same /admin/user-info + browser 通道),唯一区别是登录态:
+  # 主账号在 Mac 共享 9222,第二账号在 home-win 的 9222 浏览器会话(YeeMagine
+  # session cookie 已登录)。命名遵循双账号后缀先例(hiyo-2/apikey.casa-2/
+  # pipiwangcom-2)。节点归属: dispatch site_nodes 指派 win;Mac staging DB
+  # 不登记任务行,避免双跑。不投影 Obsidian 每日任务行(用户决策,同先例模式)。
+  # 选择器经 inherit 声明而非复制——主条目改版后本账号自动跟随,杜绝配置漂移。
+  - name: 'yeelo-2'
+    inherit: yeelo
   # gemai(api.gemai.cc, 哈基米API站):New API 系账密登录站,真登录卡在 /sign-in
   # (/login 直接 404),账号 input[name=username]+密码 input[name=password]
   # type=password,含 legal 条款 checkbox。绑定真账密走 _ensure_account_logged_in
