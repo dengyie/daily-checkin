@@ -746,6 +746,84 @@ class TestRelayForLoanCycle(unittest.TestCase):
         src = inspect.getsource(self.m._relayfor_today_done)
         self.assertIn("nth(i)", src)
 
+    def test_repay_cleared_card_rejects_broad_stale_copy(self):
+        """2026-12-03 审计 FP-1 回归:待还卡被窗口截断丢出后,残留的站点静态
+        说明「…50% 概率提前还清…」(含 还清/已还/还款成功 子串)绝不能当结清
+        佐证——佐证词必须是完整「已还清」."""
+        before = '当前待还\n$1.00\n今日签到还款'
+        # 静态「提前还清」说明 + 待还卡被截断 → 不得确认
+        self.assertFalse(self.m._relayfor_confirm_after(
+            "还款", before,
+            '公益福利 · 词元贷\n每周期有 50% 概率提前还清，第 4 次必定结清\n我的福利',
+        ))
+        # 「还款成功」toast 在 before 缺席、金额未变且待还卡仍在的场景仍是真判据
+        self.assertTrue(self.m._relayfor_confirm_after(
+            "还款", '当前待还\n$1.00', '当前待还\n$1.00\n还款成功',
+        ))
+
+    def test_today_done_bare_disabled_selector_requires_evidence(self):
+        """2026-12-03 审计 FP-4 回归:裸 button[data-token-loan-checkin][disabled]
+        命中(冷却态,文案/卡状态均无完结信号)不得判 ALREADY;按钮文案或
+        [data-token-loan-status] 带完结信号才放行."""
+
+        class _Loc:
+            def __init__(self, text):
+                self._text = text
+
+            # _relayfor_today_done 走 nth(i) 路径,fake 需要可枚举
+            async def count(self):
+                return 1
+
+            def nth(self, i):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=None):
+                return True
+
+            async def is_disabled(self):
+                return True
+
+            async def inner_text(self):
+                return self._text
+
+        class _Page:
+            def __init__(self, status_text=None, has_evaluate=True):
+                self._status = status_text
+                self._has_eval = has_evaluate
+                self._loc = None
+
+            def locator(self, sel):
+                if "data-token-loan-checkin" in sel:
+                    # 文案空的裸 disabled 按钮(冷却态模拟)
+                    self._loc = _Loc("")
+                    return self._loc
+                # 其余完结态 selector(今日已签到/已还清)不存在
+                return _Loc("x") if False else _NoMatch()
+
+            async def evaluate(self, js):
+                # 只对 loan-status 探针返回卡状态文案;campaign-status 探针
+                # (活动卡)返回空,避免兜底分支抢先放行、盖过被测的证据门槛。
+                if "data-token-loan-status" in js:
+                    return self._status or ""
+                return ""
+
+        class _NoMatch:
+            async def count(self):
+                return 0
+
+        # 冷却态: 无文案 + status 无完结信号 → 不是今日完结
+        # (用 asyncio.run 而非 get_event_loop:批跑时前面的测试 asyncio.run
+        # 会清掉当前 loop,get_event_loop 在 3.10+ 会 RuntimeError)
+        page = _Page(status_text="进行中")
+        self.assertFalse(asyncio.run(self.m._relayfor_today_done(page)))
+        # 卡 status 带「今日已签到」→ 放行 ALREADY
+        page2 = _Page(status_text="今日已签到")
+        self.assertTrue(asyncio.run(self.m._relayfor_today_done(page2)))
+
     def test_pending_amount_parses_comma_and_newline(self):
         """金额解析:换行分隔与千分位逗号."""
         self.assertEqual(self.m._relayfor_pending_amount("当前待还\n$0.39"), 0.39)

@@ -8433,6 +8433,35 @@ async def _relayfor_click_and_confirm(page, sel: str, which: str, *, wait_s: flo
     return "no_confirm", "", action
 
 
+async def _relayfor_disabled_button_evidence(page, loc) -> bool:
+    """裸 disabled 兜底命中后的完结信号复核:按钮文案或卡片 status 带
+    「今日已签到/已还清」才算完结(防冷却态 disabled 误判 ALREADY)。
+
+    evaluate 不可用(测试 fake)时返回 True,保持旧兜底行为——宁可放行
+    ALREADY 也不要在真完结态因辅助探测失败而 FAIL 掉当日签到。
+    """
+    btn_text = ""
+    if hasattr(loc, "inner_text"):
+        try:
+            btn_text = (await loc.inner_text()) or ""
+        except Exception:
+            btn_text = ""
+    if "今日已签到" in btn_text or "已还清" in btn_text:
+        return True
+    if not hasattr(page, "evaluate"):
+        return True
+    try:
+        status_text = await page.evaluate(
+            """() => {
+                const s = document.querySelector('[data-token-loan-status]');
+                return s ? s.textContent.trim() : '';
+            }"""
+        )
+        return "今日已签到" in (status_text or "") or "已还清" in (status_text or "")
+    except Exception:
+        return True
+
+
 async def _relayfor_today_done(page) -> bool:
     """站点「今日已签到 / 已还清 / 活动已签」在位且无待领按钮 → 今日已处理,不再借/还.
 
@@ -8440,7 +8469,12 @@ async def _relayfor_today_done(page) -> bool:
     预告),仅按「动作按钮优先」会误点借款。完结态按钮存在时必须先于借/还
     决策返回 ALREADY。
     """
+    # 第三个 selector 是「裸 disabled 无文案校验」的兜底:补偿 SPA 渲染瞬间
+    # 按钮文案尚未挂载的完结态。为防冷却态/禁用中按钮被误判成已签(审计
+    # 2026-12-03 FP-4),裸 selector 命中后必须复核 data-token-loan-status
+    # 或按钮自身文案有完结信号;复核异常(测试 fake 无 evaluate)按原行为放行。
     for sel in ('button:has-text("今日已签到")', 'button:has-text("已还清")', 'button[data-token-loan-checkin][disabled]'):
+        requires_text_check = "今日已签到" not in sel and "已还清" not in sel
         try:
             loc_all = page.locator(sel)
             n = await loc_all.count()
@@ -8450,6 +8484,8 @@ async def _relayfor_today_done(page) -> bool:
             try:
                 loc = loc_all.nth(i)
                 if await loc.is_visible(timeout=200) and await loc.is_disabled():
+                    if requires_text_check and not await _relayfor_disabled_button_evidence(page, loc):
+                        continue
                     return True
             except Exception:
                 continue
@@ -8458,6 +8494,8 @@ async def _relayfor_today_done(page) -> bool:
             try:
                 loc = page.locator(sel).first
                 if await loc.is_visible(timeout=200) and await loc.is_disabled():
+                    if requires_text_check and not await _relayfor_disabled_button_evidence(page, loc):
+                        continue
                     return True
             except Exception:
                 continue
@@ -8558,9 +8596,14 @@ def _relayfor_confirm_after(which: str, before: str, after: str) -> bool:
         if before_amt is not None and after_amt is not None and after_amt < before_amt:
             return True
         if before_amt is not None and after_amt is None and (
-            "还清" in after or "还款成功" in after or "已还" in after
+            "已还清" in after
         ):
-            # 待还卡片整个消失(全部结清),且需结清类文案佐证,防 DOM 重排假阳性
+            # 待还卡片整个消失(全部结清),且需结清类文案佐证,防 DOM 重排假阳性。
+            # 佐证词必须是「已还清」而非「还清/已还/还款成功」:站点静态说明
+            # 「…50% 概率提前还清…」常驻含「还清/已还」,窗口截断把待还卡挤出去
+            # 时静态文案仍在,宽词会假确认(审计 2026-12-03;「已还清」是其真子串
+            # 之外的独立词,静态说明不含)。toast 分支(新出现「还款成功」)保留——
+            # toast 只在点击响应后渲染,常驻说明不会新出现。
             return True
         return False
     # 借款确认:以「待还」金额为准——出现新待还卡,或金额增大(2026-09-19
