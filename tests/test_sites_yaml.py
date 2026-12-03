@@ -849,7 +849,8 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(builtin_entry.login_url, "https://api.ssftt.vip/login")
 
     def test_yaml_registers_azurekiln_entry(self):
-        """sites.yaml 的 azurekiln 条目解析为 newapi_profile//profile,LinuxDO OAuth 无账密。"""
+        """sites.yaml 的 azurekiln 条目解析为 newapi_profile//wallet,LinuxDO OAuth 无账密。
+        2026-12-03 迁移: 签到卡 /profile → /wallet,断言锁死防目录漂移。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -863,20 +864,20 @@ class TestSitesYaml(unittest.TestCase):
         )
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "newapi_profile")
-        self.assertEqual(a.url, "https://newapi.azurekiln.cn/profile")
+        self.assertEqual(a.url, "https://newapi.azurekiln.cn/wallet")
         self.assertEqual(a.login_url, "")
         # 标准 New API 默认前端:走通用「签到/已签到」判定,无需自定义选择器
         self.assertIn("签到", " ".join(a.sign_selectors))
         self.assertIn("已签到", " ".join(a.already_selectors))
         # yaml 显式 prefer_catalog_url,避免任务行 URL 漂移
         self.assertTrue(a.prefer_catalog_url)
-        resolved = resolve_site("azurekiln", "https://newapi.azurekiln.cn/profile")
-        self.assertEqual(resolved.url, "https://newapi.azurekiln.cn/profile")
+        resolved = resolve_site("azurekiln", "https://newapi.azurekiln.cn/wallet")
+        self.assertEqual(resolved.url, "https://newapi.azurekiln.cn/wallet")
         self.assertEqual(resolved.kind, "newapi_profile")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "azurekiln"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 azurekiln")
         self.assertEqual(builtin_entry.kind, "newapi_profile")
-        self.assertEqual(builtin_entry.url, "https://newapi.azurekiln.cn/profile")
+        self.assertEqual(builtin_entry.url, "https://newapi.azurekiln.cn/wallet")
         # LinuxDO OAuth 站:不应登记账密(避免误走账密填充)
         self.assertIsNone(get_account_credential("azurekiln"))
 

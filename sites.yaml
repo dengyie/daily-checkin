@@ -1469,11 +1469,12 @@ sites:
   # turnstile_check=true。站方另有自定义 OAuth AzureKilnSSO(sso.azurekiln.cn),
   # 不影响 LinuxDO SSO 主通道。纯 LinuxDO OAuth 站(共享 9222 profile 已登录),
   # 不登记账密,会话失效时由 runner 的 LinuxDO SSO 兜底重新授权。
-  # 签到在 /profile「每日签到」卡片:未签「立即签到」→ 已签「今日已签到」。
+  # 2026-12-03 迁移: 签到卡从 /profile 移到 /wallet(「每日签到」卡片,未签
+  # 「立即签到」→ 已签「已签到」disabled +「今天 +$X」;/profile 只剩设置,
+  # CDP 取证实证无签到入口)。仅改 url,通道仍走 newapi_profile。
   # 签到接口挂 Turnstile(wait_turnstile_token 内置等待 token 就绪后才点 CTA)。
-  # 走标准 newapi_profile 流程:/profile → 点「立即签到」+ 确认门。
   - name: 'azurekiln'
-    url: https://newapi.azurekiln.cn/profile
+    url: https://newapi.azurekiln.cn/wallet
     kind: newapi_profile
     prefer_catalog_url: true
   # lingjing(6661886.xyz / 灵境公益站)—— 2026-10-28 接入。
