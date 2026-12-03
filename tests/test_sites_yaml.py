@@ -2853,6 +2853,41 @@ class TestSitesYaml(unittest.TestCase):
         self.assertTrue(is_xiebanle_site("https://xiebanle.xyz/"))
         self.assertFalse(is_xiebanle_site("https://pool.983698.xyz/"))
 
+    def test_yaml_registers_velamost_entry(self):
+        """velamost(velamost.com 生图中转站) 2026-12-03 接入:中文 UI,session
+        登录复用 9222 共享 profile(账号 mango)。签到在 /wallet 页:
+        data-testid="checkin-do"「签到 +1」→ 每日 +1 积分,满 10 积分自动换
+        $1 余额(QQ 群签到积分同池)。已签态按钮翻「今日已签到」。通用 browser
+        通道。首签实证 2026-12-03: 5→6 积分 (+1)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "velamost"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 velamost 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser", "中文文案锚点标准,通用 browser 通道")
+        self.assertEqual(a.url, "https://velamost.com/wallet")
+        self.assertTrue(a.prefer_catalog_url)
+        # 签到按钮锚定 data-testid(checkin-do),防站点改文案
+        self.assertTrue(any("checkin-do" in s for s in a.sign_selectors))
+        self.assertTrue(any("今日已签到" in s for s in a.already_selectors))
+        resolved = resolve_site("velamost", "https://velamost.com/wallet")
+        self.assertEqual(resolved.url, "https://velamost.com/wallet")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "velamost"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 velamost")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # session 登录站(9222 共享 profile):不登记账密
+        self.assertIsNone(get_account_credential("velamost"))
+
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:
         Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile

@@ -999,6 +999,21 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         kind="switched",
         prefer_catalog_url=True,
     ),
+    # velamost (velamost.com) — 2026-12-03 接入。生图中转站(中文 UI,session
+    # 登录复用 9222 profile,账号 mango)。签到在 /wallet 页:data-testid=
+    # "checkin-do"「签到 +1」→ 每日 +1 积分,满 10 积分自动换 $1 余额。
+    # 已签态按钮翻「今日已签到」(签到卡文案「再签 N 天自动换 $1 余额」)。
+    # QQ 群签到积分同池。通用 browser 通道即可(中文文案锚点标准)。
+    _B(
+        "velamost",
+        "https://velamost.com/wallet",
+        signs=['[data-testid="checkin-do"]', 'button:has-text("签到 +1")'],
+        already=[
+            'text=今日已签到',
+            'text=签到成功',
+        ],
+        prefer_catalog_url=True,
+    ),
     _B(
         "guxiaomo",
         "https://api.guxiaomo.site/wallet",

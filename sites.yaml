@@ -1193,6 +1193,20 @@ sites:
     already:
       - 'span.ph-streak-dot-done'
       - 'text=claimed'
+  # velamost (velamost.com 生图中转站) — 2026-12-03 接入（用户指定,mac 节点）。
+  # 中文 UI,session 登录复用 9222 共享 profile(账号 mango)。签到在 /wallet 页:
+  # data-testid="checkin-do"「签到 +1」→ 每日 +1 积分,满 10 积分自动换 $1 余额
+  # (QQ 群签到积分同池)。已签态按钮翻「今日已签到」。通用 browser 通道即可。
+  # 首签实证 2026-12-03: 5→6 积分 (+1)。
+  - name: 'velamost'
+    url: https://velamost.com/wallet
+    prefer_catalog_url: true
+    signs:
+      - '[data-testid="checkin-do"]'
+      - 'button:has-text("签到 +1")'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功'
   # sub2api(sub2api.0api.me Sub2API 站)—— 2026-09-25 接入。纯账号密码登录
   # (在 签到公益站账密.md 注册)。
   # 签到从旧 /profile 迁移至 /custom/activity 的 operations-ui iframe 中。
