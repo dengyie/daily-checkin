@@ -1216,6 +1216,20 @@ sites:
     already:
       - 'text=今日已签到'
       - 'text=签到成功'
+  # xingchi (xingchiapi.com 星驰API公益站) — 2026-12-04 接入（用户指定,mac 节点）。
+  # 自定义 SPA(非 New API:/api/status 空对象,端点族 /api/v1/*,JWT 会话走
+  # localStorage auth_token,复用 9222 profile 的 LinuxDO OAuth 会话 mangoqwq)。
+  # 签到在 /dashboard「每日签到」卡片:「签到领 300」→ 每日 +300 额度。
+  # 已签态按钮翻「今日已签到」disabled。通用 browser 通道(中文文案锚点标准)。
+  - name: 'xingchi'
+    url: https://xingchiapi.com/dashboard
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到领 300")'
+      - 'button:has-text("签到领")'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功'
   # sub2api(sub2api.0api.me Sub2API 站)—— 2026-09-25 接入。纯账号密码登录
   # (在 签到公益站账密.md 注册)。
   # 签到从旧 /profile 迁移至 /custom/activity 的 operations-ui iframe 中。

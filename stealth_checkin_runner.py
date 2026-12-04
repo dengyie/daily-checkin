@@ -1014,6 +1014,22 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
     ),
+    # xingchi (xingchiapi.com 星驰API公益站) — 2026-12-04 接入。自定义 SPA
+    # (非 New API:/api/status 空对象,端点族 /api/v1/*),LinuxDO OAuth 登录
+    # (localStorage auth_token Bearer JWT,复用 9222 profile 会话)。签到在
+    # /dashboard「每日签到」卡片:「签到领 300」→ 每日 +300 额度;已签态按钮
+    # 翻「今日已签到」disabled。首签实证 2026-12-04: $3,957.67→$4,257.67
+    # (+300 真到账)。通用 browser 通道(中文文案锚点标准)。
+    _B(
+        "xingchi",
+        "https://xingchiapi.com/dashboard",
+        signs=['button:has-text("签到领 300")', 'button:has-text("签到领")'],
+        already=[
+            'text=今日已签到',
+            'text=签到成功',
+        ],
+        prefer_catalog_url=True,
+    ),
     _B(
         "guxiaomo",
         "https://api.guxiaomo.site/wallet",

@@ -2927,6 +2927,42 @@ class TestSitesYaml(unittest.TestCase):
         # session 登录站(9222 共享 profile):不登记账密
         self.assertIsNone(get_account_credential("velamost"))
 
+    def test_yaml_registers_xingchi_entry(self):
+        """xingchi(xingchiapi.com 星驰API公益站) 2026-12-04 接入:自定义 SPA
+        (非 New API:/api/status 空对象,端点族 /api/v1/*),LinuxDO OAuth 登录
+        (localStorage auth_token Bearer JWT,复用 9222 profile 会话)。签到在
+        /dashboard「每日签到」卡片:「签到领 300」→ 每日 +300 额度;已签态按钮
+        翻「今日已签到」disabled。通用 browser 通道。首签实证 2026-12-04:
+        $3,957.67→$4,257.67 (+300 真到账)。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "xingchi"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 xingchi 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser", "中文文案锚点标准,通用 browser 通道")
+        self.assertEqual(a.url, "https://xingchiapi.com/dashboard")
+        self.assertTrue(a.prefer_catalog_url)
+        # 签到按钮锚定「签到领 300」精确文案,兜底「签到领」
+        self.assertTrue(any("签到领 300" in s for s in a.sign_selectors))
+        self.assertTrue(any("今日已签到" in s for s in a.already_selectors))
+        resolved = resolve_site("xingchi", "https://xingchiapi.com/dashboard")
+        self.assertEqual(resolved.url, "https://xingchiapi.com/dashboard")
+        self.assertEqual(resolved.kind, "browser")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "xingchi"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 xingchi")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # LinuxDO OAuth 站(9222 共享 profile):不登记账密
+        self.assertIsNone(get_account_credential("xingchi"))
+
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:
         Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile
