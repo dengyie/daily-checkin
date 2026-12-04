@@ -1982,6 +1982,12 @@ sites:
   # aria-disabled,实测 True)。已签卡 hint「今天已签到，获得 N 鱼币，明天再来」。
   # 手机号登录(186****6682),共享 9222 会话已登录;奖励 10 鱼币/天,连续 7 天
   # +20。同一网络每天签到名额有限(北京 0 点更换),失败原因可能 ip_limit。
+  # 2026-12-05 补账密兜底: 会话每天掉(cookie 短效),晨批 auth_required 间歇
+  # 失败(12-01/12-02/12-04 实证);账密已登记 签到公益站账密.md,掉态时
+  # legacy browser 通道 _attempt_account_login_then_reload 自动重登后签。
+  # 登录 API 实证: POST /app/auth/login {grantType:password, phone, password,
+  # clientId:428a…} (auth:!1 公开端点);登录表单手机号 input 由
+  # ACCOUNT_FIELD_SELECTORS 的 placeholder*='手机号' 命中。
   - name: 'minekuai'
     url: https://minekuai.cn/membership
     kind: browser
