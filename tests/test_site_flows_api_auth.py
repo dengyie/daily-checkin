@@ -189,6 +189,9 @@ class YunzhiCheckinTest(unittest.TestCase):
         self.assertEqual(res.status, "ALREADY")
         self.assertIn("无待开通权益卡", res.detail)
         self.assertEqual(res.transition, "NONE")
+        # 2026-12-05: 站点卡片带云机有效期(balance 徽章),ALREADY 也挂
+        self.assertIsNotNone(res.balance, "ALREADY 应带 balance(云机有效期)")
+        self.assertEqual(res.balance.raw_text, "有效期至 2026-10-05 06:25:39")
 
     def test_yunzhi_fresh_flow_returns_ok(self):
         """未领态: 弹窗领取 → userItems 1 张卡 → claim → status 轮询至 1 → OK."""
@@ -260,6 +263,9 @@ class YunzhiCheckinTest(unittest.TestCase):
         self.assertIn("D0026092223823038", res.detail)
         self.assertEqual(res.transition, "PENDING_TO_DONE")
         self.assertEqual(state["status_calls"], 1)
+        # 2026-12-05: 站点卡片带云机有效期(balance 徽章),OK 也挂
+        self.assertIsNotNone(res.balance, "OK 应带 balance(云机有效期)")
+        self.assertEqual(res.balance.raw_text, "有效期至 2026-10-05 06:25:39")
 
     def test_yunzhi_async_ingestion_transient_error_retry_success(self):
         """弹窗刚领完时，服务端异步入账暂态报错「权益不存在或已过期」，重试自愈成功开通."""

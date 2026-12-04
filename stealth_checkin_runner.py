@@ -13855,6 +13855,28 @@ def _yunzhi_check_business(resp: dict, what: str) -> tuple[dict, str]:
     return data.get("data") or {}, ""
 
 
+def _yunzhi_device_balance_evidence(bd: dict) -> BalanceEvidence | None:
+    """从 benefit/user/benefit 响应提取云机有效期,供站点卡片展示 (2026-12-05).
+
+    取运行中(status=2)云机的 expireTime;无运行实例则退化取首个。
+    挂 BalanceEvidence.raw_text 走 record_site_balance → sites.last_balance_text,
+    面板站点卡片即显「有效期至 …」。无云机或响应异常返回 None(不落卡)。
+    """
+    if not isinstance(bd, dict):
+        return None
+    device = _yunzhi_pick_running_device(bd.get("cloudDevices") or [])
+    if not device:
+        return None
+    exp = str(device.get("expireTime") or "").strip()
+    if not exp:
+        return None
+    return BalanceEvidence(
+        raw_text=f"有效期至 {exp}",
+        source="api",
+        captured_at=datetime.now().isoformat(timespec="seconds"),
+    )
+
+
 def _yunzhi_load_external_token(site_name: str) -> tuple[str, str, Path | None]:
     """读取专属 Token 配置文件 (~/.config/daily-checkin/credentials/{site_name}.json).
 
@@ -14074,8 +14096,11 @@ async def yunzhi_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         # 其余形状(字段缺失/领取成功但卡未入账)一律显式失败,禁止假已领。
         if not claimable and bd.get("remainingQuota") == 0:
             detail = f"{popup_note}; 无待开通权益卡(remainingQuota=0)"
+            # 站点卡片顺带展示云机有效期(2026-12-05 用户要求):
+            # ALREADY 时 bd.cloudDevices 已含到期时间,零额外请求。
+            balance = _yunzhi_device_balance_evidence(bd)
             return ok_result(
-                "ALREADY", adapter=kind, detail=detail,
+                "ALREADY", adapter=kind, detail=detail, balance=balance,
                 confirmation=dom_confirmation(detail, done_state=True),
                 pre_state="DONE", post_state="DONE", transition="NONE", attribution="precheck",
             )
@@ -14161,6 +14186,7 @@ async def yunzhi_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         if failures:
             detail += "; 部分失败: " + "; ".join(failures)
         # 二次确认:复查 remainingQuota 归零与云机有效期
+        bd2: dict = {}
         try:
             det2 = await _fetch_benefit()
             _update_token(det2.get("_authorization"))
@@ -14179,6 +14205,9 @@ async def yunzhi_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
             pass
         return ok_result(
             "OK", adapter=kind, detail=detail, action=action,
+            # 站点卡片顺带展示云机有效期(2026-12-05 用户要求):
+            # 二次确认已查过 bd2,直接复用,零额外请求;二次确认失败则退化用 bd。
+            balance=_yunzhi_device_balance_evidence(bd2 or bd),
             confirmation=dom_confirmation(detail, done_state=True),
             pre_state="PENDING", post_state="DONE", transition="PENDING_TO_DONE",
             attribution="runner",
@@ -16997,7 +17026,11 @@ async def _enrich_result_balance(page, adapter: SiteAdapter, result: CheckinResu
     if not result.ok:
         return result
     try:
-        result.balance = await extract_balance_safely(page, adapter, result)
+        # 2026-12-05: 流程内自挂的 balance(如 yunzhi 云机有效期)不允许被
+        # 无 extractor 站点的 None 结果抹掉——仅在实际提取到证据时覆盖。
+        _extracted = await extract_balance_safely(page, adapter, result)
+        if _extracted is not None:
+            result.balance = _extracted
     except Exception:
         pass
     reward_candidate = _extract_reward_from_text(result.detail or "")
