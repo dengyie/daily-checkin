@@ -1852,9 +1852,21 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # iodevo(api.iodevo.com)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.49),
     # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
     _N("iodevo", "https://api.iodevo.com/profile", prefer_catalog_url=True),
-    # arcane(ai.arcane-cloud.cn)—— 2026-11-16 接入。标准 New API(v1.0.0-rc.51),
-    # LinuxDO OAuth 登录,签到入口 /profile。通用 newapi_profile 通道。
-    _N("arcane", "https://ai.arcane-cloud.cn/profile", prefer_catalog_url=True),
+    # arcane(api.arcane-cloud.cn / ArcaneAI 签到站)—— 2026-12-05 重接入(原
+    # ai.arcane-cloud.cn New API /profile 条目 11-30 已删,名字沿用)。
+    # /custom/a0035d1c1431ce74 主页 iframe 内嵌 ckeckin.api.arcane-cloud.cn
+    # 签到页,按钮 id checkinButton「立即签到」,已签翻「今日已签到」disabled。
+    # 复用泛化 sub2api 通道(iframe_url_hint + iframe_btn_id 参数化)。
+    _B(
+        "arcane",
+        "https://api.arcane-cloud.cn/custom/a0035d1c1431ce74",
+        signs=['#checkinButton', 'button:has-text("立即签到")'],
+        already=['text=今日已签到', 'text=签到成功'],
+        prefer_catalog_url=True,
+        iframe_url_hint="ckeckin",
+        iframe_btn_id="checkinButton",
+        kind="sub2api",
+    ),
     # xuehua(api.209422.xyz / 雪花公益)—— 2026-11-23 接入。标准 New API(v1.0.0-rc.51,
     # checkin_enabled=true, turnstile_check=true 仅登录侧),9222 已登录 mangoqwq,
     # 签到入口 /profile。通用 newapi_profile 通道。

@@ -1630,9 +1630,9 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIsNone(get_account_credential("iodevo"))
 
     def test_yaml_registers_arcane_entry(self):
-        """arcane(ai.arcane-cloud.cn) 2026-11-16 接入:标准 LinuxDO OAuth + New API 站
-        (v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true),
-        newapi_profile 通道,/profile,prefer_catalog_url,无自定义选择器。"""
+        """arcane(api.arcane-cloud.cn) 2026-12-05 重接入(原 ai.arcane-cloud.cn
+        New API 条目 11-30 已删,名字沿用):Sub2API 产品系 iframe 签到站,
+        sub2api 通道 + iframe_url_hint/iframe_btn_id 参数化,prefer_catalog_url。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -1645,19 +1645,22 @@ class TestSitesYaml(unittest.TestCase):
             _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS, get_account_credential,
         )
         a = _adapter_from_yaml_entry(entry)
-        self.assertEqual(a.kind, "newapi_profile")
-        self.assertEqual(a.url, "https://ai.arcane-cloud.cn/profile")
-        self.assertEqual(a.login_url, "")
-        self.assertIn("签到", " ".join(a.sign_selectors))
+        self.assertEqual(a.kind, "sub2api")
+        self.assertEqual(a.url, "https://api.arcane-cloud.cn/custom/a0035d1c1431ce74")
+        self.assertEqual(a.iframe_url_hint, "ckeckin")
+        self.assertEqual(a.iframe_btn_id, "checkinButton")
+        self.assertIn("checkinButton", " ".join(a.sign_selectors))
         self.assertIn("已签到", " ".join(a.already_selectors))
         self.assertTrue(a.prefer_catalog_url)
-        resolved = resolve_site("arcane", "https://ai.arcane-cloud.cn/profile")
-        self.assertEqual(resolved.url, "https://ai.arcane-cloud.cn/profile")
-        self.assertEqual(resolved.kind, "newapi_profile")
+        resolved = resolve_site("arcane", "https://api.arcane-cloud.cn/custom/a0035d1c1431ce74")
+        self.assertEqual(resolved.url, "https://api.arcane-cloud.cn/custom/a0035d1c1431ce74")
+        self.assertEqual(resolved.kind, "sub2api")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "arcane"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 arcane")
-        self.assertEqual(builtin_entry.kind, "newapi_profile")
-        self.assertEqual(builtin_entry.url, "https://ai.arcane-cloud.cn/profile")
+        self.assertEqual(builtin_entry.kind, "sub2api")
+        self.assertEqual(builtin_entry.url, "https://api.arcane-cloud.cn/custom/a0035d1c1431ce74")
+        self.assertEqual(builtin_entry.iframe_url_hint, "ckeckin")
+        self.assertEqual(builtin_entry.iframe_btn_id, "checkinButton")
         # LinuxDO OAuth 站:不应登记账密(依赖共享 9222 会话)
         self.assertIsNone(get_account_credential("arcane"))
 

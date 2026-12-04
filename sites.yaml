@@ -1785,16 +1785,28 @@ sites:
     kind: newapi_profile
     prefer_catalog_url: true
 
-  # arcane(ai.arcane-cloud.cn / ArcaneAI)—— 2026-11-16 接入。
-  # 标准 New API(version=v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true,
-  # github_oauth=false, password_login_enabled=true, turnstile_check=false,
-  # quota_per_unit=500000)。/api/user/checkin 未登录 401 AUTH_UNAUTHORIZED。
-  # 签到入口 /profile，走标准 newapi_profile 流程。
-  # LinuxDO OAuth 站，依赖共享 9222 会话，不登记账密。
+  # arcane(api.arcane-cloud.cn / ArcaneAI 签到站)—— 2026-12-05 重接入(原
+  # ai.arcane-cloud.cn New API /profile 条目已于 11-30 面板删除,名字沿用)。
+  # Sub2API 产品系 iframe 签到站(同 sub2api/chatflowsai 先例):
+  # /custom/a0035d1c1431ce74 主页 iframe 内嵌 ckeckin.api.arcane-cloud.cn
+  # 签到页(URL 带 user_id+JWT token,iframe 自取 Bearer),按钮 id
+  # checkinButton「立即签到」,已签翻「今日已签到」disabled;无 badge 元素
+  # (#checkin-badge 不存在,流程已兼容)。POST /api/checkin 发放余额,
+  # /api/me.checkedIn 为已签判据;无消费门槛(eligibility.enabled=false)。
+  # LinuxDO OAuth 登录态在 9222 localStorage auth_token,不登记账密。
+  # 复用泛化 sub2api 通道(iframe_url_hint + iframe_btn_id 参数化)。
   - name: 'arcane'
-    url: https://ai.arcane-cloud.cn/profile
-    kind: newapi_profile
+    url: https://api.arcane-cloud.cn/custom/a0035d1c1431ce74
+    kind: sub2api
     prefer_catalog_url: true
+    iframe_url_hint: 'ckeckin'
+    iframe_btn_id: 'checkinButton'
+    signs:
+      - '#checkinButton'
+      - 'button:has-text("立即签到")'
+    already:
+      - 'text=今日已签到'
+      - 'text=签到成功'
 
   # xuehua(api.209422.xyz / 雪花公益)—— 2026-11-23 接入。
   # 标准 New API(version=v1.0.0-rc.51, checkin_enabled=true, linuxdo_oauth=true,
