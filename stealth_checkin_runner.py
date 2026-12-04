@@ -1556,7 +1556,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         login_url="https://yunzhi.play.cn/ai/#/login",
         kind="yunzhi",
     ),
-    # yunzhi_win(云智手机账号2: 台式机账号 Token 独立签到)—— 2026-10-03 接入。
+    # yunzhi_win(云智手机账号2: 台式机账号)—— 2026-10-03 接入,2026-12-05 改造
+    # 为 win 9222 会话模式(dispatch site_nodes 指派 win)。与主条目同构,
+    # 登录态在 home-win 9222 会话 localStorage;win 侧无独立凭据文件,
+    # yunzhi_checkin 自动回落 localStorage 轮询。Mac 不跑本条避免双跑。
     _B(
         "yunzhi_win",
         "https://yunzhi.play.cn/ai/?channel_code=00000042",

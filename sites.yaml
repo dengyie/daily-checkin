@@ -1303,20 +1303,16 @@ sites:
     already:
       - 'text=今日已领取'
       - 'text=明天再来'
-  # yunzhi_win (云智手机账号2: 台式机账号 Token 独立签到与云机空间领取)—— 2026-10-03 接入。
-  # 独立 Token 凭据驱动(~/.config/daily-checkin/credentials/yunzhi_win.json);
-  # 经由 9222 页面内 fetch 发起纯 RPC 请求,不碰 9222 的主账号 localStorage/Cookie,支持自动续期回写。
+  # yunzhi_win (云智手机账号2: 台式机账号)—— 2026-10-03 接入,2026-12-05 改造。
+  # 2026-12-05 起改为 win 9222 会话模式(同 yeelo-2/apikey.casa-2 先例):
+  # 登录态直接读 home-win 9222 浏览器 localStorage cloud_phone_token
+  # (用户已在 win 9222 重登,验证码已过);原独立 Token 凭据文件
+  # (~/.config/daily-checkin/credentials/yunzhi_win.json)已废弃——旧 token
+  # 2026-11-03 起失效(「用户未登录」),win 侧无凭据文件,runner 自动回落
+  # localStorage 轮询。节点归属: dispatch site_nodes 指派 win;
+  # Mac staging DB 已 enabled=0 避免双跑。不投影 Obsidian 每日任务行。
   - name: 'yunzhi_win'
-    url: https://yunzhi.play.cn/ai/?channel_code=00000042
-    kind: yunzhi
-    prefer_catalog_url: true
-    login_url: https://yunzhi.play.cn/ai/#/login
-    signs:
-      - 'text=开心收下'
-      - 'text=立即领取'
-    already:
-      - 'text=今日已领取'
-      - 'text=明天再来'
+    inherit: yunzhi
   # huaweicloud(developer.huaweicloud.com/grow, 华为云开发者成长中心每日签到)—— 2026-10-09 接入。
   # 共享 9222 Chrome 会话(账号: yd_289657918 / qp2625451)。
   # 签到入口: /grow 页面「立即签到」按钮(button:has-text("立即签到"))。
