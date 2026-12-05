@@ -2233,13 +2233,15 @@ def _adapter_from_yaml_entry(
             login_url=str(entry.get("login_url", "") or ""),
         )
     if kind == "abnt":
-        # api.abnt.it(Aether API)尊属 abnt_checkin 流程:kind 必须透传,否则落 browser
-        # 默认而走不到尊属适配(且结果里 adapter=abnt 而非 browser)。
+        # aeon.abnt.it(「纪元」API,原 api.abnt.it)尊属 abnt_checkin 流程:kind 必须透传,
+        # 否则落 browser 默认而走不到尊属适配(且结果里 adapter=abnt 而非 browser)。
+        # prefer_catalog_url 透传:历史日记旧 api.abnt.it 链接不得回写迁移后 DB URL。
         return _B(
             name, url,
             signs=list(signs) if signs is not None else None,
             already=list(already) if already is not None else None,
             ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", False)),
             kind="abnt",
         )
     if kind == "relayfor":
@@ -8021,7 +8023,7 @@ async def _ultrarouter_goto_profile(page, adapter) -> bool:
 
 
 # ===========================================================================
-# abnt.it(Aether API / api.abnt.it)——LinuxDo OAuth New API 站(abnt_checkin)
+# abnt.it(「纪元」API / aeon.abnt.it,原 api.abnt.it)——LinuxDo OAuth New API 站(abnt_checkin)
 #
 # 接入(2026-09-11):`/api/status` 实测标准 New API 实例——`checkin_enabled=true`、
 # `linuxdo_oauth=true`(唯一 OAuth)、`github_oauth=false`、无 turnstile。
@@ -8034,8 +8036,11 @@ async def _ultrarouter_goto_profile(page, adapter) -> bool:
 # 「回跳落新 tab」处理范式),再走标准 New API 签到。P0 cookie 红线守(绝不全清)。
 # ===========================================================================
 
-ABNT_SIGNIN_URL = "https://api.abnt.it/sign-in"
-ABNT_PROFILE_URL = "https://api.abnt.it/profile"
+# 2026-12-05 域迁移:旧 api.abnt.it 上游 502(Cloudflare Host Error,后端已死),
+# 站点迁至 aeon.abnt.it(「纪元」API,同品牌同 fork;is_abnt_site 的 "abnt.it"
+# 子串判定两域通吃,无需改)。
+ABNT_SIGNIN_URL = "https://aeon.abnt.it/sign-in"
+ABNT_PROFILE_URL = "https://aeon.abnt.it/profile"
 ABNT_OAUTH_RETURN_S = 2.5
 # 登录态已落到 /profile 后,标准 New API 签到用默认 NEWAPI 选定器包即可。
 ABNT_SIGN_SELECTORS = NEWAPI_SIGN_SELECTORS
@@ -8135,17 +8140,67 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
     if not btn:
         return fail_result("no_button", adapter="abnt", stage="confirm")
 
-    await asyncio.sleep(2.5)
+    # 2026-12-05 aeon.abnt.it fork 实测:点击后 UI 翻转滞后 ~6-8s(「已签到 今天
+    # +Epoch …」),且存在点击丢失(首点后 GET /api/user/checkin 仍 checked_in_today:
+    # false)。确认改为三通道:①DOM 文案轮询(原逻辑);②页内 fetch GET
+    # /api/user/checkin 读 checked_in_today(权威,免 UI 滞后);③有界补点一次
+    # (防丢击,幂等——服务端 checked_in_today 已 true 时重复 POST 无副作用)。
+    async def _abnt_api_checked_today() -> tuple[bool | None, str]:
+        """页内 fetch 签到状态;返回 (checked_in_today|None, detail)。"""
+        try:
+            ret = await page.evaluate(
+                """async () => {
+                    const r = await fetch('/api/user/checkin?month=' +
+                        new Date().toISOString().slice(0,7), {credentials:'include'});
+                    if (!r.ok) return null;
+                    const j = await r.json().catch(() => null);
+                    return j && j.data && j.data.stats ? j.data.stats : null;
+                }"""
+            )
+        except Exception:
+            return None, ""
+        if not isinstance(ret, dict):
+            return None, ""
+        rec = (ret.get("records") or [{}])[0] if ret.get("records") else {}
+        awarded = rec.get("quota_awarded")
+        detail = f"api:checked_in_today={ret.get('checked_in_today')}"
+        if awarded:
+            detail += f", quota_awarded={awarded}"
+        return bool(ret.get("checked_in_today")), detail
+
+    deadline = time.monotonic() + 15.0
+    api_detail = ""
+    while time.monotonic() < deadline:
+        try:
+            after = await page_text(page, 4000)
+        except Exception:
+            after = ""
+        if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+            "立即签到" not in after and is_valid_checkin_confirm(after)
+        ):
+            return confirmed_done_result(
+                f"abnt check-in clicked ({btn}) confirm=yes(dom)", adapter="abnt",
+                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+            )
+        checked, api_detail = await _abnt_api_checked_today()
+        if checked:
+            return confirmed_done_result(
+                f"abnt check-in clicked ({btn}) confirm=yes({api_detail})", adapter="abnt",
+                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+            )
+        await asyncio.sleep(1.5)
+
+    # DOM 未翻 + API 未见已签:补点一次再短轮询(防丢击;幂等,已签时服务端不重复发)
     try:
-        after = await page_text(page, 4000)
-    except Exception:
-        after = ""
-    confirmed = any(ind in after for ind in ABNT_DONE_INDICATORS) or (
-        "立即签到" not in after and is_valid_checkin_confirm(after)
-    )
-    if not confirmed:
+        await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
         for _ in range(6):
             await asyncio.sleep(1.5)
+            checked, api_detail = await _abnt_api_checked_today()
+            if checked:
+                return confirmed_done_result(
+                    f"abnt check-in clicked (reclick) confirm=yes({api_detail})", adapter="abnt",
+                    action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+                )
             try:
                 after = await page_text(page, 4000)
             except Exception:
@@ -8153,31 +8208,34 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
             if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
                 "立即签到" not in after and is_valid_checkin_confirm(after)
             ):
-                confirmed = True
-                break
-    if not confirmed:
-        # 有界一次 reload 重扫兜底(防新加坡节点/CF 代理回源翻转慢,只读不重点击)
-        try:
-            await _abnt_goto_profile(page)
-            after = await page_text(page, 4000)
-            if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
-                "立即签到" not in after and is_valid_checkin_confirm(after)
-            ):
-                confirmed = True
-        except Exception:
-            pass
-    if not confirmed:
-        return fail_result(
-            "no_confirm", detail=f"clicked {btn} but no done text", adapter="abnt", stage="confirm",
-        )
-    return confirmed_done_result(
-        f"abnt check-in clicked ({btn}) confirm=yes", adapter="abnt",
-        action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+                return confirmed_done_result(
+                    f"abnt check-in clicked (reclick) confirm=yes(dom)", adapter="abnt",
+                    action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+                )
+    except Exception:
+        pass
+
+    # 有界一次 reload 重扫兜底(防新加坡节点/CF 代理回源翻转慢,只读不重点击)
+    try:
+        await _abnt_goto_profile(page)
+        after = await page_text(page, 4000)
+        checked, api_detail = await _abnt_api_checked_today()
+        if checked or any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+            "立即签到" not in after and is_valid_checkin_confirm(after)
+        ):
+            return confirmed_done_result(
+                f"abnt check-in confirm=yes after reload({api_detail or 'dom'})", adapter="abnt",
+                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+            )
+    except Exception:
+        pass
+    return fail_result(
+        "no_confirm", detail=f"clicked {btn} but no done text (api={api_detail or 'n/a'})", adapter="abnt", stage="confirm",
     )
 
 
 async def abnt_checkin(page, adapter, browser=None) -> CheckinResult:
-    """api.abnt.it LinuxDo New API 签到:
+    """aeon.abnt.it(原 api.abnt.it,2026-12-05 域迁移)LinuxDo New API 签到:
     若当前 9222 共享 profile 已有有效登录态,直接访问 /profile 签到;
     未登录时走 /sign-in -> LinuxDo SSO -> 回跳定位 profile tab -> 签到。
     """
@@ -8217,7 +8275,7 @@ async def abnt_checkin(page, adapter, browser=None) -> CheckinResult:
             return fail_result("cloudflare", adapter=kind)
         await dismiss_obstructing_dialogs(page)
 
-        status = await try_linuxdo_sso(page, origin_host="api.abnt.it", browser=browser)
+        status = await try_linuxdo_sso(page, origin_host="aeon.abnt.it", browser=browser)
         if status != "OK":
             return result_from_sso_failure(status, kind)
 

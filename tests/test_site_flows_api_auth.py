@@ -1444,13 +1444,17 @@ class TestIsAbntSite(unittest.TestCase):
         m = self.m
         self.assertTrue(m.is_abnt_site("https://api.abnt.it/profile"))
         self.assertTrue(m.is_abnt_site("https://api.abnt.it/sign-in"))
+        # 2026-12-05 域迁移后新域必须命中
+        self.assertTrue(m.is_abnt_site("https://aeon.abnt.it/profile"))
+        self.assertTrue(m.is_abnt_site("https://aeon.abnt.it/sign-in"))
         self.assertTrue(m.is_abnt_site("https://abnt.it/"))
         self.assertFalse(m.is_abnt_site("https://demo.dev2.mulink.top/wallet"))
         self.assertFalse(m.is_abnt_site("https://example.com/"))
 
     def test_resolve_abnt_kind_is_dedicated(self):
         m = self.m
-        a = m.resolve_site("abnt", "https://api.abnt.it/profile")
+        # 2026-12-05 域迁移:api.abnt.it(502 死)→ aeon.abnt.it,断言锁新 URL
+        a = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
         self.assertIsNotNone(a)
         self.assertEqual(a.kind, "abnt")
 
@@ -1479,6 +1483,9 @@ class TestIsAbntSite(unittest.TestCase):
         from stealth_checkin_runner import _adapter_from_yaml_entry
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "abnt")
+        # 2026-12-05 域迁移: 目录 URL 固定为 aeon 新域,历史日记旧链不得回写 DB。
+        self.assertEqual(a.url, "https://aeon.abnt.it/profile")
+        self.assertTrue(a.prefer_catalog_url)
 
     def test_abnt_checkin_already_authed_skips_sso(self):
         """已登录态下(9222 共享 profile)直接访问 /profile 签到,不调用 try_linuxdo_sso。"""
@@ -1487,8 +1494,8 @@ class TestIsAbntSite(unittest.TestCase):
 
         m = self.m
         fake_page = AsyncMock()
-        fake_page.url = "https://api.abnt.it/profile"
-        adapter = m.resolve_site("abnt", "https://api.abnt.it/profile")
+        fake_page.url = "https://aeon.abnt.it/profile"
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
 
         with patch.object(m, "_abnt_close_stale_tabs", new_callable=AsyncMock), \
              patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock), \
@@ -1508,8 +1515,8 @@ class TestIsAbntSite(unittest.TestCase):
 
         m = self.m
         fake_page = AsyncMock()
-        fake_page.url = "https://api.abnt.it/sign-in"
-        adapter = m.resolve_site("abnt", "https://api.abnt.it/profile")
+        fake_page.url = "https://aeon.abnt.it/sign-in"
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
 
         with patch.object(m, "_abnt_close_stale_tabs", new_callable=AsyncMock), \
              patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock), \

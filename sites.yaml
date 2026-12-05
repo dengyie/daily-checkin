@@ -154,9 +154,13 @@ sites:
       - 'text=签到成功'
       - 'button:has-text("已签到")'
       - 'text=已签到'
+  # 2026-12-05 域迁移 api.abnt.it(浏览器探针实测上游 502)→ aeon.abnt.it「纪元」API,
+  # 尊属 abnt 通道与 SSO origin 同步切换(is_abnt_site 的 abnt.it 子串判定通吃)。
+  # prefer_catalog_url: 历史日记里的旧 api.abnt.it 链接不得回写 DB(当日实测会被 import 回滚)。
   - name: 'abnt'
-    url: https://api.abnt.it/profile
+    url: https://aeon.abnt.it/profile
     kind: abnt
+    prefer_catalog_url: true
   - name: '林夕'
     url: https://k40.shengqainbang.cn/check-in
     kind: browser
