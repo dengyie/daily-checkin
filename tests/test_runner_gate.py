@@ -15,6 +15,7 @@ from tests._support import (
     _make_fake_selector_page,
     clean_env,
     load_mod,
+    runner_source,
 )
 
 
@@ -198,7 +199,7 @@ class TestSuccessGate(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(self.m.exit_code_from_results([result]), 1)
 
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         m = re.search(
             r"# STRICT: poll for business confirm.*?\n(.*?)except Exception as e:",
             src,
@@ -259,7 +260,7 @@ class TestSuccessGate(unittest.TestCase):
 
     def test_projection_failure_preserves_business_result_and_continues(self):
         """Obsidian projection is optional; SQLite result must remain authoritative."""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         run_body = src.split("async def run(", 1)[1]
         success_projection = re.search(r"if result\.ok:.*?else:\n\s+fail_tag =", run_body, re.S)
         self.assertIsNotNone(success_projection)
@@ -362,7 +363,7 @@ class TestSuccessGate(unittest.TestCase):
         )
         self.assertTrue(js.signin_api_uid_header)
         self.assertEqual(js.signin_api, "/api/user/checkin")
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         m = re.search(r"async def bohe_click_spin\(.*?\n(?=async def )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -375,7 +376,7 @@ class TestSuccessGate(unittest.TestCase):
         self.assertIn("return await _postclick_enriched_done_result(", after_spin)
 
     def test_page_text_contract_in_source(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         m = re.search(r"async def page_text\(.*?\n(?=async def )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -399,7 +400,7 @@ class TestSuccessGate(unittest.TestCase):
         asyncio.run(self.m.safe_disconnect(browser))
         self.assertFalse(browser.close_called)
 
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         m = re.search(r"async def safe_disconnect\(.*?\n(?=\n# -{5,}|\nasync def )", src, re.S)
         self.assertIsNotNone(m, "safe_disconnect not found")
         assert m is not None
@@ -664,7 +665,7 @@ class TestSuccessGate(unittest.TestCase):
         # 否则 source env.sh 后跑全量会假失败(与 _CleanEnvMixin 同一个坑)。
         with clean_env():
             self.assertEqual(load_mod(force=True).CAPTCHA_WAIT_S, 40.0)
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("async def wait_out_cloudflare", src)
         self.assertIn("try_click_challenge_widgets(page)", src)
         self.assertIn("CF cleared after", src)
@@ -677,7 +678,7 @@ class TestSuccessGate(unittest.TestCase):
         self.assertTrue(any('class*="button"' in sel for sel in sels))
         self.assertTrue(any("Checkin" in sel for sel in sels))
     def test_generic_cta_is_limited_to_main_checkin_flow(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         # Generic fallback is opt-in and all main CTA lookups enable it: the
         # four original paths (main CTA, retry after CF clears, auth-gate SSO
         # retry, retry after auth-gate SSO) plus the no_confirm retry after the
@@ -1220,14 +1221,14 @@ class TestSuccessGate(unittest.TestCase):
         self.assertIsNotNone(reward_item)
         self.assertIn(":daily_sign:220:", source)
         self.assertIn(":daily_reward:210:", reward_source)
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('page.locator("div, span").evaluate_all', src)
         self.assertIn("if (!interactive) continue", src)
 
 
 class TestCaptchaGateAlign(unittest.TestCase):
     def test_wait_out_uses_strict_confirm(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         m = re.search(r"async def wait_out_captcha\(.*?\n(?=def |async def )", src, re.S)
         self.assertIsNotNone(m)
         body = m.group(0)
@@ -1241,8 +1242,7 @@ class TestConfirmGateSourceGuards(unittest.TestCase):
 
     def setUp(self):
         self.m = __import__("stealth_checkin_runner")
-        with open(self.m.__file__, encoding="utf-8") as f:
-            self.src = f.read()
+        self.src = runner_source()
 
     def test_signin_api_success_field_has_priority(self):
         """success 字段存在时必须以其为准;code===200 不得覆盖 success===false."""

@@ -9,6 +9,7 @@ import unittest
 from tests._support import (
     TARGET,
     load_mod,
+    runner_source,
 )
 
 
@@ -257,7 +258,7 @@ class TestExitAndResolve(unittest.TestCase):
         # still has label/text terms paths
         self.assertTrue(any("协议" in s or "同意" in s for s in terms))
         # check_terms body still filters native checkboxes by nearby terms text
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("协议|同意|条款|隐私|Terms|Privacy|我已阅读|已阅读", src)
 
     def test_terms_kind_is_checkbox_skips_links(self):
@@ -273,7 +274,7 @@ class TestExitAndResolve(unittest.TestCase):
         self.assertTrue(m.terms_kind_is_checkbox("wrap"))
         self.assertTrue(m.terms_kind_is_checkbox("role"))
         # the kind guard must stay wired into check_terms
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("terms_kind_is_checkbox(kind)", src)
         self.assertIn("if not terms_kind_is_checkbox(kind):", src)
 
@@ -317,7 +318,7 @@ class TestDoneButtonSignal(unittest.TestCase):
         self.assertEqual(self.m.done_button_signal("今日 已签到", False), "btn:今日已签到")
 
     def test_no_button_rechecks_already_contract(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("already after no CTA", src)
         self.assertIn("async def scan_done_dom_signal", src)
 
@@ -326,7 +327,7 @@ class TestDoneButtonSignal(unittest.TestCase):
         self.assertEqual(self.m.done_button_signal(lab, False), "btn:card:today")
 
     def test_empty_detail_demote_contract_in_run(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("empty confirm detail", src)
         self.assertIn("demote to no_confirm", src)
         # must not fill detail with status name for mark path

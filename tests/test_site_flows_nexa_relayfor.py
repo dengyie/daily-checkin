@@ -16,6 +16,7 @@ from tests._support import (
     ROOT,
     TARGET,
     load_mod,
+    runner_source,
 )
 
 pytestmark = [pytest.mark.runner]
@@ -199,7 +200,7 @@ class TestNexaDualAccount(unittest.TestCase):
 
     def test_legacy_dispatch_has_both_nexa_single_account_branches(self):
         """分发链同时含 nexa_email_checkin 与 nexa_linuxdo_checkin 两个分支."""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("nexa_email_checkin(page, adapter, browser=browser)", src)
         self.assertIn("nexa_linuxdo_checkin(page, adapter, browser=browser)", src)
 
@@ -352,7 +353,7 @@ class TestRelayForLoanCycle(unittest.TestCase):
         self.assertIn("立即签到", joined)
 
     def test_dispatch_contains_relayfor_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('is_relayfor_site(site_url)', src)
         self.assertIn('return await relayfor_checkin(page, adapter, browser=browser)', src)
 
@@ -1096,7 +1097,7 @@ class TestRelayForGoCheckin(unittest.TestCase):
         self.assertEqual(a.url, "https://relayfor.xyz/console/#benefits")
 
     def test_dispatch_contains_relayfor_go_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("is_relayfor_go_name", src)
         self.assertIn("return await relayfor_go_checkin(page, adapter, browser=browser)", src)
 
@@ -1343,7 +1344,7 @@ class TestFengwindWindowGuard(unittest.TestCase):
 
     def test_source_wires_fengwind_guard_before_generic(self):
         """源码守卫:fengwind 专属分支在通用流程前接入,且 fetch/guard 只在本站分支内。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         guard_call = re.search(
             r"if is_fengwind_site\(site_url\):.*?_fengwind_fetch_status\(page, site_url\)",
             src,
@@ -1356,7 +1357,7 @@ class TestFengwindWindowGuard(unittest.TestCase):
 
     def test_pending_write_back_uses_only_if_not_done(self):
         """keep_pending 写回必须 only_if_not_done,绝不把已 done 的账本覆盖回 pending。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         line = 'set_task_result(today_str, name, "pending", only_if_not_done=True)'
         self.assertIn(line, src)
         self.assertIn("result.keep_pending", src)

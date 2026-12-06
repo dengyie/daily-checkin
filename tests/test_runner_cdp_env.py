@@ -16,6 +16,7 @@ from tests._support import (
     TARGET,
     _CleanEnvMixin,
     load_mod,
+    runner_source,
 )
 
 
@@ -273,7 +274,7 @@ class TestRobustnessAdditions(_CleanEnvMixin, unittest.TestCase):
     def test_runtime_cdp_connect_retry_contract(self):
         # safe_connect must attempt CONNECT_RETRIES times before raising, and must
         # surface "CDP connect failed" wording when exhausted.
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("async def safe_connect(p)", src)
         self.assertIn("for attempt in range(max(1, CONNECT_RETRIES))", src)
         self.assertIn("async def ensure_connected", src)
@@ -369,7 +370,7 @@ class TestCdpTargetIdTimeout(unittest.TestCase):
 
     def test_source_has_bounded_cdp_ops(self):
         """Source guard: CDP ops inside page_cdp_target_id are wait_for-bounded."""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         fn = re.search(
             r"async def page_cdp_target_id\(.*?\n(?=async def |\ndef )",
             src, re.S,

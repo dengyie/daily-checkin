@@ -57,6 +57,16 @@ def ensure_runner_loaded():
     return sys.modules[_RUNNER_MODULE_NAME]
 
 
+def runner_source() -> str:
+    """Return combined source text of the runner facade and all checkin_runner submodules."""
+    parts = [TARGET.read_text(encoding="utf-8")]
+    pkg = ROOT / "checkin_runner"
+    if pkg.is_dir():
+        for path in sorted(pkg.rglob("*.py")):
+            parts.append(path.read_text(encoding="utf-8"))
+    return "\n\n".join(parts)
+
+
 # env.sh tuning knobs that short-circuit runner defaults when exported
 # (explicit CDP endpoints, timeout overrides, retry tuning).
 ENV_KNOBS = (

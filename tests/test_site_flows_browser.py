@@ -17,6 +17,7 @@ from tests._support import (
     ROOT,
     TARGET,
     load_mod,
+    runner_source,
 )
 
 pytestmark = [pytest.mark.runner]
@@ -36,7 +37,7 @@ class TestMulinkClaimSelector(unittest.TestCase):
 
     def test_mulink_flow_uses_exact_text_claim_selector(self):
         """mulink_checkin 必须用 text-is(精确文本)而非宽松 has-text 点「领取」。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         # 关键断言:领取按钮主选择器是精确文本 text-is("领取")。
         self.assertIn('button:text-is("领取")', src)
         # 回归兜底断言:仍保留 has-text 兜底,但必须排除卡片折叠头("本周期"/"已领取")。
@@ -49,7 +50,7 @@ class TestMulinkClaimSelector(unittest.TestCase):
         1 次」排在最前、真领取按钮次之。宽松 .first 会误点折叠头。这里断言 runner
         源码对 claim 筛选会跳过含「本周期/额度池」的卡片头按钮。
         """
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         # 模糊命中时,若命中文本是卡片头(含"本周期"/"额度池")则不能被当作接收键。
         self.assertIn('"本周期" not in txt', src)
         self.assertIn('"额度池" not in txt', src)
@@ -61,7 +62,7 @@ class TestMulinkClaimSelector(unittest.TestCase):
         按钮消失、副标题变「今日已打卡」+ CTA 位变「今天已打卡」+ 日历当日翻 ✓;
         旧确认词「今日已领取/今天 +」均不再出现。旧「领取」选择器与确认词保留兼容。
         """
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         # CTA 精确选择器:领取(旧措辞) + 签到/打卡(新措辞) 都必须在候选列表
         self.assertIn('button:text-is("签到")', src)
         self.assertIn('button:text-is("打卡")', src)
@@ -77,7 +78,7 @@ class TestMulinkClaimSelector(unittest.TestCase):
         """2026-10-08 前端 SPA 架构改版回归:
         支持 /next?app=wallet 直达与 No-IFrame 内嵌模态卡片 (顶级 document)。
         """
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('next?app=wallet', src)
         self.assertIn('get_wallet_container', src)
         self.assertIn('"额度池" in ptext', src)
@@ -138,7 +139,7 @@ class TestDarkforgerCheckin(unittest.TestCase):
         self.assertIn("今日已签到", joined_already)
 
     def test_dispatch_contains_darkforger_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("is_darkforger_site(site_url)", src)
         self.assertIn("return await darkforger_checkin(page, adapter, browser=browser)", src)
 
@@ -309,7 +310,7 @@ class TestPoolCheckin(unittest.TestCase):
         self.assertTrue(a.prefer_catalog_url)
 
     def test_dispatch_contains_pool_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("is_pool_site(site_url)", src)
         self.assertIn("return await pool_checkin(page, adapter, browser=browser)", src)
 
@@ -556,7 +557,7 @@ class TestXmiaomCheckin(unittest.TestCase):
                          "内置回退也要带足两轮 SSO 的预算")
 
     def test_dispatch_contains_xmiaom_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("is_xmiaom_site(site_url)", src)
         self.assertIn("return await xmiaom_checkin(page, adapter, browser=browser)", src)
 
@@ -1340,7 +1341,7 @@ class IloveCatCheckinTest(unittest.TestCase):
         self.assertEqual(builtin_entry.login_url, "https://api.ilovecat520.me/login")
 
     def test_dispatch_contains_ilovecat_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("is_ilovecat_site(site_url)", src)
         self.assertIn("return await ilovecat_checkin(page, adapter, browser=browser)", src)
 
@@ -1665,7 +1666,7 @@ class TestPipiwangcomSpaLogin(unittest.TestCase):
 
     def test_source_wires_pipiwangcom_login_before_generic(self):
         """源码守卫:本站登录钩子必须在通用 SSO/CTA 扫描之前接入。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         hook = re.search(
             r"if is_pipiwangcom_site\(site_url\).*?_pipiwangcom_console_ready\(page\).*?"
             r"_pipiwangcom_login\(page\)",
@@ -1683,7 +1684,7 @@ class TestPipiwangcomSpaLogin(unittest.TestCase):
 
     def test_source_orders_pipiwangcom_login_after_block_classification(self):
         """Chrome 错误页/CF 墙必须先被归类,否则会被误报成 auth_required。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         body = src[src.index("async def legacy_checkin_on_page"):]
         login_at = body.index("await _pipiwangcom_login(page)")
         self.assertGreater(
@@ -1697,7 +1698,7 @@ class TestPipiwangcomSpaLogin(unittest.TestCase):
 
     def test_dismiss_obstructing_dialogs_handles_pipiwangcom_notice(self):
         """公告在每个阶段都该被清掉(pre_already/pre_cta/pre_click),放进通用 dismiss。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         block = re.search(
             r"async def dismiss_obstructing_dialogs.*?return total_closed",
             src,
@@ -1787,7 +1788,7 @@ class TestHiyoAnnouncementPopup(unittest.TestCase):
 
     def test_source_wires_hiyo_dismiss_into_generic_dialogs(self):
         """hiyo 公告遮罩必须在通用 dismiss 里接入(否则 CTA 被拦截)。"""
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         block = re.search(
             r"async def dismiss_obstructing_dialogs.*?return total_closed",
             src,

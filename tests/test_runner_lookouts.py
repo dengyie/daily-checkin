@@ -8,6 +8,7 @@ import unittest
 from tests._support import (
     TARGET,
     load_mod,
+    runner_source,
 )
 
 
@@ -25,11 +26,11 @@ class TestLookoutsAndSites(unittest.TestCase):
 
     def test_linux_dot_do_cta_is_logged_out(self):
         self.assertTrue(self.m.looks_logged_out("使用 Linux.do 登录\n邮箱\n密码"))
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('使用 Linux.do 登录', src)
 
     def test_done_via_sign_scan_contract(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("done via sign scan", src)
         self.assertIn("DONE:", src)
 
@@ -72,7 +73,7 @@ class TestLookoutsAndSites(unittest.TestCase):
 
 class TestTabBindContract(unittest.TestCase):
     def test_no_last_page_fallback(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         fn = re.search(r"async def find_temp_page\(.*?\n(?=async def |\ndef )", src, re.S)
         self.assertIsNotNone(fn)
         body = fn.group(0)
@@ -82,7 +83,7 @@ class TestTabBindContract(unittest.TestCase):
         self.assertIn("page_cdp_target_id", body)
 
     def test_close_retry_and_extra_cleanup(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn("async def close_extra_pages", src)
         self.assertIn("close tab failed attempt=", src)
         self.assertIn("close tab GIVE UP", src)
@@ -93,7 +94,7 @@ class TestTabBindContract(unittest.TestCase):
         self.assertIn("owned_root_target_id=sso_root_target_id", src)
 
     def test_no_site_defs_alias(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertNotIn("SITE_DEFS", src)
         self.assertNotRegex(src, r"(?m)^INTERACTIVE\s*=")
         self.assertIn("async def wait_out_captcha", src)

@@ -7,6 +7,7 @@ from unittest import mock
 import asyncio
 import inspect
 import json
+import os
 import re
 import tempfile
 import pytest
@@ -18,6 +19,7 @@ from tests._support import (
     ROOT,
     TARGET,
     load_mod,
+    runner_source,
 )
 
 pytestmark = [pytest.mark.runner]
@@ -865,7 +867,8 @@ class YunzhiCheckinTest(unittest.TestCase):
                 self.assertEqual(tok, "win_tok_999")
                 self.assertEqual(dev, "win_dev_888")
                 self.assertEqual(p, target_file)
-                self.assertEqual(oct(target_file.stat().st_mode & 0o777), "0o600")
+                if os.name != "nt":
+                    self.assertEqual(oct(target_file.stat().st_mode & 0o777), "0o600")
 
     def test_yunzhi_save_external_token(self):
         import tempfile
@@ -881,7 +884,8 @@ class YunzhiCheckinTest(unittest.TestCase):
             data = json.loads(target_file.read_text(encoding="utf-8"))
             self.assertEqual(data["token"], "new_rotated_token")
             self.assertIn("updated_at", data)
-            self.assertEqual(oct(target_file.stat().st_mode & 0o777), "0o600")
+            if os.name != "nt":
+                self.assertEqual(oct(target_file.stat().st_mode & 0o777), "0o600")
 
     def test_yunzhi_win_flow_with_external_token_and_auto_rotation(self):
         """外部 Token 驱动: 不查 localStorage, 响应带新 token 时触发自动回写持久化."""
@@ -1467,7 +1471,7 @@ class TestIsAbntSite(unittest.TestCase):
         self.assertEqual(found[0].kind, "abnt")
 
     def test_legacy_dispatch_contains_abnt_branch(self):
-        src = TARGET.read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('is_abnt_site(site_url)', src)
         self.assertIn('return await abnt_checkin(page, adapter, browser=browser)', src)
 

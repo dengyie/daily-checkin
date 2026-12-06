@@ -12,6 +12,7 @@ from unittest import mock
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from tests._support import runner_source
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -259,7 +260,7 @@ class ReviewFixTests(unittest.TestCase):
         adapter = m.resolve_site("wxiai", "https://api.wxiai.com/workspace")
         self.assertTrue(adapter.use_native_click)
         self.assertFalse(adapter.use_overlay_zapper)
-        src = (ROOT / "stealth_checkin_runner.py").read_text(encoding="utf-8")
+        src = runner_source()
         self.assertIn('kind="native_click" if adapter.use_native_click else "dom_click"', src)
 
     def test_native_click_uses_element_evaluate_not_locator_click(self):
@@ -925,7 +926,7 @@ class ReviewFixTests(unittest.TestCase):
         trip task_projection_missing and abort the batch. The run set must be
         restricted to names present in the file."""
         m = load_runner("review_sink_align")
-        src = (ROOT / "stealth_checkin_runner.py").read_text(encoding="utf-8")
+        src = runner_source()
         run_body = src.split("async def run(", 1)[1]
         # filter applied to the pending system_rows before building adapters
         self.assertIn("file_task_names", run_body)
@@ -945,7 +946,7 @@ class ReviewFixTests(unittest.TestCase):
         """An explicit --cdp must probe that exact endpoint, not re-rank all
         Chrome instances (which could select a different one after cron's
         preflight already fixed the endpoint)."""
-        src = (ROOT / "stealth_checkin_runner.py").read_text(encoding="utf-8")
+        src = runner_source()
         run_body = src.split("async def run(", 1)[1]
         cdp_branch = run_body.split("if args.cdp:", 1)[1].split("else:", 1)[0]
         self.assertIn("_probe_cdp_http(http)", cdp_branch)
