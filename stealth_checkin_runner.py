@@ -11518,7 +11518,7 @@ def _liuguang_allowed_peer_ips() -> set[str]:
     return allowed
 
 
-async def _liuguang_start_slidex_relay() -> "asyncio.AbstractServer":
+async def _liuguang_ensure_slidex_relay() -> "asyncio.AbstractServer":
     """mesh 侧按需 19224 → 本地 CDP 的受限 TCP 转发，solve 结束后立即关闭。"""
     local_host, local_port = _liuguang_local_cdp_host_port()
     relay_ip = _liuguang_slidex_relay_ip()
@@ -11686,7 +11686,7 @@ async def _liuguang_slidex_remote_solve(page) -> bool:
     try:
         # 先取 ws(轻量 /json/version)再绑转发端口:ws 失败不留端口残留
         ws = _liuguang_slidex_cdp_ws()
-        relay_server = await _liuguang_start_slidex_relay()
+        relay_server = await _liuguang_ensure_slidex_relay()
     except Exception as e:
         print(f"  liuguang slidex: cdp endpoint unavailable: {e}", flush=True)
         return False
