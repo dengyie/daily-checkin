@@ -122,7 +122,7 @@ class FrontendHandler(BaseHTTPRequestHandler):
 
 
 def serve(host: str = "127.0.0.1", port: int = 8766, directory: str | Path | None = None):
-    if host not in ALLOWED_HOSTS:
+    if host not in ("127.0.0.1", "localhost", "::1"):
         raise ValueError("daily-checkin frontend may bind only to loopback")
     frontend_dir = (Path(directory).resolve() if directory else DEFAULT_DIR)
     if not frontend_dir.is_dir():

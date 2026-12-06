@@ -20,6 +20,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
@@ -55,17 +56,27 @@ class KeychainCredentials:
             raise ValueError("credential ref and secret are required")
         # Keep the secret out of argv: `-w` without a value reads the prompt
         # from stdin, keeping process listings and application logs clean.
+        kwargs: dict[str, Any] = {
+            "input": secret + "\n" + secret + "\n",
+            "text": True,
+            "capture_output": True,
+        }
+        if self._runner is subprocess.run:
+            kwargs["timeout"] = 30
         completed = self._runner(
             ["security", "add-generic-password", "-U", "-a", ref, "-s", SERVICE, "-w"],
-            input=secret + "\n" + secret + "\n", text=True, capture_output=True,
+            **kwargs,
         )
         if completed.returncode != 0:
             raise RuntimeError("Keychain write failed")
 
     def get(self, ref: str) -> str | None:
+        kwargs: dict[str, Any] = {"text": True, "capture_output": True}
+        if self._runner is subprocess.run:
+            kwargs["timeout"] = 30
         completed = self._runner(
             ["security", "find-generic-password", "-a", ref, "-s", SERVICE, "-w"],
-            text=True, capture_output=True,
+            **kwargs,
         )
         if completed.returncode == 44:
             return None
@@ -74,9 +85,12 @@ class KeychainCredentials:
         return completed.stdout.rstrip("\n")
 
     def delete(self, ref: str) -> None:
+        kwargs: dict[str, Any] = {"text": True, "capture_output": True}
+        if self._runner is subprocess.run:
+            kwargs["timeout"] = 30
         completed = self._runner(
             ["security", "delete-generic-password", "-a", ref, "-s", SERVICE],
-            text=True, capture_output=True,
+            **kwargs,
         )
         if completed.returncode not in (0, 44):
             raise RuntimeError("Keychain delete failed")
@@ -92,6 +106,7 @@ class FileCredentials:
 
     def __init__(self, path: str | os.PathLike[str], mkdir: bool = True):
         self.path = Path(path).expanduser()
+        self._lock = threading.Lock()
         if mkdir:
             self.path.parent.mkdir(parents=True, exist_ok=True)
         # Fail closed: if we can't make the immediate parent 0700 and
@@ -144,15 +159,33 @@ class FileCredentials:
         return payload
 
     def _write(self, data: dict[str, str]) -> None:
+        import secrets
+
+        tmp_path = self.path.with_name(f".{self.path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
         fd = os.open(
-            self.path,
-            os.O_CREAT | os.O_WRONLY | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+            tmp_path,
+            os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0),
             0o600,
         )
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as fh:
                 json.dump(dict(sorted(data.items())), fh, ensure_ascii=False)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            try:
+                tmp_path.chmod(0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.path)
         finally:
+            if tmp_path.exists():
+                try:
+                    tmp_path.unlink()
+                except OSError:
+                    pass
             try:
                 self.path.chmod(0o600)
             except OSError:
@@ -161,24 +194,27 @@ class FileCredentials:
     def put(self, ref: str, secret: str) -> None:
         if not ref or not secret:
             raise ValueError("credential ref and secret are required")
-        if not self._parent_is_private(self.path.parent):
-            raise RuntimeError("credential directory not private (mode/owner)")
-        data = self._load(strict=True)
-        data[ref] = secret
-        self._write(data)
+        with self._lock:
+            if not self._parent_is_private(self.path.parent):
+                raise RuntimeError("credential directory not private (mode/owner)")
+            data = self._load(strict=True)
+            data[ref] = secret
+            self._write(data)
 
     def get(self, ref: str) -> str | None:
         if not ref:
             return None
-        return self._load().get(ref)
+        with self._lock:
+            return self._load().get(ref)
 
     def delete(self, ref: str) -> None:
-        if not self._parent_is_private(self.path.parent):
-            raise RuntimeError("credential directory not private (mode/owner)")
-        data = self._load(strict=True)
-        if ref in data:
-            data.pop(ref, None)
-            self._write(data)
+        with self._lock:
+            if not self._parent_is_private(self.path.parent):
+                raise RuntimeError("credential directory not private (mode/owner)")
+            data = self._load(strict=True)
+            if ref in data:
+                data.pop(ref, None)
+                self._write(data)
 
 
 def credential_store_from_env() -> CredentialStore:

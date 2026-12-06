@@ -600,14 +600,28 @@ async function api(path, payload, method = "POST", isRetry = false) {
   if (state.csrf) headers["X-CSRF-Token"] = state.csrf;
 
   const url = apiUrl(path);
-  const resp = await fetch(url, {
-    method,
-    headers,
-    body: payload ? JSON.stringify(payload) : undefined,
-    cache: "no-store",
-  });
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
+  let resp;
+  try {
+    resp = await fetch(url, {
+      method,
+      headers,
+      body: payload ? JSON.stringify(payload) : undefined,
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (err?.name === "AbortError") {
+      throw new Error("请求超时，请检查后端连接");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 
   if (resp.status === 401) {
+    authLocked = true;
     showTokenGate();
     throw new Error("请提供有效的控制台访问密码");
   }
@@ -639,22 +653,39 @@ async function api(path, payload, method = "POST", isRetry = false) {
 }
 
 let isLoadingState = false;
+let authLocked = false;
 let pollingTimer = null;
 
 function scheduleNextLoad(delayMs) {
-  if (pollingTimer) clearTimeout(pollingTimer);
+  if (pollingTimer) {
+    clearTimeout(pollingTimer);
+    pollingTimer = null;
+  }
+  if (authLocked || document.hidden) return;
   pollingTimer = setTimeout(async () => {
     await load();
   }, delayMs);
 }
 
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) {
+    if (pollingTimer) {
+      clearTimeout(pollingTimer);
+      pollingTimer = null;
+    }
+  } else if (!authLocked) {
+    load();
+  }
+});
+
 async function load() {
-  if (isLoadingState) return;
+  if (isLoadingState || authLocked || document.hidden) return;
   isLoadingState = true;
   const t0 = performance.now();
   try {
     const data = await api("/api/state", null, "GET");
     const ping = Math.round(performance.now() - t0);
+    authLocked = false;
     state = data;
     serverOnline = true;
     applyOptimisticToggles();
@@ -672,11 +703,13 @@ async function load() {
   } finally {
     isLoadingState = false;
     // Adaptive polling: while jobs are queued/delivering/running poll at 2s,
-    // otherwise 10s. Don't fast-poll a failing API based on stale job state.
-    const hasActiveJobs = serverOnline && (state?.jobs || []).some(
-      (j) => j.status === "queued" || j.status === "delivering" || j.status === "running"
-    );
-    scheduleNextLoad(hasActiveJobs ? 2000 : 10000);
+    // otherwise 10s. Pause while locked or hidden in background tab.
+    if (!authLocked && !document.hidden) {
+      const hasActiveJobs = serverOnline && (state?.jobs || []).some(
+        (j) => j.status === "queued" || j.status === "delivering" || j.status === "running"
+      );
+      scheduleNextLoad(hasActiveJobs ? 2000 : 10000);
+    }
   }
 }
 
@@ -3345,15 +3378,24 @@ $("#credential-form")?.addEventListener("submit", async (event) => {
    ========================================================================== */
 
 function showTokenGate() {
+  if (pollingTimer) {
+    clearTimeout(pollingTimer);
+    pollingTimer = null;
+  }
   const overlay = $("#token-gate-overlay");
+  const alreadyVisible = Boolean(overlay && overlay.classList.contains("is-visible"));
   if (overlay) overlay.classList.add("is-visible");
   const input = $("#token-input");
-  if (input) { input.value = ""; input.focus(); }
+  if (input && !alreadyVisible) {
+    input.value = "";
+    input.focus();
+  }
   const err = $("#token-error");
-  if (err) err.classList.remove("is-visible");
+  if (err && !alreadyVisible) err.classList.remove("is-visible");
 }
 
 function hideTokenGate() {
+  authLocked = false;
   const overlay = $("#token-gate-overlay");
   if (overlay) overlay.classList.remove("is-visible");
 }
@@ -3361,10 +3403,13 @@ function hideTokenGate() {
 $("#token-submit-btn")?.addEventListener("click", async () => {
   const password = $("#token-input").value.trim();
   if (!password) return;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15000);
   try {
     const resp = await fetch(apiUrl("/api/state"), {
       cache: "no-store",
       headers: { "X-DailyCheckin-Password": password },
+      signal: controller.signal,
     });
     if (resp.ok) {
       localStorage.setItem(SESSION_KEY, password);
@@ -3374,12 +3419,14 @@ $("#token-submit-btn")?.addEventListener("click", async () => {
     } else {
       const err = $("#token-error");
       err.classList.add("is-visible");
-      err.textContent = "访问密码错误";
+      err.textContent = resp.status === 429 ? "尝试次数过多，请稍后再试" : "访问密码错误";
     }
   } catch {
     const err = $("#token-error");
     err.classList.add("is-visible");
     err.textContent = "无法连接后端 API，请确认 8765 端口已启动";
+  } finally {
+    clearTimeout(timer);
   }
 });
 

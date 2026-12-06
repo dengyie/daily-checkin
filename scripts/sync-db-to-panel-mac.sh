@@ -31,25 +31,49 @@ REMOTE_PATH="${DAILY_CHECKIN_SYNC_REMOTE_PATH:-/opt/daily-checkin/data/system.db
 # sourcing env.sh) would die with "h: unbound variable" under `set -u`
 # (2026-11-13).
 REMOTE_DIR="$(dirname "$REMOTE_PATH")"
-REMOTE_TMP="${REMOTE_DIR}/.system.db.incoming"
+REMOTE_TMP="${REMOTE_DIR}/.system.db.incoming.$$"
 
 if [[ -z "$DB" || ! -f "$DB" ]]; then
   echo "sync-db-to-panel-mac: DAILY_CHECKIN_DB not set or missing, skip" >&2
   exit 0
 fi
 
-# Flush WAL into the main DB so scp of a single file carries all state.
+# Flush WAL into the main DB and build a consistent online backup snapshot so
+# scp never copies live writer state.
 sqlite3 "$DB" "PRAGMA wal_checkpoint(TRUNCATE);" 2>/dev/null || true
+LOCAL_SNAP="$(mktemp "${TMPDIR:-/tmp}/sync-panel-snap.XXXXXX")"
+trap 'rm -f "$LOCAL_SNAP"' EXIT
 
-scp -q -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
-  "$DB" "${SSH_ALIAS}:${REMOTE_TMP}" 2>/dev/null || { echo "sync-db-to-panel-mac: scp failed" >&2; exit 1; }
+PY_BIN="${DAILY_CHECKIN_PYTHON:-python3}"
+if command -v "$PY_BIN" >/dev/null 2>&1; then
+  SYNC_SRC="$DB" SYNC_DST="$LOCAL_SNAP" "$PY_BIN" -c '
+import os, sqlite3
+src = sqlite3.connect(os.environ["SYNC_SRC"], timeout=10)
+dst = sqlite3.connect(os.environ["SYNC_DST"])
+try:
+    src.backup(dst)
+finally:
+    dst.close()
+    src.close()
+' 2>/dev/null || cp "$DB" "$LOCAL_SNAP"
+else
+  cp "$DB" "$LOCAL_SNAP"
+fi
+
+scp -q -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no \
+  "$LOCAL_SNAP" "${SSH_ALIAS}:${REMOTE_TMP}" 2>/dev/null || { echo "sync-db-to-panel-mac: scp failed" >&2; exit 1; }
 
 # Atomic swap on the remote side. system.db-wal/-shm are intentionally left
 # alone: short-lived panel readers recreate them; the panel no longer writes
 # pending-task rows (snapshot materialize=False), so no stale WAL frames can
 # be replayed onto the replaced file.
-ssh -q -o ConnectTimeout=10 -o StrictHostKeyChecking=no "$SSH_ALIAS" \
+ssh -q -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no "$SSH_ALIAS" \
   "mv ${REMOTE_TMP} ${REMOTE_PATH}" 2>/dev/null \
-  || { echo "sync-db-to-panel-mac: remote mv failed" >&2; exit 1; }
+  || {
+    ssh -q -o BatchMode=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=no "$SSH_ALIAS" \
+      "rm -f ${REMOTE_TMP}" 2>/dev/null || true
+    echo "sync-db-to-panel-mac: remote mv failed" >&2
+    exit 1
+  }
 
 exit 0

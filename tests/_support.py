@@ -106,7 +106,7 @@ class FakePage:
         self.fetch_result = fetch_result
         self.eval_error = eval_error
 
-    async def evaluate(self, js):
+    async def evaluate(self, js, arg=None):
         if self.eval_error is not None:
             raise self.eval_error
         return dict(self.fetch_result or {})

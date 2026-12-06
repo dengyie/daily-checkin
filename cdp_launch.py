@@ -72,27 +72,32 @@ def _is_windows() -> bool:
 
 
 def chrome_processes() -> list[str]:
-    """列出本机 Chrome/Chromium 进程的命令行片段（找不到就是空列表）。"""
+    """列出本机 Chrome/Chromium 进程（找不到为空列表；探测失败 fail-closed 返回非空哨兵）。"""
     if _is_windows():
         cmd = [
             "powershell",
             "-NoProfile",
             "-NonInteractive",
             "-Command",
-            "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" "
-            "| Select-Object -ExpandProperty CommandLine",
+            "Get-Process -Name chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id",
         ]
-    else:
-        cmd = ["ps", "-axo", "command="]
+        try:
+            raw = subprocess.check_output(
+                cmd, text=True, errors="replace", stderr=subprocess.DEVNULL,
+                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except Exception:
+            return ["<probe-error>"]
+        lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+        return [f"chrome.exe(pid={ln})" for ln in lines if ln.isdigit()]
+    cmd = ["ps", "-axo", "command="]
     try:
         raw = subprocess.check_output(
-            cmd, text=True, errors="replace", stderr=subprocess.DEVNULL
+            cmd, text=True, errors="replace", stderr=subprocess.DEVNULL, timeout=10
         )
     except Exception:
-        return []
+        return ["<probe-error>"]
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-    if _is_windows():
-        return [ln for ln in lines if "chrome" in ln.lower()]
     return [
         ln
         for ln in lines
@@ -107,7 +112,7 @@ def chrome_running() -> bool:
 
 
 def profile_locked(profile: Path | str = DEFAULT_SHARED_PROFILE) -> bool:
-    """profile 目录内是否存在 ``Singleton*`` 锁文件。"""
+    """profile 目录内是否存在 ``Singleton*`` 锁文件（Windows 另查独占 ``lockfile``）。"""
     try:
         path = Path(profile).expanduser()
     except Exception:
@@ -115,7 +120,21 @@ def profile_locked(profile: Path | str = DEFAULT_SHARED_PROFILE) -> bool:
     if not path.is_dir():
         return False
     try:
-        return any(path.glob("Singleton*"))
+        if any(path.glob("Singleton*")):
+            return True
+        if _is_windows():
+            lockfile = path / "lockfile"
+            if lockfile.exists():
+                try:
+                    import msvcrt
+                    with open(lockfile, "a+b") as fh:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    return True
+        return False
     except OSError:
         return True
 

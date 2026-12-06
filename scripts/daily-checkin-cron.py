@@ -21,6 +21,7 @@ from stealth_checkin_runner import (  # noqa: E402
     classify_run_scope,
     discover_cdp_endpoint,
     parse_cli_args,
+    release_run_lock,
     run,
 )
 
@@ -190,10 +191,8 @@ def main(argv: list[str] | None = None) -> int:
             ec = asyncio.run(run(fixed_runner_args(argv, endpoint)))
         finally:
             watchdog.uninstall()
-            import fcntl
-
-            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
-            lock_handle.close()
+            Tee.write = watchdog._orig_write
+            release_run_lock(lock_handle)
 
         print(f"==== {datetime.now().astimezone():%Y-%m-%d %H:%M:%S %Z} daily-checkin end ec={ec} ====")
         print(f"LOG={log_path}")

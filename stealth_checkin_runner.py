@@ -39,6 +39,7 @@ if sys.platform != "win32":
     import fcntl
 else:
     fcntl = None
+import contextlib
 import hashlib
 import hmac
 import os
@@ -46,6 +47,7 @@ import json
 import math
 import random
 import re
+import secrets
 import ssl
 import time
 import urllib.request
@@ -142,23 +144,23 @@ ACCOUNTS_FILE = Path(
 
 # STRICT business confirm only — bare "已签到" in calendars/history is NOT enough
 STRONG_SUCCESS_PATTERNS = (
-    r"今日已签到",
-    r"今日已签(?!到?\s*按钮)",
+    r"(?<!尚未)(?<!没有)(?<!还未)(?<!请先)(?<!未)今日已签到",
+    r"(?<!尚未)(?<!没有)(?<!还未)(?<!请先)(?<!未)今日已签(?!到?\s*按钮)",
     # 「签到成功」仅当归为真实完成态确认:若后接「后才能/后可/随后才」等
     # 说明性/未来条件词(如 lucky0625 的「签到成功后才能翻牌」)是页面常驻
     # 指引文案,并非当日已签状态,必须排除,否则未签到也会被误判为 ALREADY。
     # 真实的完成态是「恭喜完成/独立句号结尾」或「今日+额度」结算句。
-    r"今日签到成功",
-    r"签到成功(?![^{}]{0,6}?(?:后|之后|再|才|可|就|随即|方|便))",
-    r"领取成功(?!.{0,4}?(?:后|再|才|即可))",
-    r"今日已领取",
-    r"已经签到",
+    r"(?<!未)今日签到成功(?!后|失败)",
+    r"(?<!未能)(?<!尚未)(?<!没有)(?<!还未)(?<!未)(?<!不)签到成功(?![^{}]{0,6}?(?:后|之后|再|才|可|就|随即|方|便|失败))",
+    r"(?<!未能)(?<!未)领取成功(?!.{0,4}?(?:后|再|才|即可|失败))",
+    r"(?<!尚未)(?<!没有)(?<!未)今日已领取",
+    r"(?<!尚未)(?<!没有)(?<!未)已经签到",
     r"今天的叶子已经摘过啦",
     r"already\s*checked\s*in",
     r"check[- ]?in\s*successful",
     r"checked\s*in\s*today",
-    r"今日签到完成",
-    r"签到完成",
+    r"(?<!尚未)(?<!未)今日签到完成",
+    r"(?<!未能)(?<!未)签到完成",
 )
 # Weak tokens only valid WITH day context (handled in is_valid_checkin_confirm)
 WEAK_NEED_TODAY = ("已签到", "已领取", "Checked in", "already checked")
@@ -2824,8 +2826,9 @@ async def find_temp_page(browser, tab_id: str, pre_page_ids: set[int] | None = N
         except Exception:
             pages = []
 
-        # 1) exact CDP target id match
-        for p in pages:
+        # 1) exact CDP target id match (new pages first, pre-existing last)
+        ordered = [p for p in pages if id(p) not in pre] + [p for p in pages if id(p) in pre]
+        for p in ordered:
             tid = await page_cdp_target_id(p)
             if tid and tid == tab_id:
                 try:
@@ -2879,6 +2882,8 @@ async def close_extra_pages(
         except Exception as e:
             print(f"  ! target ownership lookup failed: {e}", flush=True)
             owned_ids = set()  # safe failure: close nothing unknown
+    if owned_ids is not None and not owned_ids:
+        return 0
     try:
         pages = [p for ctx in browser.contexts for p in ctx.pages]
     except Exception:
@@ -3092,23 +3097,81 @@ def ensure_shared_cdp_endpoint(
             f"No live Chrome CDP on :{port}. Port is vacant but launch was disabled."
         )
 
-    state = cdp_launch.inspect_state(port=port, profile=profile)
-    if not state.is_vacant:
-        raise RuntimeError(
-            f"CDP :{port} is not reachable but NOT in a vacant state ({state.describe()}); "
-            "refusing to launch or kill it — attach to the running instance instead"
+    @contextlib.contextmanager
+    def _cdp_launch_lock():
+        log_dir_raw = os.environ.get("DAILY_CHECKIN_LOG_DIR", "").strip()
+        lock_dir = Path(log_dir_raw).expanduser() if log_dir_raw else (Path.home() / ".hermes" / "checkin")
+        lock_path = lock_dir / f"cdp-launch-{port}.lock"
+        fh = None
+        try:
+            lock_dir.mkdir(parents=True, exist_ok=True)
+            fh = lock_path.open("a+")
+            if sys.platform == "win32":
+                import msvcrt
+                deadline = time.monotonic() + 15.0
+                while True:
+                    try:
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        if time.monotonic() >= deadline:
+                            raise TimeoutError(f"timed out waiting for {lock_path}")
+                        time.sleep(0.1)
+            elif fcntl is not None:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        except Exception:
+            if fh is not None:
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+                fh = None
+        try:
+            yield
+        finally:
+            if fh is not None:
+                try:
+                    if sys.platform == "win32":
+                        import msvcrt
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    elif fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+
+    with _cdp_launch_lock():
+        state = cdp_launch.inspect_state(port=port, profile=profile)
+        if not state.is_vacant:
+            if state.port_listening:
+                info = _probe_cdp(port)
+                if info:
+                    if info.get("headless") and not allow_headless:
+                        raise RuntimeError(
+                            f"CDP :{port} is headless; pass --allow-headless explicitly"
+                        )
+                    info.setdefault("reason", "attached")
+                    return info
+            raise RuntimeError(
+                f"CDP :{port} is not reachable but NOT in a vacant state ({state.describe()}); "
+                "refusing to launch or kill it — attach to the running instance instead"
+            )
+        print(
+            f"CDP :{port} vacant ({state.describe()}) — launching shared Chrome "
+            f"(profile={profile}, --restore-last-session)",
+            flush=True,
         )
-    print(
-        f"CDP :{port} vacant ({state.describe()}) — launching shared Chrome "
-        f"(profile={profile}, --restore-last-session)",
-        flush=True,
-    )
-    cdp_launch.launch_shared_browser(port=port, profile=profile)
-    info = _probe_cdp(port)
-    if not info:
-        raise RuntimeError(f"shared Chrome CDP launched but :{port} still unreachable")
-    info.setdefault("reason", "launched")
-    return info
+        cdp_launch.launch_shared_browser(port=port, profile=profile)
+        info = _probe_cdp(port)
+        if not info:
+            raise RuntimeError(f"shared Chrome CDP launched but :{port} still unreachable")
+        info.setdefault("reason", "launched")
+        return info
 
 
 def discover_cdp_endpoint(
@@ -3332,6 +3395,8 @@ class PlaywrightHolder:
         self._p = None
 
     async def __aenter__(self):
+        if self._p is not None:
+            return self
         self._ctx = async_playwright()
         self._p = await self._ctx.start()
         return self
@@ -4207,6 +4272,11 @@ def is_valid_checkin_confirm(text: str) -> bool:
         lambda m: re.sub(r"已签到|已领取", "日历状态", m.group(0)),
         t,
     )
+    weak_text = re.sub(
+        r"(?:尚未|没有|还未|请先|未能|未)(?:今日|今天)?(?:已签到|已签|已领取|签到成功)",
+        "未签状态",
+        weak_text,
+    )
     if any(k in weak_text for k in WEAK_NEED_TODAY):
         if re.search(r"今日|今天|today", weak_text, re.I):
             if re.search(r"今日已签|今天已签|今日签到成功|今天签到成功|今日已领取", weak_text):
@@ -4943,20 +5013,28 @@ async def bypass_chrome_interstitial_if_needed(page) -> bool:
         try:
             url = await page_url(page)
             text = await page_text(page, 400)
-            if "chrome-error://" in url or "chromewebdata" in url or "危险网站" in text or "不安全" in text:
-                print("  Chrome warning page detected, bypassing interstitial...", flush=True)
-                try:
-                    await page.click("#details-button", timeout=1500)
-                    await asyncio.sleep(0.5)
-                except Exception:
-                    pass
-                try:
-                    await page.click("#proceed-link", timeout=2000)
-                    await asyncio.sleep(2.5)
-                    print("  Bypassed Chrome interstitial warning.", flush=True)
-                    return True
-                except Exception as e:
-                    print(f"  Failed to click proceed link: {e}", flush=True)
+            is_interstitial = (
+                "chrome-error://" in url
+                or "chromewebdata" in url
+                or "危险网站" in text
+                or "不安全" in text
+                or "NET::ERR_" in text
+            )
+            if not is_interstitial:
+                return False
+            print("  Chrome warning page detected, bypassing interstitial...", flush=True)
+            try:
+                await page.click("#details-button", timeout=1500)
+                await asyncio.sleep(0.5)
+            except Exception:
+                pass
+            try:
+                await page.click("#proceed-link", timeout=2000)
+                await asyncio.sleep(2.5)
+                print("  Bypassed Chrome interstitial warning.", flush=True)
+                return True
+            except Exception as e:
+                print(f"  Failed to click proceed link: {e}", flush=True)
         except Exception:
             pass
         await asyncio.sleep(0.5)
@@ -5112,8 +5190,11 @@ async def check_terms(page) -> int:
             const isTerms = (s) => /协议|同意|条款|隐私|Terms|Privacy|我已阅读|已阅读/i.test(s || '');
             document.querySelectorAll('[role="checkbox"], [role="switch"], .ant-checkbox-wrapper, .el-checkbox, .n-checkbox, label').forEach(el => {
               const t = (el.innerText || el.getAttribute('aria-label') || '').trim();
-              const pt = (el.parentElement && el.parentElement.innerText || '').trim();
-              if (!isTerms(t) && !isTerms(pt)) return;
+              if (!t || t.length > 200 || !isTerms(t)) return;
+              if (el.tagName === 'LABEL') {
+                if (!el.querySelector('input[type="checkbox"]') && !el.getAttribute('for')) return;
+                if (el.querySelector('a')) return;
+              }
               if (el.getAttribute('aria-checked') === 'true') return;
               if (el.classList && (el.classList.contains('is-checked') || String(el.className).includes('checked'))) return;
               try { el.click(); n++; } catch (e) {}
@@ -5772,99 +5853,116 @@ async def try_github_oauth(page, timeout: float = SSO_TIMEOUT_S, browser=None, r
     saw_authorize = False
     authorize_clicks = 0
     cloudflare_since = None
+    pre_ids = page_ids(browser) if browser is not None else set()
+    pre_ids.add(id(page))
+    github_root_target_id = await page_cdp_target_id(page) if browser is not None else None
 
-    while time.monotonic() < deadline:
-        cur = page
-        try:
+    async def _gh_loop() -> str:
+        nonlocal saw_authorize, authorize_clicks, cloudflare_since
+        while time.monotonic() < deadline:
+            cur = page
+            try:
+                if browser is not None:
+                    for ctx in browser.contexts:
+                        for p in list(ctx.pages):
+                            try:
+                                if is_github_authorize_url(p.url or ""):
+                                    cur = p
+                                    break
+                            except Exception:
+                                continue
+            except Exception:
+                pass
+
+            try:
+                text = await page_text(cur, 900)
+                url = await page_url(cur)
+            except Exception:
+                text, url = "", ""
+
+            lower_url = url.lower()
+
+            if is_cloudflare(url, text):
+                if cloudflare_since is None:
+                    cloudflare_since = time.monotonic()
+                    print("  GitHub OAuth: CF …", flush=True)
+                if time.monotonic() - cloudflare_since > CF_WAIT_S:
+                    return "CLOUDFLARE"
+                await asyncio.sleep(SSO_POLL_S)
+                continue
+            cloudflare_since = None
+
+            if is_github_authorize_url(lower_url):
+                saw_authorize = True
+                # 未登录 GitHub:authorize 页会内嵌 GitHub 登录表单,绝不会出现
+                # Authorize/Allow 按钮。先退 aground,避免把登录表单当授权页磨蹭。
+                if _is_github_login_page(text, lower_url):
+                    return "AUTH_REQUIRED"
+                auth = await click_first_visible(cur, GITHUB_AUTHORIZE_SELECTORS, timeout_each=1000)
+                if auth:
+                    authorize_clicks += 1
+                    print(f"  GitHub authorize: {auth}", flush=True)
+                    await asyncio.sleep(4.0)
+                    return "OK"
+                # 授权页出现了但没点到 Authorize → 继续轮询(偶尔按钮延迟渲染)
+                await asyncio.sleep(1.5)
+                continue
+
+            # 站点回跳(非未登录态)且确实走过了授权页 → 视为授权完成
+            if saw_authorize and not looks_logged_out(text):
+                return "OK"
+
+            # GitHub 已登录时授权页常一闪即回跳,SSO_POLL_S 轮询未必抓到 authorize
+            # URL,saw_authorize 永不为 True → 旧逻辑超时。且 OAuth 常在新 tab 打开
+            # 完成回跳(原 gate page 仍停在 /login 未登录态),只看 cur 会漏判。
+            # 故遍历所有 page:任一已落回目标站点(return_host,且非 GitHub 登录表单、
+            # 非未登录态)→ 视为授权完成回跳。
+            # 实证:2026-08-26 smoke 点「使用 GitHub 继续」后新 tab 秒回 agentrouter
+            # /console/token(已登录),原 page 仍在 /login,旧逻辑超时。
+            # 收紧:必须回跳到目标站点本身,否则像 base64.us 这种早先开着
+            # 的无关已登录标签页会被误判成 OAuth 回跳成功(2026-08-26 smoke4 实证
+            # 误报 OK,实则 GitHub terms_hits=0 没签到)。
+            # return_host 参数化:agentrouter 传 agentrouter.org(默认),tabitoken 传 tabitoken.com。
             if browser is not None:
                 for ctx in browser.contexts:
-                    for p in list(ctx.pages):
+                    for tp in list(ctx.pages):
                         try:
-                            if is_github_authorize_url(p.url or ""):
-                                cur = p
-                                break
+                            tu = (tp.url or "").lower()
+                            if return_host not in tu:
+                                continue
+                            tt = await page_text(tp, 600)
                         except Exception:
                             continue
-        except Exception:
-            pass
+                        if (
+                            not is_github_authorize_url(tu)
+                            and not _is_github_login_page(tt, tu)
+                            and not looks_logged_out(tt)
+                        ):
+                            print(f"  GitHub OAuth: 回跳 {return_host} 已登录态 {tu[:60]},视为授权完成", flush=True)
+                            return "OK"
 
-        try:
-            text = await page_text(cur, 900)
-            url = await page_url(cur)
-        except Exception:
-            text, url = "", ""
-
-        lower_url = url.lower()
-
-        if is_cloudflare(url, text):
-            if cloudflare_since is None:
-                cloudflare_since = time.monotonic()
-                print("  GitHub OAuth: CF …", flush=True)
-            if time.monotonic() - cloudflare_since > CF_WAIT_S:
-                return "CLOUDFLARE"
-            await asyncio.sleep(SSO_POLL_S)
-            continue
-        cloudflare_since = None
-
-        if is_github_authorize_url(lower_url):
-            saw_authorize = True
-            # 未登录 GitHub:authorize 页会内嵌 GitHub 登录表单,绝不会出现
-            # Authorize/Allow 按钮。先退 aground,避免把登录表单当授权页磨蹭。
+            # 落到 GitHub 登录表单 → 绝不填账密,AUTH_REQUIRED
             if _is_github_login_page(text, lower_url):
                 return "AUTH_REQUIRED"
-            auth = await click_first_visible(cur, GITHUB_AUTHORIZE_SELECTORS, timeout_each=1000)
-            if auth:
-                authorize_clicks += 1
-                print(f"  GitHub authorize: {auth}", flush=True)
-                await asyncio.sleep(4.0)
-                return "OK"
-            # 授权页出现了但没点到 Authorize → 继续轮询(偶尔按钮延迟渲染)
-            await asyncio.sleep(1.5)
-            continue
 
-        # 站点回跳(非未登录态)且确实走过了授权页 → 视为授权完成
-        if saw_authorize and not looks_logged_out(text):
-            return "OK"
+            await asyncio.sleep(SSO_POLL_S)
 
-        # GitHub 已登录时授权页常一闪即回跳,SSO_POLL_S 轮询未必抓到 authorize
-        # URL,saw_authorize 永不为 True → 旧逻辑超时。且 OAuth 常在新 tab 打开
-        # 完成回跳(原 gate page 仍停在 /login 未登录态),只看 cur 会漏判。
-        # 故遍历所有 page:任一已落回目标站点(return_host,且非 GitHub 登录表单、
-        # 非未登录态)→ 视为授权完成回跳。
-        # 实证:2026-08-26 smoke 点「使用 GitHub 继续」后新 tab 秒回 agentrouter
-        # /console/token(已登录),原 page 仍在 /login,旧逻辑超时。
-        # 收紧:必须回跳到目标站点本身,否则像 base64.us 这种早先开着
-        # 的无关已登录标签页会被误判成 OAuth 回跳成功(2026-08-26 smoke4 实证
-        # 误报 OK,实则 GitHub terms_hits=0 没签到)。
-        # return_host 参数化:agentrouter 传 agentrouter.org(默认),tabitoken 传 tabitoken.com。
-        if browser is not None:
-            for ctx in browser.contexts:
-                for tp in list(ctx.pages):
-                    try:
-                        tu = (tp.url or "").lower()
-                        if return_host not in tu:
-                            continue
-                        tt = await page_text(tp, 600)
-                    except Exception:
-                        continue
-                    if (
-                        not is_github_authorize_url(tu)
-                        and not _is_github_login_page(tt, tu)
-                        and not looks_logged_out(tt)
-                    ):
-                        print(f"  GitHub OAuth: 回跳 {return_host} 已登录态 {tu[:60]},视为授权完成", flush=True)
-                        return "OK"
-
-        # 落到 GitHub 登录表单 → 绝不填账密,AUTH_REQUIRED
-        if _is_github_login_page(text, lower_url):
+        # 授权页出现过但没点成功 → 诚实报 AUTH_REQUIRED/TIMEOUT,不误报 OK
+        if saw_authorize and authorize_clicks == 0:
             return "AUTH_REQUIRED"
+        return "TIMEOUT"
 
-        await asyncio.sleep(SSO_POLL_S)
-
-    # 授权页出现过但没点成功 → 诚实报 AUTH_REQUIRED/TIMEOUT,不误报 OK
-    if saw_authorize and authorize_clicks == 0:
-        return "AUTH_REQUIRED"
-    return "TIMEOUT"
+    try:
+        return await _gh_loop()
+    finally:
+        if browser is not None and github_root_target_id:
+            try:
+                await close_extra_pages(
+                    browser, pre_ids, keep_page=page,
+                    owned_root_target_id=github_root_target_id,
+                )
+            except Exception:
+                pass
 
 
 def _is_github_login_page(text: str, url: str = "") -> bool:
@@ -6538,7 +6636,7 @@ async def _agentrouter_close_stale_tabs(page, browser=None):
             if id(tp) in keep_ids:
                 continue
             try:
-                await tp.close()
+                await asyncio.wait_for(tp.close(), timeout=CLOSE_TIMEOUT_S)
             except Exception:
                 pass
 
@@ -6994,7 +7092,7 @@ async def _clear_newapi_session(page, browser, *, domain: str, label: str,
             return True
         finally:
             try:
-                await cdp.detach()
+                await asyncio.wait_for(cdp.detach(), timeout=CDP_CALL_TIMEOUT_S)
             except Exception:
                 pass
     except Exception as e:
@@ -7377,7 +7475,7 @@ async def _llmroutes_close_stale_tabs(page, browser=None):
                 continue
             if "llmroutes.cn" in tu or "connect.linux.do" in tu:
                 try:
-                    await tp.close()
+                    await asyncio.wait_for(tp.close(), timeout=CLOSE_TIMEOUT_S)
                 except Exception:
                     pass
 
@@ -7978,7 +8076,7 @@ async def _ultrarouter_close_stale_tabs(page, browser=None):
                 continue
             if "ultrarouter.org" in tu or "connect.linux.do" in tu:
                 try:
-                    await tp.close()
+                    await asyncio.wait_for(tp.close(), timeout=CLOSE_TIMEOUT_S)
                 except Exception:
                     pass
 
@@ -8078,7 +8176,7 @@ async def _abnt_close_stale_tabs(page, browser=None):
                 continue
             if "abnt.it" in tu:
                 try:
-                    await tp.close()
+                    await asyncio.wait_for(tp.close(), timeout=CLOSE_TIMEOUT_S)
                 except Exception:
                     pass
 
@@ -11382,7 +11480,6 @@ _91TOKEN_SOLVE_JS = r"""async () => {
 _LIUGUANG_SLIDEX_RELAY_PORT = 19224
 _LIUGUANG_SLIDEX_MESH_IP = "10.144.144.100"
 _LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S = 190  # 站点硬预算 170s,留余量
-_liuguang_slidex_relay_server: "asyncio.AbstractServer | None" = None
 
 
 def _liuguang_slidex_key() -> str:
@@ -11395,11 +11492,37 @@ def _liuguang_slidex_bases() -> list:
     return [base, backup]
 
 
-async def _liuguang_ensure_slidex_relay():
-    """mesh 侧 19224 → 回环 9222 的 TCP 转发(进程内,runner 退出即收)。"""
-    global _liuguang_slidex_relay_server
-    if _liuguang_slidex_relay_server is not None:
-        return
+def _liuguang_slidex_relay_ip() -> str:
+    return os.environ.get("DAILY_CHECKIN_SLIDEX_RELAY_IP", "").strip() or _LIUGUANG_SLIDEX_MESH_IP
+
+
+def _liuguang_local_cdp_host_port() -> tuple[str, int]:
+    parsed = urlparse(CDP_HTTP)
+    return (parsed.hostname or "127.0.0.1"), int(parsed.port or 9222)
+
+
+def _liuguang_allowed_peer_ips() -> set[str]:
+    allowed = {"127.0.0.1", "::1"}
+    for base in _liuguang_slidex_bases():
+        host = (urlparse(base).hostname or "").strip()
+        if not host:
+            continue
+        allowed.add(host)
+        try:
+            for _fam, _type, _proto, _canon, sockaddr in socket.getaddrinfo(host, None):
+                ip_part = str(sockaddr[0]).split("%", 1)[0]
+                if ip_part:
+                    allowed.add(ip_part)
+        except OSError:
+            pass
+    return allowed
+
+
+async def _liuguang_start_slidex_relay() -> "asyncio.AbstractServer":
+    """mesh 侧按需 19224 → 本地 CDP 的受限 TCP 转发，solve 结束后立即关闭。"""
+    local_host, local_port = _liuguang_local_cdp_host_port()
+    relay_ip = _liuguang_slidex_relay_ip()
+    allowed_ips = _liuguang_allowed_peer_ips()
 
     async def _pipe(r, w):
         try:
@@ -11418,23 +11541,41 @@ async def _liuguang_ensure_slidex_relay():
                 pass
 
     async def _handle(reader, writer):
-        try:
-            up_r, up_w = await asyncio.open_connection("127.0.0.1", 9222)
-        except Exception:
-            writer.close()
+        peer = writer.get_extra_info("peername")
+        peer_ip = str(peer[0]).split("%", 1)[0] if peer else ""
+        if peer_ip not in allowed_ips:
+            try:
+                writer.close()
+            except Exception:
+                pass
             return
-        await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer))
+        try:
+            up_r, up_w = await asyncio.open_connection(local_host, local_port)
+        except Exception:
+            try:
+                writer.close()
+            except Exception:
+                pass
+            return
+        try:
+            await asyncio.gather(_pipe(reader, up_w), _pipe(up_r, writer))
+        finally:
+            for w in (writer, up_w):
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
-    _liuguang_slidex_relay_server = await asyncio.start_server(
-        _handle, _LIUGUANG_SLIDEX_MESH_IP, _LIUGUANG_SLIDEX_RELAY_PORT
-    )
+    return await asyncio.start_server(_handle, relay_ip, _LIUGUANG_SLIDEX_RELAY_PORT)
 
 
 def _liuguang_slidex_cdp_ws() -> str:
     """GET /json/version 取 browser ws 端点,host 改写成 mesh 侧转发地址."""
     import urllib.request as _urlreq
 
-    req = _urlreq.Request("http://127.0.0.1:9222/json/version")
+    local_host, local_port = _liuguang_local_cdp_host_port()
+    relay_ip = _liuguang_slidex_relay_ip()
+    req = _urlreq.Request(f"{CDP_HTTP.rstrip('/')}/json/version")
     op = _urlreq.build_opener(_urlreq.ProxyHandler({}))
     with op.open(req, timeout=5) as r:
         info = json.loads(r.read())
@@ -11442,8 +11583,8 @@ def _liuguang_slidex_cdp_ws() -> str:
     if not ws:
         raise RuntimeError("no webSocketDebuggerUrl from CDP")
     return ws.replace(
-        f"127.0.0.1:9222",
-        f"{_LIUGUANG_SLIDEX_MESH_IP}:{_LIUGUANG_SLIDEX_RELAY_PORT}",
+        f"{local_host}:{local_port}",
+        f"{relay_ip}:{_LIUGUANG_SLIDEX_RELAY_PORT}",
         1,
     )
 
@@ -11541,10 +11682,11 @@ async def _liuguang_slidex_remote_solve(page) -> bool:
     """
     if not _liuguang_slidex_key():
         return False
+    relay_server = None
     try:
         # 先取 ws(轻量 /json/version)再绑转发端口:ws 失败不留端口残留
         ws = _liuguang_slidex_cdp_ws()
-        await _liuguang_ensure_slidex_relay()
+        relay_server = await _liuguang_start_slidex_relay()
     except Exception as e:
         print(f"  liuguang slidex: cdp endpoint unavailable: {e}", flush=True)
         return False
@@ -11552,25 +11694,33 @@ async def _liuguang_slidex_remote_solve(page) -> bool:
     # 正则/多值)。滑块 UI 只在新域铺(liuguang.ai 401 时 fallback 换域后才走
     # 兜底),所以匹配串用新域;旧域页面根本走不到滑块分支。
     payload = {"type": "slider_cdp", "cdpEndpoint": ws, "attachUrlMatch": "llmlux.com"}
-    for base in _liuguang_slidex_bases():
-        try:
-            resp = await asyncio.wait_for(
-                asyncio.to_thread(
-                    _liuguang_slidex_http_json,
-                    f"{base}/v1/solve", payload, _LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S,
-                ),
-                timeout=_LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S + 10,
-            )
-            ok = resp.get("code") == 0
-            print(f"  liuguang slidex: {base} -> code={resp.get('code')} ok={ok}", flush=True)
-            if ok:
-                return True
-            # 业务失败(滑块未找到/求解失败):同一页面备端点不会更好,终止
-            break
-        except Exception as e:
-            # 传输异常/429 busy:试备端点
-            print(f"  liuguang slidex: {base} error: {e}", flush=True)
-    return False
+    try:
+        for base in _liuguang_slidex_bases():
+            try:
+                resp = await asyncio.wait_for(
+                    asyncio.to_thread(
+                        _liuguang_slidex_http_json,
+                        f"{base}/v1/solve", payload, _LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S,
+                    ),
+                    timeout=_LIUGUANG_SLIDEX_SOLVE_TIMEOUT_S + 10,
+                )
+                ok = resp.get("code") == 0
+                print(f"  liuguang slidex: {base} -> code={resp.get('code')} ok={ok}", flush=True)
+                if ok:
+                    return True
+                # 业务失败(滑块未找到/求解失败):同一页面备端点不会更好,终止
+                break
+            except Exception as e:
+                # 传输异常/429 busy:试备端点
+                print(f"  liuguang slidex: {base} error: {e}", flush=True)
+        return False
+    finally:
+        if relay_server is not None:
+            try:
+                relay_server.close()
+                await asyncio.wait_for(relay_server.wait_closed(), timeout=3.0)
+            except Exception:
+                pass
 
 
 async def _liuguang_api(page, path: str, method: str = "GET", payload=None) -> dict:
@@ -15405,7 +15555,7 @@ async def try_signin_api(page, adapter: SiteAdapter) -> str:
     # edge/proxy style) additionally require a "New-Api-User: <uid>" identity
     # header whose value lives in localStorage under `uid` — pull it when the
     # adapter opts in.
-    uid_hdr = ""
+    headers: dict[str, str] = {"Content-Type": "application/json"}
     if getattr(adapter, "signin_api_uid_header", False):
         try:
             uid_val = await page.evaluate("() => localStorage.getItem('uid') || ''")
@@ -15425,22 +15575,21 @@ async def try_signin_api(page, adapter: SiteAdapter) -> str:
             except Exception:
                 uid_val = ""
         if uid_val:
-            uid_hdr = ", 'New-Api-User': " + json.dumps(uid_val)
-    js = f"""async () => {{
-        const r = await fetch({api!r}, {{ method: 'POST',
-            headers: {{ 'Content-Type': 'application/json'{uid_hdr} }}, body: '{{}}' }});
+            headers["New-Api-User"] = str(uid_val)
+    js = """async (cfg) => {
+        const r = await fetch(cfg.api, { method: 'POST', headers: cfg.headers, body: '{}' });
         let body = '';
-        try {{ body = await r.json(); }}
-        catch (e) {{ try {{ body = await r.text(); }} catch (e2) {{}} }}
-        const txt = typeof body === 'string' ? body : JSON.stringify(body || {{}});
+        try { body = await r.json(); }
+        catch (e) { try { body = await r.text(); } catch (e2) {} }
+        const txt = typeof body === 'string' ? body : JSON.stringify(body || {});
         const hasSuccessField = body && typeof body.success === 'boolean';
         const ok = hasSuccessField
             ? body.success === true
             : (body && (body.code === 0 || body.code === 200 || body.status === "success")) === true;
-        return {{ status: r.status, text: txt, success: ok }};
-    }}"""
+        return { status: r.status, text: txt, success: ok };
+    }"""
     try:
-        res = await page.evaluate(js)
+        res = await page.evaluate(js, {"api": api, "headers": headers})
     except Exception as e:
         print(f"  ! signin api {api} evaluate failed: {e}", flush=True)
         return "FAIL"
@@ -17650,9 +17799,16 @@ def persist_task_file(path: str, content: str) -> None:
     """Atomic write (tmp + replace) for iCloud/Obsidian safety."""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_text(content, encoding="utf-8")
-    tmp.replace(target)
+    tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    try:
+        tmp.write_text(content, encoding="utf-8")
+        tmp.replace(target)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
 
 
 def load_task_file(path: str) -> str:
@@ -18303,9 +18459,16 @@ def write_last_run_status(
         if update_business_run:
             targets.append(LAST_RUN_STATUS)
         for target in targets:
-            tmp = target.with_name(target.name + ".tmp")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
-            tmp.replace(target)
+            tmp = target.with_name(f".{target.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+            try:
+                tmp.write_text(json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8")
+                tmp.replace(target)
+            finally:
+                if tmp.exists():
+                    try:
+                        tmp.unlink()
+                    except OSError:
+                        pass
     except Exception as e:
         print(f"  ! last-run status write failed: {e}", flush=True)
 
@@ -18907,6 +19070,10 @@ async def run(argv: list[str] | None = None) -> int:
     try:
         await asyncio.wait_for(holder.__aenter__(), timeout=startup_timeout)
     except Exception as e:
+        try:
+            await holder.stop()
+        except Exception:
+            pass
         print(f"CDP startup failed ({CDP_HTTP}): {e}")
         reason = f"cdp_startup:{e}"[:120]
         store.finish_run(run_id, 2, reason)
@@ -19050,7 +19217,10 @@ async def run(argv: list[str] | None = None) -> int:
                             f"  ! keep pending [{name}]: {result.reason or 'window_not_open'}",
                             flush=True,
                         )
-                        store.set_task_result(today_str, name, "pending", only_if_not_done=True)
+                        try:
+                            store.set_task_result(today_str, name, "pending", only_if_not_done=True)
+                        except Exception as db_err:
+                            print(f"  ! set_task_result pending failed [{name}]: {db_err}", flush=True)
                         append_checkin_log(result, today_str)
                         try:
                             store.add_run_item(run_id, result)
@@ -19141,7 +19311,10 @@ async def run(argv: list[str] | None = None) -> int:
                             result.projection_status = "failed"
                             result.projection_reason = f"task_projection_unavailable:{task_file_path}"
                             print(f"  ! Obsidian projection unavailable; continuing [{name}]", flush=True)
-                        store.set_task_result(today_str, name, "failed", result.reason or "fail")
+                        try:
+                            store.set_task_result(today_str, name, "failed", result.reason or "fail")
+                        except Exception as db_err:
+                            print(f"  ! set_task_result failed write failed [{name}]: {db_err}", flush=True)
                     append_checkin_log(result, today_str)
                     # Audit row must not escape and overwrite a committed business
                     # result. add_run_item failure is logged, never fatal here.
@@ -19183,10 +19356,13 @@ async def run(argv: list[str] | None = None) -> int:
                     # Crash path guard: never overwrite a committed "done".
                     # If the business result already persisted success before
                     # the exception, keep it; only mark failed if not yet done.
-                    store.set_task_result(
-                        today_str, name, "failed", result.reason,
-                        only_if_not_done=True,
-                    )
+                    try:
+                        store.set_task_result(
+                            today_str, name, "failed", result.reason,
+                            only_if_not_done=True,
+                        )
+                    except Exception as db_err:
+                        print(f"  ! set_task_result crash failed [{name}]: {db_err}", flush=True)
                     try:
                         store.add_run_item(run_id, result)
                     except Exception as audit_err:
@@ -19260,10 +19436,19 @@ async def run(argv: list[str] | None = None) -> int:
                             or store.get_config("ai_auto_retry_enabled", "true")
                         ).lower() in ("true", "1", "yes", "on")
                         if auto_retry_enabled and ai_report.auto_retry_targets:
+                            max_retry_raw = (
+                                os.environ.get("CHECKIN_AI_AUTO_RETRY_MAX")
+                                or store.get_config("ai_auto_retry_max", "3")
+                            )
+                            try:
+                                max_targets = max(0, int(max_retry_raw))
+                            except (TypeError, ValueError):
+                                max_targets = 3
                             scheduled = RemediationEngine.schedule_retries(
                                 ai_report.auto_retry_targets,
                                 today_str,
                                 store,
+                                max_targets=max_targets,
                             )
                             for r_site in scheduled:
                                 remediation_records.append({

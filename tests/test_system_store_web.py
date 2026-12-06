@@ -2368,6 +2368,7 @@ class LocalModeDispatchEndpointTests(unittest.TestCase):
 
     def setUp(self):
         self._backup = os.environ.pop("DAILY_CHECKIN_DISPATCH_MODE", None)
+        self._pw_backup = os.environ.pop("DAILY_CHECKIN_WEB_PASSWORD", None)
         self.td = TemporaryDirectory()
         self.store = SystemStore(Path(self.td.name) / "system.db")
         self.app = CheckinWebApp(self.store, FakeCredentials())
@@ -2386,6 +2387,8 @@ class LocalModeDispatchEndpointTests(unittest.TestCase):
         self.td.cleanup()
         if self._backup is not None:
             os.environ["DAILY_CHECKIN_DISPATCH_MODE"] = self._backup
+        if self._pw_backup is not None:
+            os.environ["DAILY_CHECKIN_WEB_PASSWORD"] = self._pw_backup
 
     def test_local_mode_has_no_dispatch_store(self):
         self.assertIsNone(self.app.dispatch)
@@ -2641,6 +2644,8 @@ class DispatchRemoteWebTests(unittest.TestCase):
         self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
 
     def tearDown(self):
+        if self.app.delivery is not None:
+            self.app.delivery.stop()
         self.conn.close()
         self.server.shutdown()
         self.server.server_close()

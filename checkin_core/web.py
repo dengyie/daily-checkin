@@ -1,6 +1,7 @@
 """Local-only control plane and web API for daily-checkin."""
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -9,6 +10,7 @@ import queue
 import re
 import secrets
 import signal
+import socket
 import sqlite3
 import subprocess
 import sys
@@ -22,7 +24,13 @@ from urllib.parse import parse_qs, unquote, urlparse
 
 from checkin_core.keychain import CredentialStore, make_ref, credential_store_from_env
 from checkin_core.notify import _send_telegram_raw
-from checkin_core.store import SystemStore, store_from_env, obsidian_daily_task_path, read_only_tasks
+from checkin_core.store import (
+    SystemStore,
+    store_from_env,
+    obsidian_daily_task_path,
+    read_only_tasks,
+    read_only_balance_history,
+)
 from checkin_core.dispatch import (
     DeliveryWorker,
     DispatchStore,
@@ -405,6 +413,85 @@ class JobExecutor:
 
 
 
+class _AuthRateLimiter:
+    """Thread-safe per-IP sliding-window brute-force limiter for web auth."""
+
+    def __init__(self, window_s: float = 60.0):
+        self.window_s = window_s
+        self._lock = threading.Lock()
+        self._failures: dict[str, list[float]] = {}
+
+    @staticmethod
+    def max_attempts() -> int:
+        raw = os.environ.get("DAILY_CHECKIN_AUTH_RATE_LIMIT", "15").strip()
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            return 15
+
+    def is_limited(self, ip: str) -> bool:
+        limit = self.max_attempts()
+        if limit <= 0:
+            return False
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            stamps = [t for t in self._failures.get(ip, []) if t >= cutoff]
+            if stamps:
+                self._failures[ip] = stamps
+            else:
+                self._failures.pop(ip, None)
+            return len(stamps) >= limit
+
+    def record_failure(self, ip: str) -> None:
+        if self.max_attempts() <= 0:
+            return
+        now = time.monotonic()
+        cutoff = now - self.window_s
+        with self._lock:
+            stamps = [t for t in self._failures.get(ip, []) if t >= cutoff]
+            stamps.append(now)
+            self._failures[ip] = stamps
+
+    def reset(self, ip: str) -> None:
+        with self._lock:
+            self._failures.pop(ip, None)
+
+
+def _validate_ai_test_url(base_url: str, *, stored_url: str = "") -> None:
+    """Validate `/api/ai/test` target URL against SSRF & unsafe schemes/ports."""
+    parsed = urlparse(base_url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError("AI Base URL 必须为合法的 http/https 地址")
+    host = parsed.hostname.strip().lower()
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    if port in (9222, 9777, 19777, 19778):
+        raise ValueError("禁止访问受保护的本地调试/调度端口")
+
+    allow_local = os.environ.get("DAILY_CHECKIN_ALLOW_LOCAL_AI_TEST", "").strip() == "1"
+    is_stored = bool(stored_url and base_url.rstrip("/") == stored_url.rstrip("/"))
+    if host in ("localhost", "::1") or host.endswith(".localhost"):
+        if not (allow_local or is_stored):
+            raise ValueError("禁止探测本地回环地址")
+        return
+
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return  # Let downstream urllib report DNS/network failure cleanly
+
+    for _fam, _type, _proto, _canon, sockaddr in infos:
+        ip_str = sockaddr[0].split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(ip_str)
+        except ValueError:
+            continue
+        if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
+            raise ValueError(f"禁止访问受限/元数据地址 ({ip})")
+        if ip.is_loopback and not (allow_local or is_stored):
+            raise ValueError("禁止探测本地回环地址")
+
+
 class CheckinWebApp:
     def __init__(
         self,
@@ -419,6 +506,7 @@ class CheckinWebApp:
         self.credentials = credentials or credential_store_from_env()
         self.csrf_path = self.store.path.parent / CSRF_FILENAME
         self.csrf = load_or_create_csrf(self.csrf_path)
+        self._auth_limiter = _AuthRateLimiter()
         # Dispatch mode: the cloud panel ("remote") only enqueues durable jobs
         # and pushes them to executor-node agents; it never spawns a local
         # runner (there is no CDP browser on the panel host). Local mode keeps
@@ -468,7 +556,7 @@ class CheckinWebApp:
 
         def _read_sites_sqlite(path: Path, ro: bool) -> set[str]:
             if ro:
-                uri = f"file:{path}?mode=ro&immutable=1"
+                uri = f"{path.resolve().as_uri()}?mode=ro&immutable=1"
                 db = sqlite3.connect(uri, uri=True, timeout=5)
             else:
                 db = sqlite3.connect(path, timeout=5)
@@ -560,6 +648,8 @@ class CheckinWebApp:
 
             def read_json(self):
                 length = int(self.headers.get("Content-Length") or 0)
+                if length < 0:
+                    raise ValueError("invalid Content-Length")
                 if length > 1_000_000:
                     raise ValueError("request too large")
                 ct = self.headers.get("Content-Type", "")
@@ -570,22 +660,66 @@ class CheckinWebApp:
             def check_csrf(self) -> bool:
                 return secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), app.csrf)
 
+            def _client_ip(self) -> str:
+                fwd = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
+                return fwd or (self.client_address[0] if self.client_address else "unknown")
+
+            def _auth_attempt_present(self) -> bool:
+                return bool(
+                    (self.headers.get("X-DailyCheckin-Password") or "").strip()
+                    or (self.headers.get("Authorization") or "").strip()
+                )
+
             def check_auth(self) -> bool:
                 if not getattr(app, "require_auth", True) or os.environ.get("DAILY_CHECKIN_NO_AUTH") == "1":
                     return True
+                client_ip = self._client_ip()
+                if app._auth_limiter.is_limited(client_ip):
+                    return False
                 # Password gate (X-DailyCheckin-Password) takes precedence.
                 pwd = web_password()
                 req_pwd = (self.headers.get("X-DailyCheckin-Password") or "").strip()
                 if pwd is not None and _constant_eq(req_pwd, pwd):
+                    app._auth_limiter.reset(client_ip)
                     return True
                 if pwd is not None:
+                    if self._auth_attempt_present():
+                        app._auth_limiter.record_failure(client_ip)
                     return False
                 # Legacy/token fallback: Authorization: Bearer <web.token>
                 header = self.headers.get("Authorization", "")
                 scheme, _, token = header.partition(" ")
                 if scheme.lower() != "bearer" or not token:
+                    if self._auth_attempt_present():
+                        app._auth_limiter.record_failure(client_ip)
                     return False
-                return _constant_eq(token.strip(), app.auth_token)
+                if _constant_eq(token.strip(), app.auth_token):
+                    app._auth_limiter.reset(client_ip)
+                    return True
+                app._auth_limiter.record_failure(client_ip)
+                return False
+
+            def _send_auth_rejected(self) -> None:
+                if app._auth_limiter.is_limited(self._client_ip()):
+                    self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                    raw = json.dumps({"error": "too many failed auth attempts"}, ensure_ascii=False).encode()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("Retry-After", "60")
+                    include_cors_headers(self)
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    if self.command != "HEAD":
+                        self.wfile.write(raw)
+                    return
+                if self.command == "HEAD":
+                    self.send_response(HTTPStatus.UNAUTHORIZED)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    include_cors_headers(self)
+                    self.end_headers()
+                    return
+                self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
 
             def check_node_token(self) -> str | None:
                 """Authenticate an executor-node callback via X-Node-Token.
@@ -717,11 +851,7 @@ class CheckinWebApp:
                     return
                 path = urlparse(self.path).path
                 if path.startswith("/api/") and not self.check_auth():
-                    self.send_response(HTTPStatus.UNAUTHORIZED)
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Cache-Control", "no-store")
-                    include_cors_headers(self)
-                    self.end_headers()
+                    self._send_auth_rejected()
                     return
                 if path == "/api/state":
                     self.send_response(HTTPStatus.OK)
@@ -738,7 +868,7 @@ class CheckinWebApp:
                     return
                 path = urlparse(self.path).path
                 if path.startswith("/api/") and not self.check_auth():
-                    self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
+                    self._send_auth_rejected()
                     return
                 if path == "/api/state":
                     day = datetime.now().strftime("%Y-%m-%d")
@@ -762,9 +892,31 @@ class CheckinWebApp:
                         # owner (the site_nodes pin), otherwise the same
                         # enabled site renders twice (hiyo/relayfor were
                         # enabled on both mac and win on 2026-11-09).
-                        data["tasks"] = _dedupe_tasks_by_owner(
+                        deduped = _dedupe_tasks_by_owner(
                             rows, app.dispatch.site_node_map()
                         )
+                        overrides = app.dispatch.get_panel_overrides(day)
+                        if overrides:
+                            merged_tasks = []
+                            for t in deduped:
+                                ov = overrides.get(str(t.get("name") or ""))
+                                if ov:
+                                    ov_ts = str(ov.get("updated_at") or "")
+                                    row_ts = str(t.get("updated_at") or "")
+                                    if ov.get("action") == "delete_site":
+                                        continue
+                                    if ov_ts >= row_ts:
+                                        t = dict(t)
+                                        if ov.get("action") == "mark_done":
+                                            t["status"] = "done"
+                                            t["last_reason"] = "manual_confirmed"
+                                        elif ov.get("action") == "revert":
+                                            t["status"] = "pending"
+                                            t["last_reason"] = "manual_reverted"
+                                        t["updated_at"] = ov_ts
+                                merged_tasks.append(t)
+                            deduped = merged_tasks
+                        data["tasks"] = deduped
                         data["dispatch"] = {
                             "mode": "remote",
                             "default_node": default_node,
@@ -802,6 +954,11 @@ class CheckinWebApp:
                         except (ValueError, TypeError):
                             limit = 30
                     history = app.store.get_site_balance_history(site_name, limit=limit)
+                    if not history and app.dispatch_mode == "remote":
+                        for replica_path in node_replicas().values():
+                            history = read_only_balance_history(replica_path, site_name, limit=limit)
+                            if history:
+                                break
                     self.send_json({"ok": True, "site": site_name, "history": history})
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
@@ -836,7 +993,7 @@ class CheckinWebApp:
                     return
                 if not self.check_auth():
                     print(f"web [rejected:auth] {self.path}", flush=True)
-                    self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
+                    self._send_auth_rejected()
                     return
                 if not self.check_csrf():
                     print(f"web [rejected:csrf] {self.path}", flush=True)
@@ -946,23 +1103,52 @@ class CheckinWebApp:
                         day = str(body.get("day") or datetime.now().strftime("%Y-%m-%d")).strip()
                         if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day):
                             raise ValueError(f"invalid day format (expected YYYY-MM-DD): {day}")
-                        # 2026-11-29: user-confirmed manual completion is authoritative
-                        # on the panel itself — the click applies synchronously (the
-                        # old RPC round-trip stranded jobs on an unreachable node:
-                        # 16 queued / zero delivered, 2026-11-29). The owning
-                        # executor's DB is reconciled by a background propagation job
-                        # so the next full-DB sync cannot resurrect the row as pending.
-                        res = app.store.complete_task_manually(day, name, project_obsidian=False)
-                        res["propagated"] = True
                         if app.dispatch_mode == "remote":
+                            node = (
+                                app.dispatch.node_for_site_with_evidence(name)
+                                or app.dispatch.default_node()
+                            )
+                            default_node = app.dispatch.default_node()
+                            with app.store.connect() as db:
+                                has_local = db.execute(
+                                    "SELECT 1 FROM sites WHERE name=?", (name,)
+                                ).fetchone() is not None
+                            if node == default_node or has_local:
+                                res = app.store.complete_task_manually(day, name, project_obsidian=False)
+                                self._checkpoint_replica_wal()
+                                if node != default_node:
+                                    app.dispatch.set_panel_override(
+                                        name, day, node, str(res.get("action") or "mark_done")
+                                    )
+                            else:
+                                # Non-default node (e.g. win): never insert ghost rows
+                                # into the primary (mac) replica. Read current state from
+                                # panel_overrides / node replica and persist in panel_overrides.
+                                ov = app.dispatch.get_panel_overrides(day).get(name)
+                                current_status = ""
+                                if ov and ov.get("action") in ("mark_done", "revert"):
+                                    current_status = "done" if ov["action"] == "mark_done" else "pending"
+                                else:
+                                    rpath = node_replicas().get(node)
+                                    if rpath:
+                                        for row in read_only_tasks(rpath, day):
+                                            if row.get("name") == name:
+                                                current_status = str(row.get("status") or "")
+                                                break
+                                already_done = current_status in ("done", "OK", "ALREADY")
+                                next_action = "revert" if already_done else "mark_done"
+                                next_status = "pending" if already_done else "done"
+                                app.dispatch.set_panel_override(name, day, node, next_action)
+                                res = {
+                                    "ok": True,
+                                    "site": name,
+                                    "day": day,
+                                    "status": next_status,
+                                    "action": next_action,
+                                    "obsidian_projected": False,
+                                }
+                            res["propagated"] = True
                             try:
-                                # D1 (2026-11-30): evidence-first routing — a site
-                                # only another node's replica runs must not fall to
-                                # the default node (ghost-row class bug).
-                                node = (
-                                    app.dispatch.node_for_site_with_evidence(name)
-                                    or app.dispatch.default_node()
-                                )
                                 job_id = app.dispatch.enqueue(
                                     "manual",
                                     payload={
@@ -971,18 +1157,15 @@ class CheckinWebApp:
                                     },
                                     node=node,
                                 )
-                                # 2026-11-30 F2: an older queued propagation job
-                                # for the same (site, day) can never win — this
-                                # new job carries the user's latest decision.
                                 app.dispatch.supersede_stale_propagation_jobs(job_id)
+                                app._wake_delivery()
                             except Exception:
-                                # 2026-11-30 F1: never swallow silently — the
-                                # panel row is authoritative, but without a
-                                # propagation job the next full-DB sync can
-                                # resurrect the old state. Surface it so the
-                                # frontend can warn the operator.
                                 res["propagated"] = False
                                 logging.exception("manual completion propagation enqueue failed for %s", name)
+                            self.send_json(res)
+                            return
+                        res = app.store.complete_task_manually(day, name, project_obsidian=False)
+                        res["propagated"] = True
                         self.send_json(res)
                         return
                     if path == "/api/sync/obsidian":
@@ -1077,17 +1260,10 @@ class CheckinWebApp:
                         name = _clean_site_name(body.get("name"))
                         if not name:
                             raise ValueError("name required")
-                        # Default idempotent: a double-click while the replica
-                        # echo lags must not surface "site not found" as a
-                        # failure — the site was already deleted (job #189
-                        # incident, 2026-11-15).
                         ignore_missing = bool(body.get("ignore_missing", True))
-                        # 2026-11-29: deletion applies synchronously on the panel
-                        # (same contract as manual completion): user confirmation
-                        # is authoritative, the executor-node cascade + keychain
-                        # cleanup run via a background propagation job so the
-                        # next full-DB sync cannot resurrect the site.
                         res = app.store.delete_site(name, ignore_missing=ignore_missing)
+                        if app.dispatch_mode == "remote":
+                            self._checkpoint_replica_wal()
                         res["propagated"] = True
                         cred_refs = res.get("credential_refs") or ([res.get("credential_ref")] if res.get("credential_ref") else [])
                         for c_ref in cred_refs:
@@ -1098,22 +1274,20 @@ class CheckinWebApp:
                                     logging.warning("failed to delete keychain ref %s for site %s: %s", c_ref, name, exc)
                         if app.dispatch_mode == "remote":
                             try:
-                                # D1: evidence-first routing (same as manual
-                                # completion above).
                                 node = (
                                     app.dispatch.node_for_site_with_evidence(name)
                                     or app.dispatch.default_node()
                                 )
+                                if node != app.dispatch.default_node():
+                                    app.dispatch.set_panel_override(name, "", node, "delete_site")
                                 job_id = app.dispatch.enqueue(
                                     "delete_site",
                                     payload={"site": name, "ignore_missing": ignore_missing},
                                     node=node,
                                 )
                                 app.dispatch.supersede_stale_propagation_jobs(job_id)
+                                app._wake_delivery()
                             except Exception:
-                                # F1: same contract as manual completion — a
-                                # swallowed enqueue failure would let the next
-                                # sync resurrect the deleted site.
                                 res["propagated"] = False
                                 logging.exception("site deletion propagation enqueue failed for %s", name)
                         res["ok"] = True
@@ -1200,18 +1374,18 @@ class CheckinWebApp:
                         key_key = "ai_inspector_fallback_api_key" if is_fallback else "ai_inspector_api_key"
                         model_key = "ai_inspector_fallback_model" if is_fallback else "ai_inspector_model"
 
-                        base_url = str(
-                            body.get("base_url")
-                            or body.get(url_key)
-                            or app.store.get_config(url_key)
-                            or ""
-                        ).strip().rstrip("/")
-                        api_key = str(
-                            body.get("api_key")
-                            or body.get(key_key)
-                            or app.store.get_config(key_key)
-                            or ""
-                        ).strip()
+                        stored_url = str(app.store.get_config(url_key) or "").strip().rstrip("/")
+                        req_base_url = str(body.get("base_url") or body.get(url_key) or "").strip().rstrip("/")
+                        base_url = (req_base_url or stored_url).strip().rstrip("/")
+                        req_api_key = str(body.get("api_key") or body.get(key_key) or "").strip()
+                        if req_base_url and stored_url and req_base_url != stored_url and not req_api_key:
+                            raise ValueError(f"[{channel_name}] 更换自定义 Base URL 时必须显式提供 API Key")
+                        if req_base_url and not stored_url and not req_api_key:
+                            raise ValueError(f"[{channel_name}] 自定义 Base URL 测试必须提供 API Key")
+                        api_key = (
+                            req_api_key
+                            or str(app.store.get_config(key_key) or "").strip()
+                        )
                         model = str(
                             body.get("model")
                             or body.get(model_key)
@@ -1222,8 +1396,9 @@ class CheckinWebApp:
                             raise ValueError(f"[{channel_name}] API Base URL 不能为空")
                         if not api_key:
                             raise ValueError(f"[{channel_name}] API Key 不能为空")
+                        _validate_ai_test_url(base_url, stored_url=stored_url)
 
-                        import time, urllib.request, urllib.error
+                        import urllib.request, urllib.error
                         from checkin_core.ai_inspector import create_ssl_context
                         test_url = f"{base_url}/chat/completions"
                         test_payload = {

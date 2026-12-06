@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Sequence
+from urllib.parse import urlparse
 
 from checkin_core.ai_inspector_models import InspectionReport
 
@@ -30,7 +32,7 @@ class RemediationEngine:
         safe_targets: list[str] = []
         for raw_site in targets:
             site = str(raw_site).strip()
-            if not site:
+            if not site or "," in site or any(ord(ch) < 32 for ch in site):
                 continue
             if len(safe_targets) >= max_targets:
                 break
@@ -77,6 +79,19 @@ class RemediationEngine:
         return suppressed
 
     @classmethod
+    def _resolve_cdp_arg(cls) -> str:
+        cdp_http = os.environ.get("CDP_HTTP", "").strip()
+        if cdp_http:
+            parsed = urlparse(cdp_http)
+            if parsed.port:
+                return str(parsed.port)
+            return cdp_http
+        cdp_port = os.environ.get("CDP_PORT", "").strip()
+        if cdp_port.isdigit():
+            return cdp_port
+        return "9222"
+
+    @classmethod
     def schedule_retries(
         cls,
         retry_sites: Sequence[str],
@@ -84,13 +99,60 @@ class RemediationEngine:
         store: Any,
         delay_seconds: float = DEFAULT_DELAY_SECONDS,
         runner_path: Path | None = None,
+        max_targets: int | None = None,
     ) -> list[str]:
         """Schedule isolated background retry subprocess after backoff delay."""
-        filtered_targets = cls.filter_safe_retry_targets(retry_sites, today_str, store)
+        if max_targets is None:
+            raw_cap = None
+            if hasattr(store, "get_config"):
+                try:
+                    raw_cap = store.get_config("ai_auto_retry_max", str(cls.DEFAULT_MAX_RETRIES))
+                except Exception:
+                    raw_cap = None
+            try:
+                max_targets = max(1, min(int(raw_cap or cls.DEFAULT_MAX_RETRIES), 10))
+            except (TypeError, ValueError):
+                max_targets = cls.DEFAULT_MAX_RETRIES
+
+        filtered_targets = cls.filter_safe_retry_targets(
+            retry_sites, today_str, store, max_targets=max_targets
+        )
         if not filtered_targets:
             return []
 
-        # Record retry count immediately to avoid race condition
+        if runner_path is None:
+            runner_path = Path(__file__).resolve().parent.parent / "stealth_checkin_runner.py"
+
+        cdp_arg = cls._resolve_cdp_arg()
+        # Spawn detached OS process to outlive exiting batch process and run after lock release
+        code_str = (
+            f"import time, subprocess, sys; "
+            f"time.sleep({float(delay_seconds)}); "
+            f"sys.exit(subprocess.run(["
+            f"sys.executable, {repr(str(runner_path))}, '--cdp', {repr(cdp_arg)}, '--only', {repr(','.join(filtered_targets))}"
+            f"]).returncode)"
+        )
+        cmd = [sys.executable, "-c", code_str]
+        popen_kwargs: dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if sys.platform == "win32":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                | getattr(subprocess, "DETACHED_PROCESS", 0)
+            )
+            popen_kwargs["start_new_session"] = True
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            subprocess.Popen(cmd, **popen_kwargs)
+        except Exception as exc:
+            logger.warning("RemediationEngine: failed to spawn detached retry subprocess: %s", exc)
+            return []
+
+        # Record retry count only after spawn succeeds so failed spawns don't burn budget.
         for s in filtered_targets:
             if hasattr(store, "increment_today_retry_count"):
                 try:
@@ -98,33 +160,11 @@ class RemediationEngine:
                 except Exception:
                     pass
 
-        if runner_path is None:
-            runner_path = Path(__file__).resolve().parent.parent / "stealth_checkin_runner.py"
-
-        # Spawn detached OS process to outlive exiting batch process and run after lock release
-        code_str = (
-            f"import time, subprocess, sys; "
-            f"time.sleep({float(delay_seconds)}); "
-            f"sys.exit(subprocess.run(["
-            f"sys.executable, {repr(str(runner_path))}, '--cdp', '9222', '--allow-headless', '--only', {repr(','.join(filtered_targets))}"
-            f"]).returncode)"
+        logger.info(
+            "RemediationEngine: detached retry subprocess scheduled for %s (delay=%.1fs)",
+            filtered_targets,
+            delay_seconds,
         )
-        cmd = [sys.executable, "-c", code_str]
-        try:
-            subprocess.Popen(
-                cmd,
-                start_new_session=True,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-            )
-            logger.info(
-                "RemediationEngine: detached retry subprocess scheduled for %s (delay=%.1fs)",
-                filtered_targets,
-                delay_seconds,
-            )
-        except Exception as exc:
-            logger.warning("RemediationEngine: failed to spawn detached retry subprocess: %s", exc)
-
         return filtered_targets
 
     @classmethod

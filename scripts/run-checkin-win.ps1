@@ -1,4 +1,4 @@
-# Run daily checkin on Windows 9222 CDP
+﻿# Run daily checkin on Windows 9222 CDP
 param(
     [string]$Only = "",
     [switch]$DryRun
@@ -14,6 +14,7 @@ $env:DAILY_CHECKIN_TASKS_DIR = "E:\project\daily-checkin\data\tasks"
 $env:DAILY_CHECKIN_CREDENTIALS_FILE = "E:\project\daily-checkin\data\credentials.json"
 $env:DAILY_CHECKIN_ACCOUNTS_FILE = "E:\project\daily-checkin\data\accounts.md"
 $env:DAILY_CHECKIN_CREDENTIAL_BACKEND = "file"
+$env:DAILY_CHECKIN_LOG_DIR = "E:\project\daily-checkin\data\logs"
 # 2026-11-27: 晨批 CDP 冷连接瞬态(run81 exit=2, 3x25s 全超时, 实测冷连需 15s)
 $env:CONNECT_TIMEOUT_S = "45.0"
 $env:CONNECT_RETRIES = "4"
@@ -23,7 +24,7 @@ $PythonExe = "E:\code\conda\python.exe"
 
 Set-Location "E:\project\daily-checkin"
 
-$argsList = @("stealth_checkin_runner.py", "--cdp", "9222")
+$argsList = @("stealth_checkin_runner.py", "--source", "cron", "--cdp", "9222")
 if ($Only) {
     $argsList += @("--only", $Only)
 }
@@ -53,7 +54,7 @@ if ($rc -eq 1) {
         # probe exits 0 only when >=1 tagged row exists (prints count on stdout)
         Write-Host "batch had FAILures; scheduling --retry-auto-fail second pass in 120s..." -ForegroundColor Yellow
         Start-Sleep -Seconds 120
-        $argsList = @("stealth_checkin_runner.py", "--cdp", "9222", "--retry-auto-fail")
+        $argsList = @("stealth_checkin_runner.py", "--source", "cron", "--cdp", "9222", "--retry-auto-fail")
         & $PythonExe @argsList
         $retryRc = $LASTEXITCODE
         Write-Host "second pass exit=$retryRc"

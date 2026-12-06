@@ -117,18 +117,22 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+_LOG_LOCK = threading.Lock()
+
+
 def _log(msg: str) -> None:
     line = f"[dispatch-agent {time.strftime('%Y-%m-%dT%H:%M:%S')}] {msg}"
-    print(line, flush=True)
-    # Optional durable log: the Windows resident agent has no console, and
-    # PowerShell transcripts cannot capture native exe stdout reliably (PS 5.1).
-    log_file = os.environ.get(AGENT_LOG_FILE_ENV, "").strip()
-    if log_file:
-        try:
-            with open(log_file, "a", encoding="utf-8") as fh:
-                fh.write(line + "\n")
-        except OSError:
-            pass
+    with _LOG_LOCK:
+        print(line, flush=True)
+        # Optional durable log: the Windows resident agent has no console, and
+        # PowerShell transcripts cannot capture native exe stdout reliably (PS 5.1).
+        log_file = os.environ.get(AGENT_LOG_FILE_ENV, "").strip()
+        if log_file:
+            try:
+                with open(log_file, "a", encoding="utf-8") as fh:
+                    fh.write(line + "\n")
+            except OSError:
+                pass
 
 
 def _constant_eq(a: str | None, b: str | None) -> bool:
@@ -179,7 +183,9 @@ def runner_lock_probe() -> bool:
         return True  # cannot even probe; let the runner decide
     try:
         if msvcrt is not None:  # Windows
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+            fh.seek(0)
             msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
             return True
         if fcntl is not None:  # POSIX
@@ -328,8 +334,10 @@ class DispatchAgent:
         self._stop = threading.Event()
         # Job completion and the day-rollover heartbeat both trigger a DB
         # sync. It is best-effort and posts to one fixed remote temp path,
-        # so overlapping copies must be skipped rather than raced.
+        # so overlapping copies are coalesced via _sync_dirty rather than dropped.
         self._sync_lock = threading.Lock()
+        self._sync_dirty = False
+        self._sync_dirty_lock = threading.Lock()
         self._tunnel_procs: list[subprocess.Popen] = []
         self._tunnel_procs_lock = threading.Lock()
         self._lock_handle = None
@@ -374,10 +382,23 @@ class DispatchAgent:
                 self.wfile.write(raw)
 
             def _read_json(self) -> dict:
-                length = int(self.headers.get("Content-Length") or 0)
+                raw_len = self.headers.get("Content-Length") or "0"
+                try:
+                    length = int(raw_len)
+                except (TypeError, ValueError):
+                    raise ValueError("invalid content-length") from None
+                if length < 0:
+                    raise ValueError("invalid content-length")
                 if length > 100_000:
                     raise ValueError("request too large")
-                return json.loads(self.rfile.read(length) or b"{}")
+                raw = self.rfile.read(length) if length > 0 else b"{}"
+                try:
+                    parsed = json.loads(raw or b"{}")
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise ValueError(f"invalid json: {exc}") from None
+                if not isinstance(parsed, dict):
+                    raise ValueError("json body must be an object")
+                return parsed
 
             def do_GET(self):
                 if self.path.rstrip("/") == "/health":
@@ -412,6 +433,12 @@ class DispatchAgent:
                         {"error": f"kind must be one of {list(_VALID_KINDS)}"},
                         HTTPStatus.BAD_REQUEST,
                     )
+                    return
+                if "sites" in body and body["sites"] is not None and not isinstance(body["sites"], list):
+                    self._send_json({"error": "sites must be a list"}, HTTPStatus.BAD_REQUEST)
+                    return
+                if "payload" in body and body["payload"] is not None and not isinstance(body["payload"], dict):
+                    self._send_json({"error": "payload must be an object"}, HTTPStatus.BAD_REQUEST)
                     return
                 job_id = body.get("job_id")
                 try:
@@ -496,10 +523,17 @@ class DispatchAgent:
         POSIX uses the process group the runner was spawned into.
         """
         if sys.platform == "win32" and msvcrt is not None:
-            subprocess.run(
-                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
-            )
+            try:
+                subprocess.run(
+                    ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False,
+                    timeout=15, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (subprocess.TimeoutExpired, OSError):
+                try:
+                    process.kill()
+                except Exception:
+                    pass
             return
         if fcntl is not None and hasattr(os, "killpg"):
             try:
@@ -586,7 +620,9 @@ class DispatchAgent:
                 2,
                 f"runner_timeout: process tree terminated after {int(self.job_timeout_s)}s {message}"[:_MAX_MESSAGE_LEN],
             )
-        status = "done" if (proc.returncode or 0) == 0 else "failed"
+        if proc.returncode is None:
+            return "failed", 2, f"runner exited without returncode {message}"[:_MAX_MESSAGE_LEN]
+        status = "done" if proc.returncode == 0 else "failed"
         return status, proc.returncode, message
 
     def _run_manual(self, body: dict) -> tuple[str, int, str]:
@@ -825,10 +861,12 @@ class DispatchAgent:
     def _sync_db(self) -> None:
         # Per-node replica sync to the panel; platform twin scripts keep the
         # same atomic scp+mv contract (Windows: sync-db-to-panel.ps1).
-        # Best-effort by contract: a skipped/concurrent sync is fine (the
-        # panel just shows the previous snapshot until the next trigger).
+        # Concurrent triggers set _sync_dirty so at least one fresh snapshot
+        # runs after an in-flight sync finishes without overlapping transfers.
         if not self._sync_lock.acquire(blocking=False):
-            _log("panel DB sync already in flight; skipping duplicate trigger")
+            with self._sync_dirty_lock:
+                self._sync_dirty = True
+            _log("panel DB sync already in flight; coalescing trigger")
             return
         try:
             if sys.platform == "win32":
@@ -839,13 +877,19 @@ class DispatchAgent:
                 if not script.is_file():
                     return
                 cmd = ["/bin/zsh", str(script)]
-            try:
-                self._run_sync_command(cmd, timeout_s=120)
-                _log("panel DB sync ok")
-            except _SyncTimeout as exc:
-                _log(f"panel DB sync timeout: {exc}")
-            except Exception as exc:
-                _log(f"panel DB sync error: {type(exc).__name__}: {exc}")
+            while True:
+                with self._sync_dirty_lock:
+                    self._sync_dirty = False
+                try:
+                    self._run_sync_command(cmd, timeout_s=120)
+                    _log("panel DB sync ok")
+                except _SyncTimeout as exc:
+                    _log(f"panel DB sync timeout: {exc}")
+                except Exception as exc:
+                    _log(f"panel DB sync error: {type(exc).__name__}: {exc}")
+                with self._sync_dirty_lock:
+                    if not self._sync_dirty:
+                        break
         finally:
             self._sync_lock.release()
 
@@ -876,7 +920,10 @@ class DispatchAgent:
         deadline = time.monotonic() + timeout_s
         while True:
             try:
-                proc.communicate(timeout=15)
+                stdout, stderr = proc.communicate(timeout=15)
+                if proc.returncode != 0:
+                    tail = ((stderr or "") + " " + (stdout or "")).strip()[-300:]
+                    raise RuntimeError(f"sync exited with {proc.returncode}: {tail}")
                 return
             except subprocess.TimeoutExpired:
                 if proc.poll() is not None:
@@ -886,21 +933,23 @@ class DispatchAgent:
                     try:
                         proc.communicate(timeout=10)
                     except subprocess.TimeoutExpired:
-                        raise _SyncTimeout("process tree reaped; pipes not drainable") from None
-                    return
+                        pass
+                    raise _SyncTimeout("process tree reaped; pipes stayed open after exit") from None
                 if time.monotonic() >= deadline:
                     self._terminate_process_tree(proc)
                     try:
                         proc.communicate(timeout=10)
                     except subprocess.TimeoutExpired:
-                        raise _SyncTimeout(f"process tree terminated after {int(timeout_s)}s") from None
-                    return
+                        pass
+                    raise _SyncTimeout(f"process tree terminated after {int(timeout_s)}s") from None
 
     # ------------------------------------------------------------- heartbeat
 
     def _heartbeat_loop(self) -> None:
         last_materialized_day = ""
-        while not self._stop.wait(self.heartbeat_s):
+        delay = 0.0
+        while not self._stop.wait(delay):
+            delay = self.heartbeat_s
             try:
                 self._post_json("/api/dispatch/heartbeat", {"node": self.bind}, timeout_s=10.0)
             except Exception:
@@ -1032,7 +1081,9 @@ class DispatchAgent:
 
         def _term(_sig, _frame):
             self._stop.set()
-            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            srv = getattr(self, "server", None)
+            if srv is not None:
+                threading.Thread(target=srv.shutdown, daemon=True).start()
 
         signal.signal(signal.SIGTERM, _term)
         signal.signal(signal.SIGINT, _term)

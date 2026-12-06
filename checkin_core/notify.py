@@ -1,18 +1,21 @@
 """Daily check-in notification: TG daily summary via @tg_bot_handle."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import re
 import ssl
 import urllib.request
+from typing import Any
 
 TELEGRAM_API = "https://api.telegram.org/bot{token}/sendMessage"
 MAX_TG_TEXT_LEN = 4000
 
 # AutoNexus Agent 告警委派配置（面板宿主 2026-11-26 起 = tencent-lh mesh .1；pxed .31 已报废销毁）
-AUTONEXUS_ALERT_URL = os.environ.get("AUTONEXUS_ALERT_URL", "http://10.144.144.1:9230/api/v1/alerts/ingest")
-AUTONEXUS_ALERT_TOKEN = os.environ.get("AUTONEXUS_ALERT_TOKEN") or os.environ.get("FLEET_AUTH_TOKEN") or ""
-AUTONEXUS_AGENT_ENABLED = os.environ.get("AUTONEXUS_AGENT_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+AUTONEXUS_ALERT_URL = "http://10.144.144.1:9230/api/v1/alerts/ingest"
+AUTONEXUS_ALERT_TOKEN = ""
+AUTONEXUS_AGENT_ENABLED = True
 
 
 def _get_ssl_context() -> ssl.SSLContext | None:
@@ -54,7 +57,8 @@ def _send_telegram_raw(token: str, chat_id: str, text: str) -> bool:
             data = json.loads(resp.read().decode("utf-8"))
             return data.get("ok") is True
     except Exception as exc:
-        print(f"  notify: TG send failed: {exc}", flush=True)
+        safe_exc = re.sub(r"bot[^/\s]+", "bot[REDACTED]", str(exc))
+        print(f"  notify: TG send failed: {safe_exc}", flush=True)
         return False
 
 
@@ -120,7 +124,12 @@ def delegate_failures_to_agent(
     """
     token = os.environ.get("AUTONEXUS_ALERT_TOKEN") or os.environ.get("FLEET_AUTH_TOKEN") or AUTONEXUS_ALERT_TOKEN
     url = os.environ.get("AUTONEXUS_ALERT_URL") or AUTONEXUS_ALERT_URL
-    enabled = os.environ.get("AUTONEXUS_AGENT_ENABLED", "true").lower() in ("1", "true", "yes", "on")
+    enabled_raw = os.environ.get("AUTONEXUS_AGENT_ENABLED")
+    enabled = (
+        enabled_raw.lower() in ("1", "true", "yes", "on")
+        if enabled_raw is not None
+        else bool(AUTONEXUS_AGENT_ENABLED)
+    )
     if not enabled or not token or not url:
         return False
 
@@ -154,13 +163,16 @@ def delegate_failures_to_agent(
             "auto_retry_targets": [str(x) for x in retry_val] if isinstance(retry_val, (list, tuple)) else [],
         }
 
+    sites_hash = hashlib.sha256(
+        ",".join(sorted(str(s) for s in failed_sites)).encode("utf-8")
+    ).hexdigest()[:12]
     payload_dict = {
         "source": "daily-checkin",
         "rule": "checkin_site_failed",
         "target": f"checkin:{target_sites[:80]}",
         "severity": "ERROR",
         "summary": summary[:200],
-        "dedup_key": f"daily-checkin:{today_str}:{len(fails)}",
+        "dedup_key": f"daily-checkin:{today_str}:{len(fails)}:{sites_hash}",
         "details": {
             "date": today_str,
             "failed_count": len(fails),
@@ -185,7 +197,7 @@ def delegate_failures_to_agent(
         with urllib.request.urlopen(req, timeout=15, context=ctx) as resp:
             if resp.status in (200, 201, 202):
                 data = json.loads(resp.read().decode("utf-8"))
-                if data.get("success") is not False:
+                if data.get("success") is True or data.get("ok") is True:
                     print(f"  🤖 签到异常已成功委派给 AutoNexus Agent 自动处置（已暂缓 TG 日报）", flush=True)
                     return True
             print(f"  ⚠️ 委派 AutoNexus Agent 响应异常 (HTTP {resp.status})", flush=True)
@@ -206,6 +218,14 @@ def notify_daily_summary(
     """Fire daily summary to TG. Gated: only on full batch (not --only/retry)."""
     if run_scope != "full":
         return False
+
+    fail_count = sum(1 for r in results if getattr(r, "status", None) == "FAIL")
+
+    # 失败异常优先委派 AutoNexus Agent（独立于 TG 配置开关），成功则暂缓直发 TG
+    if fail_count > 0:
+        if delegate_failures_to_agent(results, today_str, ai_report=ai_report):
+            return True
+        print("  ⚠️ 委派 AutoNexus Agent 失败或未配置，自动回退到 Telegram 直发日报告警。", flush=True)
 
     enabled_str = "true"
     token = ""
@@ -251,9 +271,7 @@ def notify_daily_summary(
         )
         return False
 
-    fail_count = sum(1 for r in results if getattr(r, "status", None) == "FAIL")
-
-    # 1. 成功通知静默判断：受 NOTIFY_ON_SUCCESS 约束（基本不报，拉活成功不报，缺省静默）
+    # 成功通知静默判断：受 NOTIFY_ON_SUCCESS 约束（基本不报，拉活成功不报，缺省静默）
     if fail_count == 0:
         notify_on_success_env = os.environ.get("NOTIFY_ON_SUCCESS", "false").lower() in ("1", "true", "yes", "on")
         if not notify_on_success_env:
@@ -262,13 +280,6 @@ def notify_daily_summary(
         if policy == "fail_only":
             print("  notify: TG notification skipped (policy=fail_only and 0 failures)", flush=True)
             return False
-
-    # 2. 失败异常：优先委派 AutoNexus Agent 自动处置（自愈、质检与重试）；成功接收后暂缓 TG，失败回退直发 TG
-    if fail_count > 0:
-        delegated = delegate_failures_to_agent(results, today_str, ai_report=ai_report)
-        if delegated:
-            return True
-        print("  ⚠️ 委派 AutoNexus Agent 失败或未配置，自动回退到 Telegram 直发日报告警。", flush=True)
 
     text = build_daily_summary_text(results, today_str, ai_report=ai_report)
     if not text:

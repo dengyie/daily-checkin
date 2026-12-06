@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import json
 import logging
-import sqlite3
+import math
 import os
+import secrets
+import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 
 def obsidian_vault_root() -> Path:
@@ -87,7 +89,8 @@ _TASKS_SQL = """SELECT s.id site_id,s.name,s.url,s.provider,s.enabled,s.credenti
                        COALESCE(s.balance_updated_at,'') balance_updated_at,
                        s.created_at site_created_at,
                        t.day,t.status,t.source,t.obsidian_path,t.last_reason,
-                       CASE WHEN t.last_reward_text<>'' THEN t.last_reward_text ELSE s.last_reward_text END task_reward_text,
+                       CASE WHEN t.last_reward_text<>'' THEN t.last_reward_text
+                            ELSE s.last_reward_text END task_reward_text,
                        t.updated_at
                        ,COALESCE(h.status,'active') site_health_status
                        ,COALESCE(h.failures,0) site_health_failures
@@ -97,22 +100,62 @@ _TASKS_SQL = """SELECT s.id site_id,s.name,s.url,s.provider,s.enabled,s.credenti
                 WHERE t.day=? AND s.enabled=1 ORDER BY s.id"""
 
 
+def _ro_sqlite_uri(path: Path) -> str:
+    return f"{path.resolve().as_uri()}?mode=ro&immutable=1"
+
+
 def read_only_tasks(db_path: str | Path, day: str) -> list[dict[str, Any]]:
     """Read a node replica's task rows without touching the file (no WAL/shm)."""
     path = Path(db_path)
     if not path.exists():
         return []
-    uri = f"file:{path}?mode=ro&immutable=1"
+    uri = _ro_sqlite_uri(path)
     db = sqlite3.connect(uri, uri=True, timeout=5)
     try:
         db.row_factory = sqlite3.Row
         rows = db.execute(_TASKS_SQL, (day,)).fetchall()
         return [dict(r) for r in rows]
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        logger.warning("read_only_tasks failed for %s: %s", path, exc)
         return []  # replica mid-replacement or unreadable: skip, stay empty
     finally:
         # sqlite3 的 `with` 只提交/回滚，从不 close。Windows 上一个未 close 的
         # ro 连接会让文件句柄滞留到 GC，副本/测试 teardown 即撞 WinError 32。
+        db.close()
+
+
+def read_only_balance_history(
+    db_path: str | Path, site_name: str, limit: int = 30
+) -> list[dict[str, Any]]:
+    """Read balance history for a site from a node replica without creating WAL/shm."""
+    path = Path(db_path)
+    if not path.exists():
+        return []
+    try:
+        safe_limit = max(1, min(int(limit), 100))
+    except (TypeError, ValueError):
+        safe_limit = 30
+    uri = _ro_sqlite_uri(path)
+    db = sqlite3.connect(uri, uri=True, timeout=5)
+    try:
+        db.row_factory = sqlite3.Row
+        site = db.execute("SELECT id FROM sites WHERE name=?", (site_name,)).fetchone()
+        if not site:
+            return []
+        rows = db.execute(
+            """SELECT id, site_id, day, amount, raw_text, currency, source,
+                      reward_amount, reward_text, created_at
+               FROM account_balances
+               WHERE site_id=?
+               ORDER BY day DESC, id DESC
+               LIMIT ?""",
+            (site[0], safe_limit),
+        ).fetchall()
+        return [dict(r) for r in rows]
+    except sqlite3.Error as exc:
+        logger.warning("read_only_balance_history failed for %s: %s", path, exc)
+        return []
+    finally:
         db.close()
 
 
@@ -127,32 +170,39 @@ class SystemStore:
             pass
 
     @contextmanager
-    def connect(self):
-        db = sqlite3.connect(self.path, timeout=10)
+    def connect(self, *, immediate: bool = False):
+        if immediate:
+            db = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+        else:
+            db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
+        db.execute("PRAGMA busy_timeout=10000")
         db.execute("PRAGMA foreign_keys=ON")
-        db.execute("PRAGMA journal_mode=WAL")
+        if immediate:
+            db.execute("BEGIN IMMEDIATE")
         committed = False
         try:
             yield db
-            db.commit()
+            if immediate:
+                db.execute("COMMIT")
+            else:
+                db.commit()
             committed = True
         finally:
             if not committed:
-                # Roll back any partial writes if the caller raised before the
-                # success commit. Without this, an exception after an INSERT
-                # would still be persisted by the commit above being skipped —
-                # but a raise inside `yield` bypasses commit() and leaves the
-                # transaction open; explicit rollback prevents partial writes
-                # (e.g. status set to "done") from leaking past a failed method.
                 try:
-                    db.rollback()
+                    if immediate:
+                        db.execute("ROLLBACK")
+                    else:
+                        db.rollback()
                 except Exception:
                     logger.warning("rollback failed", exc_info=True)
             db.close()
 
     def migrate(self) -> None:
         with self.connect() as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("PRAGMA synchronous=NORMAL")
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -271,7 +321,10 @@ class SystemStore:
                     reason TEXT NOT NULL DEFAULT 'user_delete'
                 );
                 CREATE INDEX IF NOT EXISTS idx_tasks_day_status ON daily_tasks(day,status);
+                CREATE INDEX IF NOT EXISTS idx_tasks_site ON daily_tasks(site_id);
                 CREATE INDEX IF NOT EXISTS idx_items_run ON run_items(run_id);
+                CREATE INDEX IF NOT EXISTS idx_items_site ON run_items(site_id);
+                CREATE INDEX IF NOT EXISTS idx_creds_site ON credentials(site_id);
                 CREATE INDEX IF NOT EXISTS idx_jobs_status ON jobs(status,id);
                 CREATE INDEX IF NOT EXISTS idx_ai_inspections_day ON ai_inspections(day);
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_balances_site_day ON account_balances(site_id,day);
@@ -324,11 +377,11 @@ class SystemStore:
                                reason TEXT NOT NULL DEFAULT 'user_delete'
                            )"""
                     )
-            db.execute(
-                "INSERT INTO meta(key,value) VALUES('schema_version',?) "
-                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-                (str(SCHEMA_VERSION),),
-            )
+                db.execute(
+                    "INSERT INTO meta(key,value) VALUES('schema_version',?) "
+                    "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                    (str(SCHEMA_VERSION),),
+                )
 
     @staticmethod
     def _migrate_column(db, table: str, col_name: str, col_def: str) -> None:
@@ -369,13 +422,15 @@ class SystemStore:
         INSERT left a stray committed site row).
         """
         now = self.now()
-        mode_clean = str(checkin_mode or "auto").strip().lower()
+        mode_clean = str(checkin_mode or "auto").strip().lower() or "auto"
+        tags_explicit_empty = False
         if mode_clean == "auto" and tags:
             tags = ",".join(
                 t.strip() for t in str(tags).split(",")
                 if t.strip() and t.strip().lower() != "manual"
             )
-        with self.connect() as db:
+            tags_explicit_empty = not tags
+        with self.connect(immediate=True) as db:
             db.execute("DELETE FROM deleted_sites WHERE name=?", (name,))
             db.execute(
                 """INSERT INTO sites(name,url,provider,checkin_mode,tags,created_at,updated_at)
@@ -384,9 +439,9 @@ class SystemStore:
                      url=CASE WHEN excluded.url<>'' THEN excluded.url ELSE sites.url END,
                      provider=CASE WHEN excluded.provider<>'' THEN excluded.provider ELSE sites.provider END,
                      checkin_mode=CASE WHEN excluded.checkin_mode<>'' THEN excluded.checkin_mode ELSE sites.checkin_mode END,
-                     tags=CASE WHEN excluded.tags<>'' THEN excluded.tags ELSE sites.tags END,
+                     tags=CASE WHEN ? THEN '' WHEN excluded.tags<>'' THEN excluded.tags ELSE sites.tags END,
                      updated_at=excluded.updated_at""",
-                (name, url, provider, checkin_mode, tags, now, now),
+                (name, url, provider, mode_clean, tags, now, now, 1 if tags_explicit_empty else 0),
             )
             site_id = int(db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()[0])
             db.execute(
@@ -486,7 +541,8 @@ class SystemStore:
                            COALESCE(s.balance_updated_at,'') balance_updated_at,
                            s.created_at site_created_at,
                            t.day,t.status,t.source,t.obsidian_path,t.last_reason,
-                           CASE WHEN t.last_reward_text<>'' THEN t.last_reward_text ELSE s.last_reward_text END task_reward_text,
+                           CASE WHEN t.last_reward_text<>'' THEN t.last_reward_text
+                                ELSE s.last_reward_text END task_reward_text,
                            t.updated_at
                            ,COALESCE(h.status,'active') site_health_status
                            ,COALESCE(h.failures,0) site_health_failures
@@ -536,7 +592,7 @@ class SystemStore:
             "dead_url", "blocked", "business_ineligible", "feature_unavailable",
         }
         now = self.now()
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             site = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
             if not site:
                 return
@@ -643,16 +699,15 @@ class SystemStore:
             return int(row["value"]) if row else 0
 
     def increment_today_retry_count(self, site_name: str, day: str) -> int:
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             key = f"ai_retry:{day}:{site_name}"
-            row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
-            new_val = (int(row["value"]) + 1) if row else 1
             db.execute(
-                "INSERT INTO meta(key, value) VALUES(?, ?) "
-                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                (key, str(new_val)),
+                """INSERT INTO meta(key, value) VALUES(?, '1')
+                   ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(meta.value AS INTEGER) + 1 AS TEXT)""",
+                (key,),
             )
-            return new_val
+            row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            return int(row["value"]) if row else 1
 
     def suppress_site(self, name: str, reason: str = "ai:suppressed") -> None:
         now = self.now()
@@ -705,6 +760,8 @@ class SystemStore:
         amount = raw.get("amount")
         try:
             amount = float(amount) if amount is not None else None
+            if amount is not None and not math.isfinite(amount):
+                amount = None
         except (TypeError, ValueError):
             amount = None
         raw_text = str(raw.get("raw_text") or "").strip()
@@ -713,11 +770,15 @@ class SystemStore:
         reward_amount = raw.get("reward_amount")
         try:
             reward_amount = float(reward_amount) if reward_amount is not None else None
+            if reward_amount is not None and not math.isfinite(reward_amount):
+                reward_amount = None
         except (TypeError, ValueError):
             reward_amount = None
         reward_text = str(raw.get("reward_text") or "").strip()
+        if amount is None and not raw_text and reward_amount is None and not reward_text:
+            return
         now = self.now()
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             site = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
             if not site:
                 return
@@ -908,7 +969,7 @@ class SystemStore:
         now = self.now()
         updates["updated_at"] = now
 
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             # 当切换为 auto 时，在统一事务内清除传入或现存的 'manual' 标签，杜绝幻读/脏写
             if updates.get("checkin_mode") == "auto":
                 if "tags" in updates:
@@ -967,7 +1028,7 @@ class SystemStore:
             raise ValueError("site name required")
 
         now = self.now()
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             site = db.execute(
                 "SELECT id, name, credential_ref FROM sites WHERE name=?",
                 (clean_name,),
@@ -1072,13 +1133,28 @@ class SystemStore:
             re.IGNORECASE,
         )
 
+        tasks_dir_raw = os.environ.get("DAILY_CHECKIN_TASKS_DIR", "").strip()
+        tasks_dir = Path(tasks_dir_raw).resolve() if tasks_dir_raw else None
+        db_dir = self.path.parent.resolve()
+        has_env_vault = bool(os.environ.get("OBSIDIAN_VAULT_ROOT", "").strip())
+
         modified = False
         for p in paths_to_check:
             try:
                 if not p.is_file():
                     continue
-                is_candidate = candidate_paths and any(p == Path(cp).resolve() for cp in candidate_paths)
-                if not is_candidate and not p.is_relative_to(vault_root) and p != vault_default:
+                allowed = (
+                    p.is_relative_to(vault_root)
+                    or p == vault_default
+                    or (tasks_dir is not None and p.is_relative_to(tasks_dir))
+                    or (
+                        not has_env_vault
+                        and p.is_relative_to(db_dir)
+                        and bool(re.fullmatch(r"\d{4}-\d{2}-\d{2}\s+每日任务\.md", p.name))
+                    )
+                )
+                if not allowed or p.suffix.lower() != ".md":
+                    logger.warning("obsidian_path outside vault root ignored on delete: %s", p)
                     continue
 
                 lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
@@ -1092,9 +1168,16 @@ class SystemStore:
                     new_lines.append(line)
 
                 if file_changed:
-                    tmp = p.with_name(p.name + ".tmp")
-                    tmp.write_text("".join(new_lines), encoding="utf-8")
-                    tmp.replace(p)
+                    tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                    try:
+                        tmp.write_text("".join(new_lines), encoding="utf-8")
+                        tmp.replace(p)
+                    finally:
+                        if tmp.exists():
+                            try:
+                                tmp.unlink()
+                            except OSError:
+                                pass
                     logger.info("projected site deletion to obsidian: %s (removed %s)", p, name)
                     modified = True
             except Exception as e:
@@ -1151,9 +1234,16 @@ class SystemStore:
                                 r"\1",
                                 new_text,
                             )
-                            tmp = p.with_name(p.name + ".tmp")
-                            tmp.write_text(new_text, encoding="utf-8")
-                            tmp.replace(p)
+                            tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                            try:
+                                tmp.write_text(new_text, encoding="utf-8")
+                                tmp.replace(p)
+                            finally:
+                                if tmp.exists():
+                                    try:
+                                        tmp.unlink()
+                                    except OSError:
+                                        pass
                             logger.info("projected manual done to obsidian: %s", p)
                             projected = True
                             break
@@ -1162,74 +1252,98 @@ class SystemStore:
         return projected
 
     def complete_task_manually(self, day: str, name: str, *, project_obsidian: bool = True) -> dict[str, Any]:
-        """Toggle a site task's manual status for the given day.
-        If the task is already completed it reverts to pending (un-do), otherwise marks it done,
-        updates health, records a run item, and syncs obsidian if the file exists.
-        project_obsidian=False is for the panel-side echo replay: the panel host
-        has no vault, and its write is re-synced from the node's authoritative
-        projection anyway."""
+        """Toggle a site task's manual status for the given day atomically."""
         import re
         if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day):
             raise ValueError(f"invalid day format for manual completion: {day}")
         now = self.now()
-        # Toggle: an already-completed task is reverted back to pending (未打卡).
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             cur = db.execute(
                 "SELECT dt.status FROM daily_tasks dt "
                 "JOIN sites s ON s.id=dt.site_id WHERE dt.day=? AND s.name=?",
                 (day, name),
             ).fetchone()
             already_done = bool(cur and cur["status"] in ("done", "OK", "ALREADY"))
-        if already_done:
-            return self.revert_task_manually(day, name, project_obsidian=project_obsidian)
-        with self.connect() as db:
-            site = db.execute("SELECT id, url, provider FROM sites WHERE name=?", (name,)).fetchone()
-            if not site:
-                # Upsert fallback site record for manual or sync-discovered tasks
-                db.execute(
-                    """INSERT INTO sites(name,url,provider,checkin_mode,tags,enabled,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    (name, "", "manual", "manual", "manual", 1, now, now),
-                )
+            if already_done:
+                res = self._revert_task_manually_in_tx(db, day, name, now)
+            else:
                 site = db.execute("SELECT id, url, provider FROM sites WHERE name=?", (name,)).fetchone()
-            if not site:
-                raise ValueError(f"site not found: {name}")
-            site_id = int(site["id"])
-            provider = str(site["provider"] or "manual")
+                if not site:
+                    db.execute("DELETE FROM deleted_sites WHERE name=?", (name,))
+                    db.execute(
+                        """INSERT INTO sites(name,url,provider,checkin_mode,tags,enabled,created_at,updated_at)
+                           VALUES(?,?,?,?,?,?,?,?)""",
+                        (name, "", "manual", "manual", "manual", 1, now, now),
+                    )
+                    site = db.execute("SELECT id, url, provider FROM sites WHERE name=?", (name,)).fetchone()
+                if not site:
+                    raise ValueError(f"site not found: {name}")
+                site_id = int(site["id"])
+                provider = str(site["provider"] or "manual")
 
-            db.execute(
-                """INSERT INTO daily_tasks(day,site_id,status,source,obsidian_name,last_reason,updated_at)
-                   VALUES(?,?,'done','manual',?,'manual_confirmed',?)
-                   ON CONFLICT(day,site_id) DO UPDATE SET
-                     status='done', source='manual', last_reason='manual_confirmed', updated_at=excluded.updated_at""",
-                (day, site_id, name, now),
-            )
-            db.execute(
-                """INSERT INTO site_health(site_id,status,failures,last_reason,updated_at) VALUES(?,'active',0,'',?)
-                   ON CONFLICT(site_id) DO UPDATE SET status='active',failures=0,last_reason='',updated_at=excluded.updated_at""",
-                (site_id, now),
-            )
-            cur = db.execute(
-                "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,0,'manual_done','{}')",
-                (day, "manual", now, now),
-            )
-            run_id = int(cur.lastrowid)
-            evidence = {
-                "action": {"name": "manual_checkin", "status": "OK"},
-                "confirmation": {"type": "manual_confirmation", "user_verified": True},
-                "attribution": "manual_user_action",
-                "business_status": "done",
-                "business_reason": "manual_confirmed",
-            }
-            db.execute(
-                """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,latency_ms,evidence_json,created_at)
-                   VALUES(?,?,?,'OK','manual','manual_confirmed',?,0,?,?)""",
-                (run_id, site_id, name, provider, json.dumps(evidence, ensure_ascii=False), now),
-            )
+                db.execute(
+                    """INSERT INTO daily_tasks(day,site_id,status,source,obsidian_name,last_reason,updated_at)
+                       VALUES(?,?,'done','manual',?,'manual_confirmed',?)
+                       ON CONFLICT(day,site_id) DO UPDATE SET
+                         status='done', source='manual', last_reason='manual_confirmed', updated_at=excluded.updated_at""",
+                    (day, site_id, name, now),
+                )
+                db.execute(
+                    """INSERT INTO site_health(site_id,status,failures,last_reason,updated_at) VALUES(?,'active',0,'',?)
+                       ON CONFLICT(site_id) DO UPDATE SET status='active',failures=0,last_reason='',updated_at=excluded.updated_at""",
+                    (site_id, now),
+                )
+                cur_run = db.execute(
+                    "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,0,'manual_done','{}')",
+                    (day, "manual", now, now),
+                )
+                run_id = int(cur_run.lastrowid)
+                evidence = {
+                    "action": {"name": "manual_checkin", "status": "OK"},
+                    "confirmation": {"type": "manual_confirmation", "user_verified": True},
+                    "attribution": "manual_user_action",
+                    "business_status": "done",
+                    "business_reason": "manual_confirmed",
+                }
+                db.execute(
+                    """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,latency_ms,evidence_json,created_at)
+                       VALUES(?,?,?,'OK','manual','manual_confirmed',?,0,?,?)""",
+                    (run_id, site_id, name, provider, json.dumps(evidence, ensure_ascii=False), now),
+                )
+                res = {"ok": True, "site": name, "day": day, "status": "done", "action": "mark_done"}
 
-        projected = self._project_obsidian_manual_done(day, name) if project_obsidian else False
-        return {"ok": True, "site": name, "day": day, "status": "done", "action": "mark_done", "obsidian_projected": projected}
+        if res["action"] == "revert":
+            res["obsidian_projected"] = self._project_obsidian_manual_revert(day, name) if project_obsidian else False
+        else:
+            res["obsidian_projected"] = self._project_obsidian_manual_done(day, name) if project_obsidian else False
+        return res
 
+    @staticmethod
+    def _revert_task_manually_in_tx(db, day: str, name: str, now: str) -> dict[str, Any]:
+        site = db.execute("SELECT id, url, provider FROM sites WHERE name=?", (name,)).fetchone()
+        if not site:
+            raise ValueError(f"site not found: {name}")
+        site_id = int(site["id"])
+        provider = str(site["provider"] or "manual")
+
+        db.execute(
+            """INSERT INTO daily_tasks(day,site_id,status,source,obsidian_name,last_reason,updated_at)
+               VALUES(?,?,'pending','manual',?,'manual_reverted',?)
+               ON CONFLICT(day,site_id) DO UPDATE SET
+                 status='pending', source='manual', last_reason='manual_reverted', updated_at=excluded.updated_at""",
+            (day, site_id, name, now),
+        )
+        cur = db.execute(
+            "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,0,'manual_reverted','{}')",
+            (day, "manual", now, now),
+        )
+        run_id = int(cur.lastrowid)
+        db.execute(
+            """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,latency_ms,evidence_json,created_at)
+               VALUES(?,?,?,'PENDING','manual','manual_reverted',?,0,'{}',?)""",
+            (run_id, site_id, name, provider, now),
+        )
+        return {"ok": True, "site": name, "day": day, "status": "pending", "action": "revert"}
 
     def revert_task_manually(self, day: str, name: str, *, project_obsidian: bool = True) -> dict[str, Any]:
         """Revert a manually completed site task back to pending for the given day, and sync obsidian if file exists."""
@@ -1237,33 +1351,10 @@ class SystemStore:
         if not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day):
             raise ValueError(f"invalid day format (expected YYYY-MM-DD): {day}")
         now = self.now()
-        with self.connect() as db:
-            site = db.execute("SELECT id, url, provider FROM sites WHERE name=?", (name,)).fetchone()
-            if not site:
-                raise ValueError(f"site not found: {name}")
-            site_id = int(site["id"])
-            provider = str(site["provider"] or "manual")
-
-            db.execute(
-                """INSERT INTO daily_tasks(day,site_id,status,source,obsidian_name,last_reason,updated_at)
-                   VALUES(?,?,'pending','manual',?,'manual_reverted',?)
-                   ON CONFLICT(day,site_id) DO UPDATE SET
-                     status='pending', source='manual', last_reason='manual_reverted', updated_at=excluded.updated_at""",
-                (day, site_id, name, now),
-            )
-            cur = db.execute(
-                "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,0,'manual_reverted','{}')",
-                (day, "manual", now, now),
-            )
-            run_id = int(cur.lastrowid)
-            db.execute(
-                """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,latency_ms,evidence_json,created_at)
-                   VALUES(?,?,?,'PENDING','manual','manual_reverted',?,0,'{}',?)""",
-                (run_id, site_id, name, provider, now),
-            )
-
-        projected = self._project_obsidian_manual_revert(day, name) if project_obsidian else False
-        return {"ok": True, "site": name, "day": day, "status": "pending", "action": "revert", "obsidian_projected": projected}
+        with self.connect(immediate=True) as db:
+            res = self._revert_task_manually_in_tx(db, day, name, now)
+        res["obsidian_projected"] = self._project_obsidian_manual_revert(day, name) if project_obsidian else False
+        return res
 
 
     def _project_obsidian_manual_revert(self, day: str, name: str) -> bool:
@@ -1309,9 +1400,16 @@ class SystemStore:
                     for pat in patterns:
                         new_text, n = re.subn(pat, r"\1[ ]\2", text, count=1)
                         if n:
-                            tmp = p.with_name(p.name + ".tmp")
-                            tmp.write_text(new_text, encoding="utf-8")
-                            tmp.replace(p)
+                            tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+                            try:
+                                tmp.write_text(new_text, encoding="utf-8")
+                                tmp.replace(p)
+                            finally:
+                                if tmp.exists():
+                                    try:
+                                        tmp.unlink()
+                                    except OSError:
+                                        pass
                             logger.info("projected manual revert to obsidian: %s", p)
                             projected = True
                             break
@@ -1355,7 +1453,9 @@ class SystemStore:
         over the incoming database."""
         db = sqlite3.connect(self.path, timeout=10)
         try:
-            db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            row = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if row and int(row[0] or 0) != 0:
+                logger.warning("wal_checkpoint(TRUNCATE) busy=%s log=%s checkpointed=%s", row[0], row[1], row[2])
         finally:
             db.close()
 
@@ -1379,16 +1479,9 @@ class SystemStore:
         }
 
 
-    def get_config(self, key: str, default: str | None = None) -> str | None:
-        """Get a configuration string value from system_config table or fallback."""
-        with self.connect() as db:
-            row = db.execute("SELECT value FROM system_config WHERE key=?", (key,)).fetchone()
-            if row is not None:
-                return str(row["value"])
-        if default is not None:
-            return default
-        # Environment fallback map
-        env_map = {
+    @staticmethod
+    def _env_config_fallbacks() -> dict[str, str]:
+        return {
             "schedule_cron_time": "08:10",
             "batch_timeout_s": os.environ.get("BATCH_TIMEOUT_S", "2400"),
             "site_timeout_s": os.environ.get("SITE_TIMEOUT_S", "60"),
@@ -1413,7 +1506,16 @@ class SystemStore:
             "ai_auto_retry_enabled": os.environ.get("CHECKIN_AI_AUTO_RETRY_ENABLED", "true"),
             "ai_auto_retry_max": os.environ.get("CHECKIN_AI_AUTO_RETRY_MAX", "3"),
         }
-        return env_map.get(key, DEFAULT_SYSTEM_CONFIGS.get(key, ""))
+
+    def get_config(self, key: str, default: str | None = None) -> str | None:
+        """Get a configuration string value from system_config table or fallback."""
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM system_config WHERE key=?", (key,)).fetchone()
+            if row is not None:
+                return str(row["value"])
+        if default is not None:
+            return default
+        return self._env_config_fallbacks().get(key, DEFAULT_SYSTEM_CONFIGS.get(key, ""))
 
     def get_ai_channels(self) -> list[Any]:
         """Return prioritized list of configured AI channels with fallback support."""
@@ -1460,12 +1562,10 @@ class SystemStore:
     def get_all_configs(self) -> dict[str, str]:
         """Return all merged system configs with defaults and environment fallbacks."""
         configs = dict(DEFAULT_SYSTEM_CONFIGS)
-        # Apply environment defaults
+        fallbacks = self._env_config_fallbacks()
         for k in configs:
-            val = self.get_config(k)
-            if val is not None:
-                configs[k] = val
-        # Apply DB stored overrides
+            if k in fallbacks and fallbacks[k] is not None:
+                configs[k] = fallbacks[k]
         with self.connect() as db:
             for r in db.execute("SELECT key, value FROM system_config").fetchall():
                 configs[r["key"]] = str(r["value"])

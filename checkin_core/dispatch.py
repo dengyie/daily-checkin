@@ -28,6 +28,7 @@ from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +76,39 @@ VALID_FINAL_STATUSES = ("done", "failed")
 # decision (2026-11-30 review F2).
 PROPAGATION_JOB_KINDS = frozenset({"manual", "delete_site"})
 _MAX_MESSAGE_LEN = 4000
+_SENSITIVE_PAYLOAD_KEYS = frozenset({
+    "secret",
+    "password",
+    "tg_bot_token",
+    "ai_inspector_api_key",
+    "ai_inspector_fallback_api_key",
+    "vision_api_key",
+    "ai_inspector_channels",
+})
+
+
+def _redact_payload(kind: str, payload: dict) -> dict:
+    """Return a copy of payload with sensitive credentials masked for API/storage."""
+    if not isinstance(payload, dict):
+        return {}
+    out = dict(payload)
+    for k in _SENSITIVE_PAYLOAD_KEYS:
+        if k in out and out[k]:
+            out[k] = "[REDACTED]"
+    if kind == "update_config" and isinstance(out.get("configs"), dict):
+        cfgs = dict(out["configs"])
+        for k in _SENSITIVE_PAYLOAD_KEYS:
+            if k in cfgs and cfgs[k]:
+                cfgs[k] = "[REDACTED]"
+        out["configs"] = cfgs
+    return out
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse HTTP redirects so X-Node-Token is never forwarded across hosts."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 
 def dispatch_mode() -> str:
@@ -145,11 +179,26 @@ class DispatchStore:
         # knows this (it reads each node's read-only replica); dispatch uses it
         # to keep naming-convention routing honest.
         self.node_sites_provider = node_sites_provider
-        try:
-            self.path.chmod(0o600)
-        except OSError:
-            pass
+        if not self.path.exists():
+            try:
+                fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
+                os.close(fd)
+            except OSError:
+                pass
         self._migrate()
+        self._enforce_private_perms()
+
+    def _enforce_private_perms(self) -> None:
+        for p in (
+            self.path,
+            Path(f"{self.path}-wal"),
+            Path(f"{self.path}-shm"),
+        ):
+            if p.exists():
+                try:
+                    p.chmod(0o600)
+                except OSError:
+                    pass
 
     @contextmanager
     def connect(self):
@@ -189,7 +238,9 @@ class DispatchStore:
                     started_at TEXT,
                     finished_at TEXT,
                     exit_code INTEGER,
-                    message TEXT NOT NULL DEFAULT ''
+                    message TEXT NOT NULL DEFAULT '',
+                    retry_round INTEGER NOT NULL DEFAULT 0,
+                    abandoned INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_dispatch_jobs_status
                     ON dispatch_jobs(status, id);
@@ -200,8 +251,28 @@ class DispatchStore:
                     node TEXT NOT NULL,
                     updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS panel_overrides(
+                    site TEXT NOT NULL,
+                    day TEXT NOT NULL,
+                    node TEXT NOT NULL,
+                    action TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    PRIMARY KEY(site, day)
+                );
                 """
             )
+            cols = {
+                r["name"]
+                for r in db.execute("PRAGMA table_info(dispatch_jobs)").fetchall()
+            }
+            if "retry_round" not in cols:
+                db.execute(
+                    "ALTER TABLE dispatch_jobs ADD COLUMN retry_round INTEGER NOT NULL DEFAULT 0"
+                )
+            if "abandoned" not in cols:
+                db.execute(
+                    "ALTER TABLE dispatch_jobs ADD COLUMN abandoned INTEGER NOT NULL DEFAULT 0"
+                )
 
     # ------------------------------------------------------------------ jobs
 
@@ -317,10 +388,11 @@ class DispatchStore:
             return superseded
 
     def superseded_before_delivery(self, job: dict) -> bool:
-        """Delivery-time gate: is a newer queued propagation job waiting?
+        """Delivery-time gate: is a newer propagation job queued/running/done?
 
         Closes the gap between enqueue-time superseding and the sweep: if a
-        newer same-target job is queued, this one is stale regardless of any
+        newer same-target job (including running/done, or a newer delete_site
+        over an older manual job) exists, this one is stale regardless of any
         backoff that delayed it. Idempotent — marks it failed in place.
         """
         key = self._propagation_key(job)
@@ -329,18 +401,27 @@ class DispatchStore:
         kind, site, day = key
         with self.connect() as db:
             rows = db.execute(
-                """SELECT id, payload_json FROM dispatch_jobs
-                   WHERE kind=? AND status='queued' AND id>?
+                """SELECT id, kind, payload_json FROM dispatch_jobs
+                   WHERE kind IN ('manual','delete_site')
+                     AND status IN ('queued','running','done')
+                     AND id>?
                    ORDER BY id ASC""",
-                (kind, int(job["id"])),
+                (int(job["id"]),),
             ).fetchall()
             for newer in rows:
+                nkind = str(newer["kind"] or "")
+                if nkind != kind and not (kind == "manual" and nkind == "delete_site"):
+                    continue
                 payload = {}
                 try:
                     payload = json.loads(newer["payload_json"] or "{}")
                 except (TypeError, ValueError):
                     pass
-                if self._propagation_key({"kind": kind, "payload": payload}) == key:
+                nkey = self._propagation_key({"kind": nkind, "payload": payload})
+                if nkey is None:
+                    continue
+                matched = (nkey == key) or (kind == "manual" and nkind == "delete_site" and nkey[1] == site)
+                if matched:
                     db.execute(
                         """UPDATE dispatch_jobs SET status='failed', finished_at=?,
                                exit_code=2, message=?
@@ -402,7 +483,14 @@ class DispatchStore:
             rows = db.execute(
                 "SELECT * FROM dispatch_jobs ORDER BY id DESC LIMIT ?", (limit,)
             ).fetchall()
-            return [self._row_to_job(r) for r in rows]
+            out = []
+            for r in rows:
+                job = self._row_to_job(r)
+                redacted = _redact_payload(str(job.get("kind") or ""), job.get("payload") or {})
+                job["payload"] = redacted
+                job["payload_json"] = json.dumps(redacted, ensure_ascii=False)
+                out.append(job)
+            return out
 
     def mark_delivered(self, job_id: int) -> bool:
         """CAS queued -> running once the node agent accepted the push.
@@ -451,23 +539,25 @@ class DispatchStore:
         """
         now = _now()
         with self.connect() as db:
-            # Carry the retry round across every message rewrite: the hint
-            # reason changes on each failed push, but the round counter is
-            # what decides whether a delivery_failed job gets another budget
-            # after cooldown (2026-11-30 F4).
+            # Carry the retry round across every message rewrite: persist it in
+            # the dedicated `retry_round` column so mark_delivered() clearing
+            # `message=''` never resets the round counter into an infinite loop.
             row = db.execute(
-                "SELECT message FROM dispatch_jobs WHERE id=?", (int(job_id),)
+                "SELECT kind, payload_json, message, retry_round FROM dispatch_jobs WHERE id=?",
+                (int(job_id),),
             ).fetchone()
             prev_message = str(row["message"] or "") if row else ""
             match = re.search(r"\|retry=(\d+)$", prev_message)
-            retry_round = int(match.group(1)) if match else 0
+            parsed_round = int(match.group(1)) if match else 0
+            col_round = int(row["retry_round"] or 0) if row else 0
+            retry_round = max(col_round, parsed_round)
             suffix = f"|retry={retry_round}" if retry_round else ""
             hint = str(reason or "")[:max(1, _MAX_MESSAGE_LEN - len(suffix))] + suffix
             db.execute(
                 """UPDATE dispatch_jobs SET delivery_attempts=delivery_attempts+1,
-                       last_delivery_at=?, message=?
+                       last_delivery_at=?, message=?, retry_round=?
                    WHERE id=? AND status='queued'""",
-                (now, hint, int(job_id)),
+                (now, hint, retry_round, int(job_id)),
             )
             attempts_row = db.execute(
                 "SELECT delivery_attempts FROM dispatch_jobs WHERE id=?", (int(job_id),)
@@ -477,16 +567,38 @@ class DispatchStore:
                 # |retry=N (F4): reenqueue_cooled_propagation parses this
                 # round counter to grant another delivery budget after
                 # cooldown, or abandon the job once max_rounds is reached.
-                db.execute(
-                    """UPDATE dispatch_jobs SET status='failed', finished_at=?,
-                           exit_code=2, message=?
-                       WHERE id=? AND status='queued'""",
-                    (
-                        now,
-                        f"delivery_failed: 节点连续 {attempts} 次不可达（离线/休眠或网络中断），已放弃投递|retry={retry_round}",
-                        int(job_id),
-                    ),
-                )
+                scrubbed_json = None
+                if row and str(row["kind"] or "") in ("set_credential", "update_config"):
+                    try:
+                        p = json.loads(row["payload_json"] or "{}")
+                        scrubbed_json = json.dumps(_redact_payload(str(row["kind"]), p), ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        scrubbed_json = "{}"
+                if scrubbed_json is not None:
+                    db.execute(
+                        """UPDATE dispatch_jobs SET status='failed', finished_at=?,
+                               exit_code=2, message=?, retry_round=?, payload_json=?
+                           WHERE id=? AND status='queued'""",
+                        (
+                            now,
+                            f"delivery_failed: 节点连续 {attempts} 次不可达（离线/休眠或网络中断），已放弃投递|retry={retry_round}",
+                            retry_round,
+                            scrubbed_json,
+                            int(job_id),
+                        ),
+                    )
+                else:
+                    db.execute(
+                        """UPDATE dispatch_jobs SET status='failed', finished_at=?,
+                               exit_code=2, message=?, retry_round=?
+                           WHERE id=? AND status='queued'""",
+                        (
+                            now,
+                            f"delivery_failed: 节点连续 {attempts} 次不可达（离线/休眠或网络中断），已放弃投递|retry={retry_round}",
+                            retry_round,
+                            int(job_id),
+                        ),
+                    )
             return attempts
 
     def finish(self, job_id: int, node: str, status: str, exit_code: int | None = None,
@@ -515,6 +627,20 @@ class DispatchStore:
                     node,
                 ),
             )
+            if cur.rowcount > 0:
+                row = db.execute(
+                    "SELECT kind, payload_json FROM dispatch_jobs WHERE id=?", (int(job_id),)
+                ).fetchone()
+                if row and str(row["kind"] or "") in ("set_credential", "update_config"):
+                    try:
+                        p = json.loads(row["payload_json"] or "{}")
+                        scrubbed = json.dumps(_redact_payload(str(row["kind"]), p), ensure_ascii=False)
+                    except (TypeError, ValueError):
+                        scrubbed = "{}"
+                    db.execute(
+                        "UPDATE dispatch_jobs SET payload_json=? WHERE id=?",
+                        (scrubbed, int(job_id)),
+                    )
             return cur.rowcount > 0
 
     def reenqueue_cooled_propagation(self, cooldown_s: int = 900, max_rounds: int = 2) -> list[int]:
@@ -525,15 +651,16 @@ class DispatchStore:
         permanently forked: the job sat in ``failed`` with no retry path. This
         gives propagation jobs a bounded number of extra rounds, each starting
         after ``cooldown_s`` and with a fresh delivery budget. Superseded jobs
-        (message starts with ``superseded:``) are never retried — a newer click
-        already carries the authoritative decision.
+        (or any job already shadowed by a newer queued/running/done job) are
+        never retried — a newer click already carries the authoritative decision.
         """
         cutoff = (datetime.now() - timedelta(seconds=int(cooldown_s))).strftime("%Y-%m-%dT%H:%M:%S")
         requeued: list[int] = []
         with self.connect() as db:
             rows = db.execute(
-                """SELECT id, message FROM dispatch_jobs
+                """SELECT id, kind, payload_json, message, retry_round, abandoned FROM dispatch_jobs
                    WHERE status='failed' AND kind IN ('manual','delete_site')
+                     AND abandoned=0
                      AND finished_at IS NOT NULL AND finished_at < ?
                      AND message LIKE 'delivery_failed:%'
                      AND message NOT LIKE '%|abandoned'
@@ -541,26 +668,69 @@ class DispatchStore:
                 (cutoff,),
             ).fetchall()
             for row in rows:
+                job_id = int(row["id"])
+                kind = str(row["kind"] or "")
+                try:
+                    payload = json.loads(row["payload_json"] or "{}")
+                except (TypeError, ValueError):
+                    payload = {}
+                key = self._propagation_key({"kind": kind, "payload": payload})
+                if key is not None:
+                    _, site, day = key
+                    newer_rows = db.execute(
+                        """SELECT id, kind, payload_json FROM dispatch_jobs
+                           WHERE kind IN ('manual','delete_site')
+                             AND status IN ('queued','running','done')
+                             AND id>?
+                           ORDER BY id ASC""",
+                        (job_id,),
+                    ).fetchall()
+                    superseded_by_newer = None
+                    for nr in newer_rows:
+                        nkind = str(nr["kind"] or "")
+                        if nkind != kind and not (kind == "manual" and nkind == "delete_site"):
+                            continue
+                        try:
+                            np = json.loads(nr["payload_json"] or "{}")
+                        except (TypeError, ValueError):
+                            np = {}
+                        nkey = self._propagation_key({"kind": nkind, "payload": np})
+                        if nkey is not None and (
+                            nkey == key or (kind == "manual" and nkind == "delete_site" and nkey[1] == site)
+                        ):
+                            superseded_by_newer = int(nr["id"])
+                            break
+                    if superseded_by_newer is not None:
+                        db.execute(
+                            "UPDATE dispatch_jobs SET message=?, abandoned=1 WHERE id=? AND status='failed'",
+                            (
+                                f"superseded: newer propagation job #{superseded_by_newer} "
+                                f"carries the latest decision for {site}"
+                                + (f" ({day})" if day else ""),
+                                job_id,
+                            ),
+                        )
+                        continue
                 message = str(row["message"] or "")
                 match = re.search(r"\|retry=(\d+)$", message)
-                rounds = int(match.group(1)) if match else 0
+                parsed_round = int(match.group(1)) if match else 0
+                rounds = max(int(row["retry_round"] or 0), parsed_round)
                 if rounds >= int(max_rounds):
                     db.execute(
-                        "UPDATE dispatch_jobs SET message=? WHERE id=? AND status='failed'",
-                        (message + "|abandoned", int(row["id"])),
+                        "UPDATE dispatch_jobs SET message=?, abandoned=1, retry_round=? WHERE id=? AND status='failed'",
+                        (message + "|abandoned", rounds, job_id),
                     )
                     continue
+                next_round = rounds + 1
                 cur = db.execute(
                     """UPDATE dispatch_jobs SET status='queued', delivery_attempts=0,
                            last_delivery_at=NULL, started_at=NULL, finished_at=NULL,
-                           exit_code=NULL, message=?
+                           exit_code=NULL, retry_round=?, message=?
                        WHERE id=? AND status='failed'""",
-                    # Keep the round suffix so the next exhaustion writes it
-                    # back (increment_delivery_attempt carries it forward).
-                    (f"retry round {rounds + 1} after cooldown|retry={rounds + 1}", int(row["id"])),
+                    (next_round, f"retry round {next_round} after cooldown|retry={next_round}", job_id),
                 )
                 if cur.rowcount:
-                    requeued.append(int(row["id"]))
+                    requeued.append(job_id)
         return requeued
 
     def record_delivery_message(self, job_id: int, message: str) -> None:
@@ -671,49 +841,86 @@ class DispatchStore:
                 return None
         return inferred
 
-    def node_for_site_with_evidence(self, site_name: str) -> str | None:
-        """Route by evidence first, convention second, default last (D1, 2026-11-30).
+    def set_panel_override(
+        self, site: str, day: str, node: str, action: str, updated_at: str | None = None
+    ) -> None:
+        """Record an authoritative panel-side decision for a non-default node."""
+        site = str(site or "").strip()
+        day = str(day or "").strip()
+        node = str(node or "").strip()
+        action = str(action or "").strip()
+        if not site or action not in ("mark_done", "revert", "delete_site"):
+            raise ValueError(f"invalid panel override: site={site!r} action={action!r}")
+        ts = updated_at or _now()
+        with self.connect() as db:
+            db.execute(
+                """INSERT INTO panel_overrides(site, day, node, action, updated_at)
+                   VALUES(?,?,?,?,?)
+                   ON CONFLICT(site, day) DO UPDATE SET
+                     node=excluded.node, action=excluded.action, updated_at=excluded.updated_at""",
+                (site, day, node, action, ts),
+            )
 
-        ``node_for_site`` only consults the site-list provider to *veto* a
-        convention guess; a site with no suffix hit (hiyo-2 relayfor
-        apikey.casa-2 were the live misses) silently fell to the default node
-        even when another node's replica plainly runs it — the panel then
-        upserts a ghost row into the wrong node's DB and the real owner never
-        receives the reconcile. Here the provider's evidence is also a
-        *positive* signal: if exactly one registered node runs the site,
-        route there.
+    def get_panel_overrides(self, day: str) -> dict[str, dict]:
+        """Return active panel overrides keyed by site for `day` plus tombstones (`day=''`)."""
+        day = str(day or "").strip()
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT site, day, node, action, updated_at FROM panel_overrides
+                   WHERE day=? OR (day='' AND action='delete_site')
+                   ORDER BY updated_at ASC""",
+                (day,),
+            ).fetchall()
+        out: dict[str, dict] = {}
+        for r in rows:
+            item = dict(r)
+            site = str(item["site"])
+            prev = out.get(site)
+            # delete_site tombstone supersedes same-day manual toggle if newer or equal
+            if prev is None or item["updated_at"] >= prev["updated_at"] or item["action"] == "delete_site":
+                out[site] = item
+        return out
+
+    def node_for_site_with_evidence(self, site_name: str) -> str | None:
+        """Route by pin first, positive unique evidence second, convention third (D1, 2026-11-30).
+
+        Explicit ``site_nodes`` pins win unconditionally. Next, if ``node_sites_provider``
+        shows exactly one registered node runs this site, route there (overrides wrong
+        naming suffixes like ``yunzhi_win`` running on mac). If multiple nodes claim the
+        site, refuse to guess (return ``None`` so ``cross_node_conflict`` surfaces).
+        Otherwise fall back to naming convention (vetoed by evidence if available).
         """
         name = str(site_name or "").strip()
         if not name:
             return None
-        pinned = self.node_for_site(name)
-        if pinned is not None:
-            return pinned
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT node FROM site_nodes WHERE site_name=?", (name,)
+            ).fetchone()
+            if row:
+                return str(row["node"])
         provider = self.node_sites_provider
-        if provider is None:
-            return None
-        try:
-            known = provider() or {}
-        except Exception:
-            logger.exception("node_sites_provider failed; no evidence routing for %r", name)
-            return None
-        owners = sorted(n for n, sites in known.items() if name in sites)
-        if len(owners) == 1:
-            with self.connect() as db:
-                registered = db.execute(
-                    "SELECT 1 FROM dispatch_nodes WHERE name=?", (owners[0],)
-                ).fetchone()
-            if registered:
-                return owners[0]
-        elif len(owners) > 1:
-            # Ambiguous: two nodes claim the same site (multi-account pairs).
-            # Convention/default routing stays in charge; the panel surfaces
-            # cross_node_conflict for the operator instead of guessing here.
-            logger.warning(
-                "site %r runs on multiple nodes %s; no evidence-based routing",
-                name, owners,
-            )
-        return None
+        if provider is not None:
+            try:
+                known = provider() or {}
+            except Exception:
+                logger.exception("node_sites_provider failed; no evidence routing for %r", name)
+                return None
+            owners = sorted(n for n, sites in known.items() if name in sites)
+            if len(owners) == 1:
+                with self.connect() as db:
+                    registered = db.execute(
+                        "SELECT 1 FROM dispatch_nodes WHERE name=?", (owners[0],)
+                    ).fetchone()
+                if registered:
+                    return owners[0]
+            elif len(owners) > 1:
+                logger.warning(
+                    "site %r runs on multiple nodes %s; no evidence-based routing",
+                    name, owners,
+                )
+                return None
+        return self.node_for_site(name)
 
     def _memoize_node_sites(
         self, provider: Callable[[], dict[str, set[str]]], ttl_s: float = 30.0
@@ -760,7 +967,7 @@ class DispatchStore:
             name = str(raw).strip()
             if not name:
                 continue
-            node = self.node_for_site(name) or fallback
+            node = self.node_for_site_with_evidence(name) or fallback
             groups.setdefault(node, []).append(name)
         return groups
 
@@ -774,6 +981,9 @@ class DispatchStore:
             raise ValueError("node name required")
         if not base_url:
             raise ValueError("node base_url required")
+        parsed_url = urlparse(base_url)
+        if parsed_url.scheme not in ("http", "https") or not parsed_url.netloc:
+            raise ValueError(f"invalid node base_url (expected http/https): {base_url}")
         token = secrets.token_urlsafe(32)
         now = _now()
         with self.connect() as db:
@@ -923,16 +1133,20 @@ class DeliveryWorker:
     def stop(self) -> None:
         self._stop.set()
         self._wake_event.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
     def _work(self) -> None:
+        if not self.auto_wake:
+            self._wake_event.wait(self.interval_s)
         while not self._stop.is_set():
+            self._wake_event.clear()
             try:
                 self.sweep()
             except Exception:
                 logging.exception("dispatch delivery sweep failed")
             # Sleep up to interval_s, or wake immediately if wake() was called.
             self._wake_event.wait(self.interval_s)
-            self._wake_event.clear()
 
     def sweep(self) -> int:
         """One delivery pass; returns the number of jobs pushed successfully.
@@ -992,6 +1206,9 @@ class DeliveryWorker:
         base_url = str(node.get("base_url") or "").rstrip("/")
         if not base_url:
             return False, "node has no base_url configured"
+        parsed_base = urlparse(base_url)
+        if parsed_base.scheme not in ("http", "https") or not parsed_base.netloc:
+            return False, f"invalid node base_url scheme: {base_url}"
         payload = {
             "job_id": int(job["id"]),
             "kind": job["kind"],
@@ -1009,8 +1226,9 @@ class DeliveryWorker:
             },
             method="POST",
         )
+        opener = urllib.request.build_opener(_NoRedirectHandler())
         try:
-            with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+            with opener.open(req, timeout=timeout_s) as resp:
                 if resp.status in (200, 202):
                     return True, ""
                 return False, f"node accepted-with-status {resp.status}"
