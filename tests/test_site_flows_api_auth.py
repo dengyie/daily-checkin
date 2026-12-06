@@ -1487,6 +1487,119 @@ class TestIsAbntSite(unittest.TestCase):
         self.assertEqual(a.url, "https://aeon.abnt.it/profile")
         self.assertTrue(a.prefer_catalog_url)
 
+    def test_abnt_win_inherits_abnt_catalog_entry(self):
+        """abnt_win(台式机账号)经 inherit: abnt 克隆尊属通道,同 yunzhi_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "abnt"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "abnt_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 abnt 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 abnt_win 条目(inherit: abnt)")
+        self.assertEqual(win.kind, "abnt")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        # 分平台路由约定: _win 后缀由 dispatch convention_node_for_site 归属 win 节点。
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("abnt_win"), "win")
+
+    def test_yaml_registers_luminaai_entry(self):
+        """luminaai(Lumina AI, api.luminaai.dpdns.org)标准 New API + LinuxDO,mac 主账号。"""
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "luminaai"), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["url"], "https://api.luminaai.dpdns.org/profile")
+        self.assertEqual(entry["kind"], "newapi_profile")
+        self.assertTrue(entry["prefer_catalog_url"])
+
+    def test_luminaai_win_inherits_luminaai_catalog_entry(self):
+        """luminaai_win(台式机账号)经 inherit: luminaai 克隆通道,同 abnt_win/yunzhi_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "luminaai"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "luminaai_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 luminaai 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 luminaai_win 条目(inherit: luminaai)")
+        self.assertEqual(win.kind, "newapi_profile")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("luminaai_win"), "win")
+
+    def test_yaml_registers_apifuli_entry(self):
+        """apifuli(AI福利站,Sub2API 系)纯 UI 通道:API 要 Bearer,禁用 signin_api。"""
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "apifuli"), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["url"], "https://apifuli.com/checkin")
+        self.assertEqual(entry["kind"], "browser")
+        # API 层要 Authorization Bearer(localStorage.auth_token),裸 fetch 会 401:
+        # 同 apikey.casa 先例不走 signin_api,让页面自身 fetch 携带 token。
+        self.assertNotIn("signin_api", entry)
+        self.assertTrue(entry["prefer_catalog_url"])
+        # 选择器收窄:signs 仅「立即签到」(宽词「签到」会命中 loading/已签按钮),
+        # already 锚定完整文案「今日已签到」(zh locale alreadyCheckedIn 实证)。
+        self.assertEqual(entry["signs"], ['button:has-text("立即签到")'])
+        self.assertIn("text=今日已签到", entry["already"])
+
+    def test_yaml_registers_mengmaai_entry(self):
+        """mengmaai(MengMa AI,Sub2API 系)二步签到专属 flow:签到只发开盒机会,
+        必须再点「开启幸运盲盒」;API 要 Bearer,禁用 signin_api。"""
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "mengmaai"), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["url"], "https://mengmaai.pro/checkin")
+        self.assertEqual(entry["kind"], "mengmaai")
+        self.assertNotIn("signin_api", entry)
+        self.assertTrue(entry["prefer_catalog_url"])
+        self.assertEqual(entry["signs"], ['button:has-text("签到并开启盲盒")'])
+        self.assertIn("text=今日盲盒已开启", entry["already"])
+
+    def test_mengmaai_flow_draws_blind_box_after_sign(self):
+        """mengmaai 专属 flow 二步语义:签到 done 后检测到「开启幸运盲盒」按钮
+        仍要点掉;无可用机会时才算双步完成(ALREADY)。"""
+        from stealth_checkin_runner import (
+            _MENGMA_DRAW_SELECTORS,
+            is_mengmaai_site,
+        )
+        self.assertTrue(is_mengmaai_site("https://mengmaai.pro/checkin"))
+        self.assertFalse(is_mengmaai_site("https://apifuli.com/checkin"))
+        self.assertIn('button:has-text("开启幸运盲盒")', _MENGMA_DRAW_SELECTORS)
+
+    def test_mengmaai_win_inherits_mengmaai_catalog_entry(self):
+        """mengmaai_win(台式机账号)经 inherit: mengmaai 克隆通道,同 luminaai_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "mengmaai"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "mengmaai_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 mengmaai 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 mengmaai_win 条目(inherit: mengmaai)")
+        self.assertEqual(win.kind, "mengmaai")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("mengmaai_win"), "win")
+
+    def test_azurekiln_win_inherits_azurekiln_catalog_entry(self):
+        """azurekiln_win(台式机账号)经 inherit: azurekiln 克隆通道,同 mengmaai_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "azurekiln"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "azurekiln_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 azurekiln 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 azurekiln_win 条目(inherit: azurekiln)")
+        self.assertEqual(win.kind, "newapi_profile")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("azurekiln_win"), "win")
+
     def test_abnt_checkin_already_authed_skips_sso(self):
         """已登录态下(9222 共享 profile)直接访问 /profile 签到,不调用 try_linuxdo_sso。"""
         import asyncio

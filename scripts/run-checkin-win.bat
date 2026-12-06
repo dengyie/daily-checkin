@@ -10,5 +10,5 @@ set DAILY_CHECKIN_CREDENTIALS_FILE=E:\project\daily-checkin\data\credentials.jso
 set DAILY_CHECKIN_ACCOUNTS_FILE=E:\project\daily-checkin\data\accounts.md
 set DAILY_CHECKIN_CREDENTIAL_BACKEND=file
 cd /d E:\project\daily-checkin
-python stealth_checkin_runner.py --cdp 9222 %*
+"E:\code\conda\python.exe" stealth_checkin_runner.py --cdp 9222 %*
 pause

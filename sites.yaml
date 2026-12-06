@@ -161,6 +161,12 @@ sites:
     url: https://aeon.abnt.it/profile
     kind: abnt
     prefer_catalog_url: true
+  # abnt_win (纪元 API 账号2: 台式机账号)—— 2026-12-05 接入。同 yunzhi_win 先例:
+  # Windows 9222 浏览器自己的 abnt 登录态(LinuxDO 会话亦独立),跑尊属 abnt_checkin
+  # 同构流程;节点归属 dispatch site_nodes 指派 win,Mac staging DB enabled=0 防双跑;
+  # Windows 本地 data/tasks 有每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
+  - name: 'abnt_win'
+    inherit: abnt
   - name: '林夕'
     url: https://k40.shengqainbang.cn/check-in
     kind: browser
@@ -1491,6 +1497,12 @@ sites:
     url: https://newapi.azurekiln.cn/wallet
     kind: newapi_profile
     prefer_catalog_url: true
+  # azurekiln_win(AzureKilnAPI 账号2: 台式机账号)—— 2026-12-07 接入。同 mengmaai_win/
+  # luminaai_win/abnt_win 先例:Windows 9222 浏览器自己的 LinuxDO 登录态跑同构
+  # newapi_profile 流程;dispatch site_nodes 指 win,不注册进 mac staging DB 防双跑;
+  # win 本地 data/tasks 每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
+  - name: 'azurekiln_win'
+    inherit: azurekiln
   # lingjing(6661886.xyz / 灵境公益站)—— 2026-10-28 接入。
   # 标准 New API 默认前端 v1.0.0-rc.47(/api/status 实测):
   # checkin_enabled=true、linuxdo_oauth=true、github_oauth=true、
@@ -2092,3 +2104,59 @@ sites:
       - 'text=今日已签到'
       - 'text=已签到'
       - 'button:has-text("已签到")'
+  # luminaai(Lumina AI / api.luminaai.dpdns.org)—— 2026-12-06 接入,mac 节点主账号。
+  # /api/status 实证标准 New API(linuxdo_oauth=true, checkin_enabled=true,
+  # quota_per_unit=500000),LinuxDO 登录(9222 共享 profile),走标准
+  # newapi_profile 流程:/profile → 点「立即签到」→ 已签「已签到」disabled。
+  - name: 'luminaai'
+    url: https://api.luminaai.dpdns.org/profile
+    kind: newapi_profile
+    prefer_catalog_url: true
+  # luminaai_win(Lumina AI 账号2: 台式机账号)—— 2026-12-06 接入。同 abnt_win/yunzhi_win
+  # 先例:Windows 9222 浏览器自己的 LinuxDO 登录态跑同构流程;dispatch site_nodes
+  # 指 win,Mac staging DB enabled=0 防双跑;win 本地 data/tasks 每日投影行供调度
+  # seed,不新增 Mac Obsidian 每日任务行。
+  - name: 'luminaai_win'
+    inherit: luminaai
+  # apifuli(AI福利站 / apifuli.com)—— 2026-12-06 接入,mac 节点。Sub2API 系自研
+  # 网关(/api/status 404 非 New API;bundle 实证 store 默认 site_name=Sub2API)。
+  # 签到端点 POST /api/v1/redeem/checkin,API 层要 Authorization Bearer
+  # (localStorage.auth_token,401 自动 /auth/refresh 轮换)——同 apikey.casa 先例:
+  # 裸 fetch 不带 Bearer 会 401,故**不走 signin_api**,纯 UI 通道让页面自取 token。
+  # /checkin 页按钮三态(zh locale 实证):「立即签到」→「今日已签到」(checked_in)
+  # →「签到暂未开放」;成功 toast「签到成功，{amount} 已发放到账户余额」。
+  # prefer_catalog_url: 防任务/DB 旧 URL 回写覆盖。
+  - name: 'apifuli'
+    url: https://apifuli.com/checkin
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'text=今日已签到'
+      - 'button:has-text("今日已签到")'
+  # mengmaai(MengMa AI / mengmaai.pro)—— 2026-12-06 接入,mac 节点。Sub2API 系
+  # 同款网关(/api/status 404;auth_token Bearer 拦截器 + LinuxDO)。/checkin 原生
+  # 签到页:GET /api/v1/checkin/status(checked_in_today/chances) + POST
+  # /checkin/checkin(签到只发开盒机会 chances_awarded)。API 要 Bearer(同
+  # apifuli/apikey.casa),禁走 signin_api,纯 UI 通道页面自取 token。
+  # 二步签到(2026-12-06 用户指正):①主按钮「签到并开启盲盒」→「今日盲盒已开启」
+  # (disabled);②独立「开启幸运盲盒」按钮消耗 1 次机会、余额实时入账——签到后
+  # 必须再点盲盒,否则当日奖励没拿全。专属 mengmaai flow 负责双步 + ALREADY 判定
+  # (签到 done 且无可用机会才算完成)。
+  - name: 'mengmaai'
+    url: https://mengmaai.pro/checkin
+    kind: mengmaai
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到并开启盲盒")'
+    already:
+      - 'text=今日盲盒已开启'
+      - 'button:has-text("今日盲盒已开启")'
+      - 'text=已签到'
+  # mengmaai_win(MengMa AI 账号2: 台式机账号)—— 2026-12-07 接入。同 luminaai_win/
+  # abnt_win/yunzhi_win 先例:Windows 9222 浏览器自己的 LinuxDO 登录态跑同构二步
+  # flow;dispatch site_nodes 指 win,Mac staging DB enabled=0 防双跑;win 本地
+  # data/tasks 每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
+  - name: 'mengmaai_win'
+    inherit: mengmaai

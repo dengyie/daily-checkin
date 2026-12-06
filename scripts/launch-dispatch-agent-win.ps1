@@ -68,7 +68,7 @@ Start-Transcript -Path "E:\project\daily-checkin\log\dispatch-agent.transcript.l
 
 Write-Host "Starting Windows dispatch agent (multi-node executor)..." -ForegroundColor Cyan
 try {
-    python -m checkin_core.dispatch_agent
+    & "E:\code\conda\python.exe" -m checkin_core.dispatch_agent
 } finally {
     Stop-Transcript | Out-Null
 }

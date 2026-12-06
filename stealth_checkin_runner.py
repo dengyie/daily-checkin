@@ -484,7 +484,7 @@ TERMS_CLICK_SELECTORS = [
 ]
 
 Status = Literal["OK", "ALREADY", "FAIL"]
-AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token", "xiebanle", "switched"]
+AdapterKind = Literal["browser", "bohe", "newapi_profile", "arkengine", "agentrouter", "tabitoken", "justwoker", "gorouter", "mzlone", "ultrarouter", "nexa", "abnt", "relayfor", "darkforger", "pool", "sub2api", "xmiaom", "glados", "yunzhi", "ilovecat", "jianzhile", "nailao", "pmcat", "howtofix", "liuguang", "91token", "xiebanle", "switched", "mengmaai"]
 
 
 @dataclass
@@ -2129,6 +2129,15 @@ def _adapter_from_yaml_entry(
         return _A(name, url, list(signs or []), list(already or []), kind="bohe", ready_rounds=rr)
     if kind == "arkengine":
         return _A(name, url, list(signs or []), list(already or []), kind="arkengine", ready_rounds=rr)
+    if kind == "mengmaai":
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", False)),
+            kind="mengmaai",
+        )
     if kind == "agentrouter":
         return _B(
             name, url,
@@ -9981,6 +9990,135 @@ async def bohe_click_spin(page) -> CheckinResult:
     return fail_result("no_confirm", detail=text3[:80], adapter="bohe")
 
 
+def is_mengmaai_site(site_url: str) -> bool:
+    """MengMa AI mengmaai.pro 专属站判定（Sub2API 系网关，二步签到）。"""
+    return "mengmaai.pro" in (site_url or "").lower()
+
+
+_MENGMA_DRAW_SELECTORS = [
+    'button:has-text("开启幸运盲盒")',
+    'button:has-text("幸运盲盒")',
+]
+_MENGMA_ALREADY_MARKERS = ("今日盲盒已开启", "已签到")
+
+
+async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """MengMa AI 二步签到（2026-12-06 用户指正：签到只发开盒机会，必须再点
+    「开启幸运盲盒」消耗机会才算拿完当日奖励）。
+      1) /checkin 页主按钮「签到并开启盲盒」→ 成功后变「今日盲盒已开启」(disabled)。
+      2) 盲盒区独立按钮「开启幸运盲盒」→ 消耗 1 次机会，结果「谢谢参与」或中奖
+         文案，余额实时入账。有可用机会时必须点掉，否则当日奖励没拿全。
+    ALREADY 语义：签到按钮 disabled **且** 无可用盲盒机会（按钮不可点）才算
+    双步完成；仅签到 done 但盲盒机会还在时要继续开盒。
+    """
+    kind = adapter.kind or "browser"
+    site_url = adapter.url
+    print(f"  mengmaai flow: {adapter.name}", flush=True)
+
+    def _sign_done(text: str) -> bool:
+        return "今日盲盒已开启" in text or bool(confirm_signal(text))
+
+    # --- 导航（整流程 dispatch 在 goto 之前被调用,同 arkengine）---
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception as goto_err:
+        print(f"  ! mengmaai goto note: {goto_err}", flush=True)
+    await wait_text_ready(page, 40, max(adapter.ready_rounds, 12))
+    cf = await wait_out_cloudflare(page, CF_WAIT_S)
+    if cf:
+        return fail_result("cloudflare", adapter=kind)
+
+    # --- 第 1 步：签到（若未签）---
+    # SPA 水合分两拍：侧栏文本 1s 就绪（wait_text_ready 即返），签到卡片
+    # 再晚 1s 才挂上。首采样立刻读会把过渡态误判为「未签」，随后拿已签态
+    # 找「签到并开启盲盒」按钮必然 no_button（已签页没有该按钮）。先 settle
+    # 再采样；按钮等不到时复采样一次文本认 done，而不是报 no_button。
+    await asyncio.sleep(2.0)
+    text = await page_text(page, 900)
+    action: ActionEvidence | None = None
+    if not _sign_done(text):
+        btn, used = await wait_for_any_visible(
+            page, adapter.sign_selectors, 12.0,
+            allow_generic_sign_cta=False,
+            trusted_sign=adapter.trusted_sign_selectors,
+        )
+        if btn is None:
+            # 已签页没有未签态按钮：等不到按钮时重新认文本，命中 done 态
+            # 就继续走盲盒步（2026-12-07 win 实证：水合后直接「今日盲盒已开启」）。
+            await asyncio.sleep(1.0)
+            text = await page_text(page, 900)
+            if _sign_done(text):
+                print("  mengmaai 签到已 done（按钮等待超时后文本确认）", flush=True)
+            else:
+                return fail_result("no_button", detail=text[:80], adapter=kind)
+        else:
+            print(f"  mengmaai 点击签到: {used}", flush=True)
+            try:
+                await btn.click(timeout=3000)
+            except Exception:
+                await btn.click(timeout=3000, force=True)
+            action = ActionEvidence(
+                kind="dom_click", target=str(used or "mengma-cta")[:160],
+                attempted_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            sign_ok = False
+            for _ in range(10):
+                await asyncio.sleep(1.0)
+                text = await page_text(page, 900)
+                if _sign_done(text):
+                    sign_ok = True
+                    break
+            if not sign_ok:
+                return fail_result("no_confirm", detail=text[:100], adapter=kind, action=action)
+            print("  mengmaai 签到确认: 今日盲盒已开启", flush=True)
+    else:
+        print("  mengmaai 签到已 done（按钮 disabled）", flush=True)
+
+    # --- 第 2 步：开幸运盲盒（若有可用机会）---
+    draw_btn, draw_used = await first_visible(page, _MENGMA_DRAW_SELECTORS, timeout_each=1200)
+    draw_disabled = False
+    if draw_btn is not None:
+        try:
+            draw_disabled = await draw_btn.is_disabled()
+        except Exception:
+            draw_disabled = False
+    # disabled（「先签到领开盒机会」/「开启中…」）≠ 可点机会：跳过，不算双步完成失败。
+    if draw_btn is None or draw_disabled or not await draw_btn.is_visible():
+        # 无可点盲盒按钮：若签到步刚发生 → 双步完成；否则纯 ALREADY。
+        return confirmed_done_result(
+            "盲盒无可用机会（已开完/今日未签发）", adapter=kind, action=action,
+        )
+    print(f"  mengmaai 开启盲盒: {draw_used}", flush=True)
+    try:
+        await draw_btn.click(timeout=3000)
+    except Exception:
+        await draw_btn.click(timeout=3000, force=True)
+    draw_action = ActionEvidence(
+        kind="dom_click", target=str(draw_used or "mengma-draw")[:160],
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    # 开盒结果：等「谢谢参与」/「开盒记录」出现新行 / 按钮消失 / 次数归零。
+    # 页面文案两态实证：中奖「盲盒开出 +$X」、未中「谢谢参与 · 这次没有掉落」。
+    for _ in range(10):
+        await asyncio.sleep(1.0)
+        text2 = await page_text(page, 1200)
+        if "谢谢参与" in text2 or re.search(r"开出\s*\+\s*\$?[\d.]+", text2):
+            sig = "盲盒:谢谢参与" if "谢谢参与" in text2 else (
+                re.search(r"开出\s*\+\s*\$?[\d.]+", text2).group(0))
+            print(f"  mengmaai 盲盒结果: {sig}", flush=True)
+            result = confirmed_done_result(
+                f"签到+盲盒 {sig}", adapter=kind, action=draw_action,
+            )
+            # 签到步的 action 归并到最终结果（首点证据不丢）。
+            if action is not None and result.action is not None:
+                result.action = action
+            return result
+        if not await draw_btn.is_visible():
+            break
+    # 点击后按钮消失但没抓到结果文案：仍以签到 done 态兜底（签到已确认）。
+    return confirmed_done_result("签到done+盲盒已点(结果未捕获)", adapter=kind, action=draw_action)
+
+
 def is_cross_site(site_url: str) -> bool:
     """newapi-checkin.keungliang.dpdns.org 专属站判定."""
     u = (site_url or "").lower()
@@ -15768,6 +15906,8 @@ async def legacy_checkin_on_page(
             return await cross_checkin(page, adapter, browser=browser)
         if kind == "arkengine" or is_arkengine_site(site_url):
             return await arkengine_checkin(page, adapter, browser=browser)
+        if kind == "mengmaai" or is_mengmaai_site(site_url):
+            return await mengmaai_checkin(page, adapter, browser=browser)
         if kind == "agentrouter" or is_agentrouter_site(site_url):
             return await agentrouter_checkin(page, adapter, browser=browser)
         if kind == "tabitoken" or is_tabitoken_site(site_url):

@@ -18,6 +18,9 @@ $env:DAILY_CHECKIN_CREDENTIAL_BACKEND = "file"
 $env:CONNECT_TIMEOUT_S = "45.0"
 $env:CONNECT_RETRIES = "4"
 
+# Pin the interpreter with the installed runner dependencies; PATH may change.
+$PythonExe = "E:\code\conda\python.exe"
+
 Set-Location "E:\project\daily-checkin"
 
 $argsList = @("stealth_checkin_runner.py", "--cdp", "9222")
@@ -29,7 +32,7 @@ if ($DryRun) {
 }
 
 Write-Host "Starting Windows daily-checkin runner..." -ForegroundColor Cyan
-python @argsList
+& $PythonExe @argsList
 $rc = $LASTEXITCODE
 
 # SPA slow-render transient fallback (2026-11-20: relayfor/apikey.casa-2 failed
@@ -40,7 +43,7 @@ $rc = $LASTEXITCODE
 if ($rc -eq 1) {
     $probeRc = 5
     if (-not $Only) {
-        & "E:\code\conda\python.exe" "E:\project\daily-checkin\scripts\count-autofail-tags.py" 2>$null | Out-Null
+        & $PythonExe "E:\project\daily-checkin\scripts\count-autofail-tags.py" 2>$null | Out-Null
         $probeRc = $LASTEXITCODE
     }
     if ($Only) {
@@ -51,7 +54,7 @@ if ($rc -eq 1) {
         Write-Host "batch had FAILures; scheduling --retry-auto-fail second pass in 120s..." -ForegroundColor Yellow
         Start-Sleep -Seconds 120
         $argsList = @("stealth_checkin_runner.py", "--cdp", "9222", "--retry-auto-fail")
-        python @argsList
+        & $PythonExe @argsList
         $retryRc = $LASTEXITCODE
         Write-Host "second pass exit=$retryRc"
         if ($retryRc -eq 0) { $rc = 0 }
