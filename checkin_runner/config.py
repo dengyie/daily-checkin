@@ -35,13 +35,6 @@ Rules (user-facing):
 """
 
 
-_HERE = Path(__file__).resolve().parent
-
-
-if str(_HERE) not in sys.path:
-    sys.path.insert(0, str(_HERE))
-
-
 # Mutable: set at run start via discover_cdp_endpoint(). Env CDP_HTTP / CDP_PORT still work.
 CDP_HTTP = os.environ.get("CDP_HTTP", "").strip() or "http://127.0.0.1:9222"
 

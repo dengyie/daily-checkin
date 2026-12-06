@@ -1268,7 +1268,7 @@ def run_doctor() -> int:
 
     # 6) cron 入口同步 + launchd 批次任务
     if sys.platform == "darwin":
-        repo_sh = Path(__file__).resolve().parent / "scripts" / "daily-checkin-cdp.sh"
+        repo_sh = Path(__file__).resolve().parents[1] / "scripts" / "daily-checkin-cdp.sh"
         prod_sh = Path.home() / ".hermes" / "scripts" / "daily-checkin-cdp.sh"
         try:
             if not prod_sh.exists():
