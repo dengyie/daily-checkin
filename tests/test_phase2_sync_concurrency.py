@@ -1,0 +1,713 @@
+"""Phase 2 tests: schema v11 single-DB sync protocol, HTTP endpoints, dispatch modes, and bounded concurrency."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import threading
+import time
+from argparse import Namespace
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from checkin_core.dispatch import DispatchStore
+from checkin_core.dispatch_agent import DispatchAgent
+from checkin_core.keychain import FileCredentials
+from checkin_core.outbox import EventOutbox, enqueue_best_effort, outbox_enabled
+from checkin_core.store import SCHEMA_VERSION, SystemStore
+from checkin_core.sync_protocol import (
+    current_node_name,
+    panel_authority,
+    pull_panel_delta,
+    push_outbox_events,
+    sync_mode,
+)
+from checkin_core.web import CheckinWebApp
+from checkin_runner import _runtime, engine, task_projection
+from checkin_runner.config import CheckinResult
+from checkin_runner.models import SiteAdapter
+
+
+def _build_v10_db(db_path: Path) -> None:
+    """Create a minimal v10 schema SQLite DB to verify v10 -> v11 migration."""
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO meta(key, value) VALUES ('schema_version', '10');
+            CREATE TABLE sites (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                url TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT 'legacy_browser',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                credential_ref TEXT,
+                checkin_mode TEXT NOT NULL DEFAULT 'auto',
+                tags TEXT NOT NULL DEFAULT '',
+                last_balance REAL,
+                last_balance_text TEXT NOT NULL DEFAULT '',
+                last_balance_currency TEXT NOT NULL DEFAULT 'USD',
+                last_reward_text TEXT NOT NULL DEFAULT '',
+                balance_updated_at TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            INSERT INTO sites(name, url, provider, checkin_mode, tags, enabled, created_at, updated_at)
+            VALUES ('alpha', 'https://alpha.example.com', 'legacy_browser', 'auto', '', 1, '2026-12-01T08:00:00', '2026-12-01T08:00:00');
+            CREATE TABLE daily_tasks (
+                day TEXT NOT NULL,
+                site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'pending',
+                source TEXT NOT NULL DEFAULT 'system',
+                obsidian_path TEXT,
+                obsidian_name TEXT,
+                last_reason TEXT NOT NULL DEFAULT '',
+                last_reward_text TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY(day, site_id)
+            );
+            CREATE TABLE credentials (
+                ref TEXT PRIMARY KEY,
+                site_id INTEGER REFERENCES sites(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                label TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                source TEXT NOT NULL,
+                started_at TEXT NOT NULL,
+                finished_at TEXT,
+                exit_code INTEGER,
+                reason TEXT NOT NULL DEFAULT '',
+                cdp_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE run_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                site_id INTEGER REFERENCES sites(id),
+                site_name TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stage TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                provider TEXT NOT NULL DEFAULT '',
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                evidence_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE site_health (
+                site_id INTEGER PRIMARY KEY REFERENCES sites(id) ON DELETE CASCADE,
+                status TEXT NOT NULL DEFAULT 'active',
+                failures INTEGER NOT NULL DEFAULT 0,
+                last_reason TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE deleted_sites (
+                name TEXT PRIMARY KEY,
+                deleted_at TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT 'user_delete'
+            );
+            CREATE TABLE system_config (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE ai_inspections (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'cron',
+                model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                latency_ms INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL,
+                summary TEXT NOT NULL DEFAULT '',
+                structured_json TEXT NOT NULL DEFAULT '{}',
+                remediation_log TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE account_balances (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                site_id INTEGER NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
+                day TEXT NOT NULL,
+                amount REAL,
+                raw_text TEXT NOT NULL DEFAULT '',
+                currency TEXT NOT NULL DEFAULT 'USD',
+                source TEXT NOT NULL DEFAULT 'api',
+                reward_amount REAL,
+                reward_text TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                UNIQUE(site_id, day)
+            );
+            """
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_schema_v10_migrates_to_v11(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy-v10.db"
+    _build_v10_db(db_path)
+
+    store = SystemStore(db_path)
+    assert SCHEMA_VERSION >= 11
+
+    with store.connect() as db:
+        ver = db.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        assert int(ver["value"]) == SCHEMA_VERSION
+        cols = {r[1] for r in db.execute("PRAGMA table_info(sites)").fetchall()}
+        assert "node" in cols
+        tables = {
+            r[0]
+            for r in db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'"
+            ).fetchall()
+        }
+        assert "outbox_events" in tables
+        assert "sync_ingest_log" in tables
+        row = db.execute("SELECT name, node FROM sites WHERE name='alpha'").fetchone()
+        assert row is not None
+        assert row["node"] == ""
+
+    store.update_site_config("alpha", node="mac")
+    store.materialize_day("2026-12-07")
+    tasks = store.tasks("2026-12-07")
+    assert len(tasks) == 1
+    assert tasks[0]["site_node"] == "mac"
+
+
+def test_outbox_lifecycle_and_env_flags(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("DAILY_CHECKIN_OUTBOX_ENABLED", raising=False)
+    monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "legacy_scp")
+    assert outbox_enabled() is False
+    monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "events")
+    assert outbox_enabled() is True
+    monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "legacy_scp")
+    monkeypatch.setenv("DAILY_CHECKIN_OUTBOX_ENABLED", "1")
+    assert outbox_enabled() is True
+
+    store = SystemStore(tmp_path / "node.db")
+    outbox = EventOutbox(store, node="mac")
+    e1 = outbox.enqueue("task_result", {"day": "2026-12-07", "site": "s1", "status": "done"})
+    e2 = outbox.enqueue("balance_recorded", {"day": "2026-12-07", "site": "s1", "amount": 12.5})
+    assert outbox.pending_count() == 2
+
+    batch = outbox.pending(limit=10)
+    assert [ev["event_id"] for ev in batch] == [e1, e2]
+    assert batch[0]["payload"]["site"] == "s1"
+
+    acked = outbox.ack([e1])
+    assert acked == 1
+    assert outbox.pending_count() == 1
+    assert [ev["event_id"] for ev in outbox.pending()] == [e2]
+
+    pruned = outbox.prune_acked(keep_days=0)
+    assert pruned == 1
+    assert outbox.pending_count() == 1
+
+    e3 = enqueue_best_effort(store, "day_materialized", {"day": "2026-12-07"}, node="mac")
+    assert e3 is not None
+    assert outbox.pending_count() == 2
+
+
+def test_apply_sync_events_all_kinds_and_invariants(tmp_path: Path) -> None:
+    panel = SystemStore(tmp_path / "panel.db")
+    day = "2026-12-07"
+
+    events = [
+        {
+            "event_id": "ev-1",
+            "kind": "site_upserted",
+            "created_at": "2026-12-07T08:00:00",
+            "payload": {
+                "site": "mac_site",
+                "url": "https://mac.example.com",
+                "provider": "legacy_browser",
+                "checkin_mode": "auto",
+                "tags": "vip",
+                "day": day,
+            },
+        },
+        {
+            "event_id": "ev-2",
+            "kind": "catalog_snapshot",
+            "created_at": "2026-12-07T08:01:00",
+            "payload": {
+                "day": day,
+                "sites": [
+                    {"name": "mac_site", "url": "https://mac.example.com", "enabled": 1},
+                    {"name": "mac_two", "url": "https://mac2.example.com", "enabled": 1},
+                ],
+            },
+        },
+        {
+            "event_id": "ev-3",
+            "kind": "task_result",
+            "created_at": "2026-12-07T08:05:00",
+            "payload": {"day": day, "site": "mac_site", "status": "done", "reason": ""},
+        },
+        # Older timestamp must NOT regress newer task state
+        {
+            "event_id": "ev-4",
+            "kind": "task_result",
+            "created_at": "2026-12-07T08:02:00",
+            "payload": {"day": day, "site": "mac_site", "status": "failed", "reason": "stale"},
+        },
+        {
+            "event_id": "ev-5",
+            "kind": "balance_recorded",
+            "created_at": "2026-12-07T08:05:10",
+            "payload": {
+                "day": day,
+                "site": "mac_site",
+                "balance": {"amount": 42.5, "currency": "USD", "raw_text": "$42.50", "source": "api"},
+            },
+        },
+        # Non-finite amount should safely drop numeric value without crashing
+        {
+            "event_id": "ev-6",
+            "kind": "balance_recorded",
+            "created_at": "2026-12-07T08:05:15",
+            "payload": {
+                "day": day,
+                "site": "mac_two",
+                "balance": {"amount": float("nan"), "raw_text": "N/A"},
+            },
+        },
+        {
+            "event_id": "ev-7",
+            "kind": "site_health_updated",
+            "created_at": "2026-12-07T08:05:20",
+            "payload": {"site": "mac_two", "status": "FAIL", "reason": "dead_url"},
+        },
+        {
+            "event_id": "ev-8",
+            "kind": "site_health_updated",
+            "created_at": "2026-12-07T08:05:30",
+            "payload": {"site": "mac_two", "status": "FAIL", "reason": "dead_url"},
+        },
+        {
+            "event_id": "ev-9",
+            "kind": "run_recorded",
+            "created_at": "2026-12-07T08:06:00",
+            "payload": {
+                "day": day,
+                "source": "cron",
+                "exit_code": 0,
+                "reason": "ok",
+                "items": [{"site_name": "mac_site", "status": "OK", "latency_ms": 1200}],
+            },
+        },
+        {
+            "event_id": "ev-10",
+            "kind": "day_materialized",
+            "created_at": "2026-12-07T08:06:30",
+            "payload": {"day": "2026-12-08"},
+        },
+        {
+            "event_id": "ev-11",
+            "kind": "ai_inspection_recorded",
+            "created_at": "2026-12-07T08:07:00",
+            "payload": {
+                "day": day,
+                "model": "gpt-4o-mini",
+                "status": "ok",
+                "summary": "all good",
+            },
+        },
+    ]
+
+    res1 = panel.apply_sync_events("mac", events)
+    assert res1["applied"] == 11
+    assert res1["skipped_duplicate"] == 0
+    assert len(res1["acked_event_ids"]) == 11
+
+    # Duplicate replay is strictly idempotent
+    res2 = panel.apply_sync_events("mac", events)
+    assert res2["applied"] == 0
+    assert res2["skipped_duplicate"] == 11
+    assert res2["acked_event_ids"] == res1["acked_event_ids"]
+
+    snap = panel.snapshot(day, materialize=False)
+    by_name = {t["name"]: t for t in snap["tasks"]}
+    assert by_name["mac_site"]["status"] == "done"
+    assert by_name["mac_site"]["site_node"] == "mac"
+    assert by_name["mac_site"]["last_balance"] == pytest.approx(42.5)
+    assert by_name["mac_two"]["site_health_status"] == "suppressed"
+    assert panel.get_latest_ai_inspection(day)["summary"] == "all good"
+    assert len(panel.tasks("2026-12-08")) == 2
+
+    # Site deletion cleans rows and records tombstone
+    del_res = panel.apply_sync_events(
+        "mac",
+        [{"event_id": "ev-del", "kind": "site_deleted", "payload": {"site": "mac_two"}}],
+    )
+    assert del_res["applied"] == 1
+    assert "mac_two" not in {t["name"] for t in panel.tasks(day)}
+    assert "mac_two" in panel.get_deleted_site_names()
+
+
+def test_panel_delta_export_and_apply_roundtrip(tmp_path: Path) -> None:
+    panel = SystemStore(tmp_path / "panel.db")
+    win_store = SystemStore(tmp_path / "win.db")
+    day = "2026-12-07"
+
+    panel.upsert_task(day, "win_a", "https://wa.example.com", status="done", node="win")
+    panel.upsert_task(day, "win_b", "https://wb.example.com", status="pending", node="win")
+    panel.upsert_task(day, "mac_only", "https://ma.example.com", status="done", node="mac")
+    panel.upsert_task(day, "obsolete_win", "https://old.example.com", status="pending", node="win")
+    panel.set_config("site_timeout_s", "90")
+    panel.delete_site("obsolete_win")
+
+    win_store.upsert_task(day, "win_a", "https://wa.example.com", status="pending", node="win")
+    win_store.upsert_task(day, "obsolete_win", "https://old.example.com", status="pending", node="win")
+
+    delta = panel.export_node_delta("win", day=day)
+    site_names = {s["name"] for s in delta["sites"]}
+    assert site_names == {"win_a", "win_b"}
+    assert "mac_only" not in site_names
+    assert "obsolete_win" in {d["name"] for d in delta["deleted_sites"]}
+
+    stats = win_store.apply_panel_delta(delta)
+    assert stats["sites"] == 2
+    assert stats["deleted"] >= 1
+    win_tasks = {t["name"]: t for t in win_store.tasks(day)}
+    assert win_tasks["win_a"]["status"] == "done"
+    assert "win_b" in win_tasks
+    assert "obsolete_win" not in win_tasks
+    assert win_store.get_config("site_timeout_s") == "90"
+
+
+def test_http_single_db_sync_and_unified_panel_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+    import urllib.error
+
+    monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_MODE", "remote")
+    monkeypatch.setenv("DAILY_CHECKIN_PANEL_AUTHORITY", "single_db")
+    monkeypatch.setenv("DAILY_CHECKIN_DATA_DIR", str(tmp_path / "panel_data"))
+    monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_DB", str(tmp_path / "panel_data" / "dispatch.db"))
+    monkeypatch.setenv("DAILY_CHECKIN_NO_AUTH", "1")
+
+    panel_store = SystemStore(tmp_path / "panel_data" / "system.db")
+    creds = FileCredentials(tmp_path / "panel_data" / "creds.json")
+    app = CheckinWebApp(store=panel_store, credentials=creds, require_auth=False)
+    tok_mac = app.dispatch.add_node("mac", "http://127.0.0.1:18766")
+    tok_win = app.dispatch.add_node("win", "http://127.0.0.1:18767")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), app.handler())
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    base_url = f"http://127.0.0.1:{server.server_port}"
+
+    try:
+        # Unauthenticated sync endpoints must fail with 401
+        bad_req = urllib.request.Request(
+            f"{base_url}/api/sync/events",
+            data=json.dumps({"events": []}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-Node-Token": "wrong"},
+            method="POST",
+        )
+        with pytest.raises(urllib.error.HTTPError) as exc_info:
+            urllib.request.urlopen(bad_req, timeout=5)
+        assert exc_info.value.code == 401
+
+        mac_store = SystemStore(tmp_path / "mac.db")
+        win_store = SystemStore(tmp_path / "win.db")
+        day = time.strftime("%Y-%m-%d")
+
+        mac_outbox = EventOutbox(mac_store, node="mac")
+        mac_outbox.enqueue(
+            "site_upserted",
+            {"site": "mac_one", "url": "https://m1.example.com", "day": day},
+        )
+        mac_outbox.enqueue(
+            "task_result",
+            {"site": "mac_one", "day": day, "status": "done", "reason": ""},
+        )
+        win_outbox = EventOutbox(win_store, node="win")
+        win_outbox.enqueue(
+            "site_upserted",
+            {"site": "win_one", "url": "https://w1.example.com", "day": day},
+        )
+
+        res_mac = push_outbox_events(base_url, tok_mac, "mac", mac_outbox)
+        res_win = push_outbox_events(base_url, tok_win, "win", win_outbox)
+        assert res_mac["acked"] == 2
+        assert res_win["acked"] == 1
+        assert mac_outbox.pending_count() == 0
+        assert win_outbox.pending_count() == 0
+
+        # Panel /api/state serves unified rows directly from single authoritative DB
+        with urllib.request.urlopen(f"{base_url}/api/state", timeout=5) as resp:
+            state = json.loads(resp.read().decode("utf-8"))
+        assert state["dispatch"]["authority"] == "single_db"
+        by_name = {row["name"]: row for row in state["tasks"]}
+        assert by_name["mac_one"]["node"] == "mac"
+        assert by_name["mac_one"]["status"] == "done"
+        assert by_name["win_one"]["node"] == "win"
+        assert by_name["win_one"]["status"] == "pending"
+
+        # Panel manual complete writes single DB directly + enqueues propagation
+        complete_req = urllib.request.Request(
+            f"{base_url}/api/tasks/complete",
+            data=json.dumps({"name": "win_one", "day": day}).encode("utf-8"),
+            headers={"Content-Type": "application/json", "X-CSRF-Token": app.csrf},
+            method="POST",
+        )
+        with urllib.request.urlopen(complete_req, timeout=5) as resp:
+            comp_data = json.loads(resp.read().decode("utf-8"))
+        assert comp_data["ok"] is True
+        assert comp_data["status"] == "done"
+        assert comp_data["node"] == "win"
+
+        # Win node pulls panel delta and sees manual completion
+        pull_res = pull_panel_delta(base_url, tok_win, "win", win_store, day=day)
+        assert pull_res["ok"] is True
+        win_rows = {row["name"]: row for row in win_store.tasks(day)}
+        assert win_rows["win_one"]["status"] == "done"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_dispatch_agent_sync_db_respects_sync_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import urlparse
+
+    data_dir = tmp_path / "agent_data"
+    data_dir.mkdir(parents=True)
+    db_path = data_dir / "system.db"
+    monkeypatch.setenv("DAILY_CHECKIN_DB", str(db_path))
+    monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "events")
+    monkeypatch.setenv("DAILY_CHECKIN_PANEL_AUTHORITY", "single_db")
+    monkeypatch.setenv("DAILY_CHECKIN_NODE_NAME", "win")
+
+    store = SystemStore(db_path)
+    enqueue_best_effort(
+        store,
+        "site_upserted",
+        {"site": "win_demo", "url": "https://wd.example.com", "day": "2026-12-07"},
+        node="win",
+    )
+
+    received: list[tuple[str, dict]] = []
+
+    class _SyncStubHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
+            received.append((self.path, body))
+            acked = [ev["event_id"] for ev in body.get("events", [])]
+            raw = json.dumps({"ok": True, "acked_event_ids": acked}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            path = urlparse(self.path).path
+            if path == "/api/sync/pull":
+                raw = json.dumps(
+                    {"ok": True, "sites": [], "tasks": [], "configs": {}, "deleted_sites": []}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SyncStubHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_BIND", "127.0.0.1")
+        monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_PORT", "0")
+        monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_TOKEN", "tok-win")
+        monkeypatch.setenv(
+            "DAILY_CHECKIN_DISPATCH_CALLBACK_URL", f"http://127.0.0.1:{srv.server_port}"
+        )
+
+        agent = DispatchAgent()
+        scp_calls: list[list[str]] = []
+        monkeypatch.setattr(agent, "_run_sync_command", lambda cmd, timeout_s=120: scp_calls.append(cmd))
+
+        agent._sync_db()
+        assert len(received) == 1
+        assert received[0][1]["node"] == "win"
+        assert EventOutbox(store, node="win").pending_count() == 0
+        assert scp_calls == []  # events mode must skip legacy scp
+
+        # dual mode emits events AND runs legacy sync script
+        monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "dual")
+        agent._sync_db()
+        assert len(scp_calls) == 1
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+def test_concurrency_helpers_cli_and_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert engine.clamp_concurrency(0) == 1
+    assert engine.clamp_concurrency(-3) == 1
+    assert engine.clamp_concurrency(3) == 3
+    assert engine.clamp_concurrency(16) == 4
+    assert engine.clamp_concurrency("bad") == 1
+
+    assert engine.is_concurrency_safe(SiteAdapter("a", "https://a.example.com", kind="browser")) is True
+    assert engine.is_concurrency_safe(SiteAdapter("b", "https://b.example.com", kind="newapi_profile")) is True
+    assert engine.is_concurrency_safe(
+        SiteAdapter("c", "https://c.example.com", kind="browser", use_native_click=True)
+    ) is False
+    assert engine.is_concurrency_safe(SiteAdapter("d", "https://d.example.com", kind="xmiaom")) is False
+    assert engine.is_concurrency_safe(SiteAdapter("e", "https://e.example.com", kind="pool")) is False
+
+    args = engine.parse_cli_args(["--concurrency", "3", "--only", "alpha"])
+    assert args.concurrency == 3
+
+    monkeypatch.setenv("DAILY_CHECKIN_LOG_DIR", str(tmp_path / "logs"))
+    _runtime.reload_env()
+    task_projection.write_last_run_status(
+        exit_code=0,
+        cdp={"http": "http://127.0.0.1:9222"},
+        results=[CheckinResult(status="OK", site="alpha", detail="signed", latency_ms=250)],
+        telemetry={"concurrency": 3, "parallel_sites": 1, "total_ms": 300},
+    )
+    saved = json.loads((tmp_path / "logs" / "last-attempt.json").read_text(encoding="utf-8"))
+    assert saved["telemetry"]["concurrency"] == 3
+    assert saved["telemetry"]["parallel_sites"] == 1
+
+
+def test_runner_bounded_concurrency_and_outbox_emission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db_path = tmp_path / "data" / "system.db"
+    monkeypatch.setenv("DAILY_CHECKIN_DB", str(db_path))
+    monkeypatch.setenv("DAILY_CHECKIN_LOG_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "events")
+    monkeypatch.delenv("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", raising=False)
+    monkeypatch.delenv("DAILY_CHECKIN_DISPATCH_TOKEN", raising=False)
+    _runtime.reload_env()
+
+    today = time.strftime("%Y-%m-%d")
+    task_file = tmp_path / f"{today}.md"
+    task_file.write_text(
+        "\n".join(
+            [
+                "- [ ] #task #日常 [s1](https://s1.example.com)",
+                "- [ ] #task #日常 [s2](https://s2.example.com)",
+                "- [ ] #task #日常 [s3](https://s3.example.com)",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    adapters = {
+        "s1": SiteAdapter("s1", "https://s1.example.com", kind="browser"),
+        "s2": SiteAdapter("s2", "https://s2.example.com", kind="browser"),
+        "s3": SiteAdapter("s3", "https://s3.example.com", kind="browser"),
+    }
+
+    store = SystemStore(db_path)
+    for ad in adapters.values():
+        store.upsert_task(today, ad.name, ad.url, status="pending", node=current_node_name())
+
+    class _FakeBrowser:
+        contexts: list = []
+
+    class _FakeHolder:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def stop(self):
+            pass
+
+    monkeypatch.setattr(engine, "discover_cdp_endpoint", lambda **kw: {"http": "http://127.0.0.1:9222", "headless": False})
+    monkeypatch.setattr(engine, "PlaywrightHolder", _FakeHolder)
+    monkeypatch.setattr(engine, "safe_connect", lambda p: asyncio.sleep(0, result=_FakeBrowser()))
+    monkeypatch.setattr(engine, "ensure_connected", lambda p, b, ep: asyncio.sleep(0, result=(b, False)))
+    monkeypatch.setattr(engine, "page_ids", lambda b: set())
+
+    tab_seq = 0
+
+    async def fake_open_tab():
+        nonlocal tab_seq
+        tab_seq += 1
+        return f"tab-{tab_seq}"
+
+    async def fake_find_page(browser, tab_id, pre):
+        return SimpleNamespace(url="https://example.com")
+
+    active_now = 0
+    max_active = 0
+
+    async def fake_checkin_on_page(page, adapter, browser=None):
+        nonlocal active_now, max_active
+        active_now += 1
+        max_active = max(max_active, active_now)
+        try:
+            await asyncio.sleep(0.65)
+            return CheckinResult(status="OK", site=adapter.name, detail=f"ok:{adapter.name}")
+        finally:
+            active_now -= 1
+
+    async def fake_noop(*args, **kwargs):
+        return 0
+
+    monkeypatch.setattr(engine, "silent_open_tab", fake_open_tab)
+    monkeypatch.setattr(engine, "find_temp_page", fake_find_page)
+    monkeypatch.setattr(engine, "checkin_on_page", fake_checkin_on_page)
+    monkeypatch.setattr(engine, "close_extra_pages", fake_noop)
+    monkeypatch.setattr(engine, "silent_close_tab", fake_noop)
+    monkeypatch.setattr(engine, "safe_disconnect", fake_noop)
+    monkeypatch.setattr(engine, "SITE_ADAPTERS", list(adapters.values()))
+    monkeypatch.setattr(engine, "resolve_site", lambda name, url: adapters.get(name))
+
+    ec = asyncio.run(
+        engine.run(
+            [
+                "--task-file",
+                str(task_file),
+                "--site-timeout",
+                "30",
+                "--batch-timeout",
+                "120",
+                "--concurrency",
+                "3",
+            ]
+        )
+    )
+    assert ec == 0
+    assert max_active >= 2  # verified parallel execution occurred
+
+    saved = json.loads((tmp_path / "logs" / "last-attempt.json").read_text(encoding="utf-8"))
+    assert saved["ok"] == 3
+    assert saved["telemetry"]["concurrency"] == 3
+    assert saved["telemetry"]["parallel_sites"] == 3
+    assert saved["telemetry"]["serial_sites"] == 0
+    assert saved["telemetry"]["outbox_enqueued"] >= 7  # 3*(task_result+health) + run_recorded
+
+    pending_events = EventOutbox(store).pending(limit=20)
+    kinds = {ev["kind"] for ev in pending_events}
+    assert {"task_result", "site_health_updated", "run_recorded"}.issubset(kinds)

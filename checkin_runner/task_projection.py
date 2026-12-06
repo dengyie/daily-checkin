@@ -501,6 +501,7 @@ def write_last_run_status(
     scope: str = "full",
     target_sites: list[str] | None = None,
     update_business_run: bool = True,
+    telemetry: dict[str, Any] | None = None,
 ) -> None:
     """Atomically record every attempt and, when applicable, the business run."""
     ok = sum(1 for r in (results or []) if r.status == "OK")
@@ -547,6 +548,8 @@ def write_last_run_status(
         "failure_counts": failure_counts,
         "projection_failure_counts": projection_failure_counts,
     }
+    if telemetry:
+        payload["telemetry"] = dict(telemetry)
     try:
         LAST_ATTEMPT_STATUS.parent.mkdir(parents=True, exist_ok=True)
         targets = [LAST_ATTEMPT_STATUS]

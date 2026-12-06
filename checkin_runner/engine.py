@@ -19,8 +19,18 @@ from checkin_core.providers import LegacyBrowserProvider
 from checkin_core.providers import ProviderContext
 from checkin_core.providers import WisartProvider
 from checkin_core.notify import notify_daily_summary
+from checkin_core.outbox import (
+    EventOutbox,
+    enqueue_best_effort,
+    outbox_enabled,
+)
 from checkin_core.registry import ProviderRegistry
 from checkin_core.store import store_from_env
+from checkin_core.sync_protocol import (
+    current_node_name,
+    push_outbox_events,
+    sync_mode,
+)
 if sys.platform != 'win32':
     import fcntl
 else:
@@ -1047,6 +1057,46 @@ async def checkin_on_page(
     return await _enrich_result_balance(page, adapter, result)
 
 
+CONCURRENCY_SAFE_KINDS = frozenset({
+    "browser",
+    "newapi_profile",
+    "agentrouter",
+    "tabitoken",
+    "justwoker",
+    "gorouter",
+    "mzlone",
+    "ultrarouter",
+    "abnt",
+    "relayfor",
+    "darkforger",
+    "ilovecat",
+    "jianzhile",
+    "nailao",
+    "pmcat",
+    "howtofix",
+    "liuguang",
+    "91token",
+    "xiebanle",
+    "mengmaai",
+})
+
+
+def clamp_concurrency(value: object) -> int:
+    """Clamp requested tab concurrency to the safe bounded range [1, 4]."""
+    try:
+        parsed = int(value) if value not in (None, "") else 1
+    except (TypeError, ValueError):
+        parsed = 1
+    return max(1, min(4, parsed))
+
+
+def is_concurrency_safe(adapter: SiteAdapter) -> bool:
+    """Return True when an adapter can run safely in an isolated tab pool."""
+    if bool(getattr(adapter, "use_native_click", False)):
+        return False
+    return str(getattr(adapter, "kind", "browser") or "browser") in CONCURRENCY_SAFE_KINDS
+
+
 def parse_cli_args(argv: list[str] | None = None):
     import argparse
 
@@ -1106,6 +1156,12 @@ def parse_cli_args(argv: list[str] | None = None):
         action="store_true",
         help="Health self-check only (read-only): CDP/API/FE/SQLite/7-day failures/"
         "cron sync/state files. Never starts Chrome or runs check-ins.",
+    )
+    ap.add_argument(
+        "--concurrency",
+        type=int,
+        default=clamp_concurrency(os.environ.get("DAILY_CHECKIN_CONCURRENCY", "1")),
+        help="Max concurrent tabs for concurrency-safe sites (1-4; default 1).",
     )
     return ap.parse_args(argv)
 
@@ -1610,8 +1666,16 @@ async def run(argv: list[str] | None = None) -> int:
         return 2
 
     results: list[CheckinResult] = []
+    run_started = time.monotonic() if "run_started" not in locals() else run_started
     run_id = store.create_run(today_str, source, endpoint)
     hard_error: tuple[int, str] | None = None
+    concurrency = clamp_concurrency(
+        getattr(args, "concurrency", os.environ.get("DAILY_CHECKIN_CONCURRENCY", "1"))
+    )
+    outbox_enqueued = 0
+    parallel_sites_count = 0
+    serial_sites_count = 0
+    emit_outbox = outbox_enabled() or sync_mode() in ("events", "dual")
     site_timeout = float(getattr(args, "site_timeout", SITE_TIMEOUT_S) or 0) or SITE_TIMEOUT_S
     batch_timeout = float(getattr(args, "batch_timeout", BATCH_TIMEOUT_S) or 0) or BATCH_TIMEOUT_S
     batch_deadline = run_started + batch_timeout
@@ -1664,8 +1728,59 @@ async def run(argv: list[str] | None = None) -> int:
             return 2
 
         try:
-            def abort_remaining(start_index: int, detail: str) -> None:
-                for aborted in pending[start_index:]:
+            completed_sites: set[str] = set()
+            abort_stop = False
+            tab_lock = asyncio.Lock()
+            persist_lock = asyncio.Lock()
+
+            def _emit_site_outbox(name: str, db_status: str, db_reason: str, result: CheckinResult, *, only_if_not_done: bool = False) -> None:
+                nonlocal outbox_enqueued
+                if not emit_outbox:
+                    return
+                if enqueue_best_effort(
+                    store,
+                    "task_result",
+                    {
+                        "day": today_str,
+                        "site": name,
+                        "status": db_status,
+                        "reason": db_reason,
+                        "only_if_not_done": only_if_not_done,
+                    },
+                ):
+                    outbox_enqueued += 1
+                if enqueue_best_effort(
+                    store,
+                    "site_health_updated",
+                    {"site": name, "status": result.status, "reason": result.reason or ""},
+                ):
+                    outbox_enqueued += 1
+                bal = getattr(result, "balance", None)
+                if result.ok and bal is not None:
+                    bal_payload = (
+                        dict(bal)
+                        if isinstance(bal, dict)
+                        else {
+                            "amount": getattr(bal, "amount", None),
+                            "raw_text": getattr(bal, "raw_text", ""),
+                            "currency": getattr(bal, "currency", "USD"),
+                            "source": getattr(bal, "source", "api"),
+                            "reward_amount": getattr(bal, "reward_amount", None),
+                            "reward_text": getattr(bal, "reward_text", ""),
+                        }
+                    )
+                    if enqueue_best_effort(
+                        store,
+                        "balance_recorded",
+                        {"site": name, "day": today_str, "balance": bal_payload},
+                    ):
+                        outbox_enqueued += 1
+
+            def _abort_adapters(adapters_to_abort: list[SiteAdapter], detail: str) -> None:
+                for aborted in adapters_to_abort:
+                    if aborted.name in completed_sites:
+                        continue
+                    completed_sites.add(aborted.name)
                     aborted_result = fail_result(
                         "batch_aborted", detail=detail, site=aborted.name,
                         adapter=aborted.kind, provider="legacy_browser", stage="infra",
@@ -1678,6 +1793,17 @@ async def run(argv: list[str] | None = None) -> int:
                             today_str, aborted.name, "failed", "batch_aborted"
                         )
                         store.add_run_item(run_id, aborted_result)
+                        if emit_outbox:
+                            enqueue_best_effort(
+                                store,
+                                "task_result",
+                                {
+                                    "day": today_str,
+                                    "site": aborted.name,
+                                    "status": "failed",
+                                    "reason": "batch_aborted",
+                                },
+                            )
                     except Exception as abort_store_err:
                         print(
                             f"  ! abort store write failed [{aborted.name}]: {abort_store_err}",
@@ -1686,12 +1812,18 @@ async def run(argv: list[str] | None = None) -> int:
                     append_checkin_log(aborted_result, today_str)
                     results.append(aborted_result)
 
-            for adapter_index, adapter in enumerate(pending):
+            def abort_remaining(start_index: int, detail: str) -> None:
+                _abort_adapters(pending[start_index:], detail)
+
+            async def _execute_one_site(adapter: SiteAdapter, *, is_parallel: bool = False) -> None:
+                nonlocal browser, hard_error, abort_stop, parallel_sites_count, serial_sites_count
+                if abort_stop:
+                    return
                 remaining = batch_deadline - time.monotonic()
                 if remaining <= BATCH_CLEANUP_RESERVE_S:
                     hard_error = (2, f"batch_timeout:{batch_timeout:.0f}s")
-                    abort_remaining(adapter_index, hard_error[1])
-                    break
+                    abort_stop = True
+                    return
                 # 站点可在 yaml 里申请更长的 wall clock (0 = 用批次默认值):
                 # xmiaom 每次签到都要 logout+SSO, 失败重试一次需要两轮 SSO 预算。
                 site_budget = float(getattr(adapter, "site_timeout_s", 0) or 0) or site_timeout
@@ -1701,23 +1833,25 @@ async def run(argv: list[str] | None = None) -> int:
                 name = adapter.name
                 print(f"Running {name} [{adapter.kind}]...", flush=True)
                 tab_id = None
-                # Reconnect if Chrome/WS dropped mid-batch (never launch a new browser).
-                try:
-                    browser, reconn = await ensure_connected(p, browser, endpoint)
-                    if reconn:
-                        print("  reconnected CDP mid-batch", flush=True)
-                except Exception as e:
-                    print(f"  ! CDP reconnect failed: {e} — aborting remaining sites", flush=True)
-                    hard_error = (2, f"cdp_lost:{e}"[:120])
-                    abort_remaining(adapter_index, hard_error[1])
-                    break
-                pre_page_ids = page_ids(browser)
+                async with tab_lock:
+                    # Reconnect if Chrome/WS dropped mid-batch (never launch a new browser).
+                    try:
+                        browser, reconn = await ensure_connected(p, browser, endpoint)
+                        if reconn:
+                            print("  reconnected CDP mid-batch", flush=True)
+                    except Exception as e:
+                        print(f"  ! CDP reconnect failed: {e} — aborting remaining sites", flush=True)
+                        hard_error = (2, f"cdp_lost:{e}"[:120])
+                        abort_stop = True
+                        return
+                    pre_page_ids = page_ids(browser)
                 result = fail_result("not_started", site=name, adapter=adapter.kind)
                 t0 = time.monotonic()
                 try:
-                    tab_id = await silent_open_tab()
-                    await asyncio.sleep(0.4)
-                    page = await find_temp_page(browser, tab_id, pre_page_ids)
+                    async with tab_lock:
+                        tab_id = await silent_open_tab()
+                        await asyncio.sleep(0.4)
+                        page = await find_temp_page(browser, tab_id, pre_page_ids)
                     if page is None:
                         result = fail_result(
                             "no_temp_page",
@@ -1763,122 +1897,131 @@ async def run(argv: list[str] | None = None) -> int:
                             adapter=result.adapter or adapter.kind,
                             latency_ms=result.latency_ms,
                         )
-                    # 窗口未开/未到期(如 fengwind 北京 <08:00): 不是业务失败,保持
-                    # daily_tasks=pending 供后续批次(如 cron 08:00 后)正常重跑,
-                    # 不标 done 也不标 failed,同时跳过 health 记录(非真实故障)。
-                    if result.keep_pending:
-                        result.projection_status = "not_attempted"
-                        result.projection_reason = ""
-                        print(
-                            f"  ! keep pending [{name}]: {result.reason or 'window_not_open'}",
-                            flush=True,
-                        )
-                        try:
-                            store.set_task_result(today_str, name, "pending", only_if_not_done=True)
-                        except Exception as db_err:
-                            print(f"  ! set_task_result pending failed [{name}]: {db_err}", flush=True)
-                        append_checkin_log(result, today_str)
-                        try:
-                            store.add_run_item(run_id, result)
-                        except Exception as audit_err:
+                    async with persist_lock:
+                        completed_sites.add(name)
+                        if is_parallel:
+                            parallel_sites_count += 1
+                        else:
+                            serial_sites_count += 1
+                        # 窗口未开/未到期(如 fengwind 北京 <08:00): 不是业务失败,保持
+                        # daily_tasks=pending 供后续批次(如 cron 08:00 后)正常重跑,
+                        # 不标 done 也不标 failed,同时跳过 health 记录(非真实故障)。
+                        if result.keep_pending:
+                            result.projection_status = "not_attempted"
+                            result.projection_reason = ""
                             print(
-                                f"  ! add_run_item failed [{name}]: {audit_err}",
+                                f"  ! keep pending [{name}]: {result.reason or 'window_not_open'}",
                                 flush=True,
                             )
-                        results.append(result)
-                        continue
-                    # Health must observe the final business result, including
-                    # the empty-confirmation safety demotion above.
-                    record_site_health_best_effort(store, name, result)
-                    print(
-                        f"[{name}] {result.msg()} ({result.latency_ms/1000:.1f}s) "
-                        f"adapter={result.adapter} detail={result.detail!r}",
-                        flush=True,
-                    )
-                    if result.ok:
-                        if projection_available:
-                            # Always re-read disk so Obsidian/hand edits are not clobbered.
                             try:
-                                tasks_content, changed = apply_task_success(task_file_path, name)
-                            except (FileNotFoundError, OSError):
-                                changed = False
-                                tasks_content = ""
-                            if changed:
-                                result.marked = True
-                                print(f"  ✓ marked task file: [{name}]", flush=True)
-                            elif re.search(
-                                rf"(?m)^\s*-\s*\[[xX]\]\s*#task\s*#日常\s*\[{re.escape(name)}\]",
-                                tasks_content,
-                            ):
-                                result.marked = True
-                                print(f"  · already marked: [{name}]", flush=True)
+                                store.set_task_result(today_str, name, "pending", only_if_not_done=True)
+                                _emit_site_outbox(name, "pending", result.reason or "", result, only_if_not_done=True)
+                            except Exception as db_err:
+                                print(f"  ! set_task_result pending failed [{name}]: {db_err}", flush=True)
+                            append_checkin_log(result, today_str)
+                            try:
+                                store.add_run_item(run_id, result)
+                            except Exception as audit_err:
+                                print(
+                                    f"  ! add_run_item failed [{name}]: {audit_err}",
+                                    flush=True,
+                                )
+                            results.append(result)
+                            return
+                        # Health must observe the final business result, including
+                        # the empty-confirmation safety demotion above.
+                        record_site_health_best_effort(store, name, result)
+                        print(
+                            f"[{name}] {result.msg()} ({result.latency_ms/1000:.1f}s) "
+                            f"adapter={result.adapter} detail={result.detail!r}",
+                            flush=True,
+                        )
+                        if result.ok:
+                            if projection_available:
+                                # Always re-read disk so Obsidian/hand edits are not clobbered.
+                                try:
+                                    tasks_content, changed = apply_task_success(task_file_path, name)
+                                except (FileNotFoundError, OSError):
+                                    changed = False
+                                    tasks_content = ""
+                                if changed:
+                                    result.marked = True
+                                    print(f"  ✓ marked task file: [{name}]", flush=True)
+                                elif re.search(
+                                    rf"(?m)^\s*-\s*\[[xX]\]\s*#task\s*#日常\s*\[{re.escape(name)}\]",
+                                    tasks_content,
+                                ):
+                                    result.marked = True
+                                    print(f"  · already marked: [{name}]", flush=True)
+                                else:
+                                    result.projection_status = "failed"
+                                    result.projection_reason = f"task_projection_missing:{name}"
+                                    result.business_status = result.status
+                                    result.business_reason = result.reason
+                                    print(
+                                        f"  ! task projection failed; business result retained [{name}]",
+                                        flush=True,
+                                    )
                             else:
                                 result.projection_status = "failed"
-                                result.projection_reason = f"task_projection_missing:{name}"
+                                result.projection_reason = f"task_projection_unavailable:{task_file_path}"
                                 result.business_status = result.status
                                 result.business_reason = result.reason
                                 print(
-                                    f"  ! task projection failed; business result retained [{name}]",
+                                    f"  ! Obsidian projection unavailable; business result retained [{name}]",
                                     flush=True,
                                 )
-                        else:
-                            result.projection_status = "failed"
-                            result.projection_reason = f"task_projection_unavailable:{task_file_path}"
-                            result.business_status = result.status
-                            result.business_reason = result.reason
-                            print(
-                                f"  ! Obsidian projection unavailable; business result retained [{name}]",
-                                flush=True,
-                            )
-                        if result.marked:
-                            result.projection_status = "succeeded"
-                            result.projection_reason = ""
-                        try:
-                            store.set_task_result(today_str, name, "done")
-                            if getattr(result, "balance", None):
-                                store.record_site_balance(name, today_str, result.balance)
-                        except Exception as db_err:
-                            # SQLite write failed (timeout/disk-full) AFTER the
-                            # sign-in actually succeeded. Rethrowing here would
-                            # flip this real OK into FAIL:crash in the DB; the
-                            # Obsidian note is already marked [x]. Keep result OK.
-                            print(f"  ! set_task_result done failed [{name}]: {db_err}", flush=True)
-                    else:
-                        fail_tag = result.reason or result.detail or "fail"
-                        if projection_available:
-                            try:
-                                tasks_content, fch = apply_task_failure(
-                                    task_file_path, name, fail_tag
-                                )
-                            except (FileNotFoundError, OSError):
-                                fch = False
-                            if fch:
+                            if result.marked:
                                 result.projection_status = "succeeded"
                                 result.projection_reason = ""
-                                print(f"  ✗ doc #auto-fail:{fail_tag} [{name}]", flush=True)
-                            else:
-                                result.projection_status = "failed"
-                                result.projection_reason = f"task_projection_missing:{name}"
-                                print(f"  ! task projection failed; continuing [{name}]", flush=True)
+                            try:
+                                store.set_task_result(today_str, name, "done")
+                                if getattr(result, "balance", None):
+                                    store.record_site_balance(name, today_str, result.balance)
+                                _emit_site_outbox(name, "done", "", result)
+                            except Exception as db_err:
+                                # SQLite write failed (timeout/disk-full) AFTER the
+                                # sign-in actually succeeded. Rethrowing here would
+                                # flip this real OK into FAIL:crash in the DB; the
+                                # Obsidian note is already marked [x]. Keep result OK.
+                                print(f"  ! set_task_result done failed [{name}]: {db_err}", flush=True)
                         else:
-                            # Failure + projection unavailable is still a failed
-                            # projection: keep projection_failure_counts symmetric
-                            # with the success path (both count unavailable sinks).
-                            result.projection_status = "failed"
-                            result.projection_reason = f"task_projection_unavailable:{task_file_path}"
-                            print(f"  ! Obsidian projection unavailable; continuing [{name}]", flush=True)
+                            fail_tag = result.reason or result.detail or "fail"
+                            if projection_available:
+                                try:
+                                    tasks_content, fch = apply_task_failure(
+                                        task_file_path, name, fail_tag
+                                    )
+                                except (FileNotFoundError, OSError):
+                                    fch = False
+                                if fch:
+                                    result.projection_status = "succeeded"
+                                    result.projection_reason = ""
+                                    print(f"  ✗ doc #auto-fail:{fail_tag} [{name}]", flush=True)
+                                else:
+                                    result.projection_status = "failed"
+                                    result.projection_reason = f"task_projection_missing:{name}"
+                                    print(f"  ! task projection failed; continuing [{name}]", flush=True)
+                            else:
+                                # Failure + projection unavailable is still a failed
+                                # projection: keep projection_failure_counts symmetric
+                                # with the success path (both count unavailable sinks).
+                                result.projection_status = "failed"
+                                result.projection_reason = f"task_projection_unavailable:{task_file_path}"
+                                print(f"  ! Obsidian projection unavailable; continuing [{name}]", flush=True)
+                            try:
+                                store.set_task_result(today_str, name, "failed", result.reason or "fail")
+                                _emit_site_outbox(name, "failed", result.reason or "fail", result)
+                            except Exception as db_err:
+                                print(f"  ! set_task_result failed write failed [{name}]: {db_err}", flush=True)
+                        append_checkin_log(result, today_str)
+                        # Audit row must not escape and overwrite a committed business
+                        # result. add_run_item failure is logged, never fatal here.
                         try:
-                            store.set_task_result(today_str, name, "failed", result.reason or "fail")
-                        except Exception as db_err:
-                            print(f"  ! set_task_result failed write failed [{name}]: {db_err}", flush=True)
-                    append_checkin_log(result, today_str)
-                    # Audit row must not escape and overwrite a committed business
-                    # result. add_run_item failure is logged, never fatal here.
-                    try:
-                        store.add_run_item(run_id, result)
-                    except Exception as audit_err:
-                        print(f"  ! add_run_item failed [{name}]: {audit_err}", flush=True)
-                    results.append(result)
+                            store.add_run_item(run_id, result)
+                        except Exception as audit_err:
+                            print(f"  ! add_run_item failed [{name}]: {audit_err}", flush=True)
+                        results.append(result)
                 except Exception as e:
                     result = fail_result(
                         "crash",
@@ -1887,43 +2030,52 @@ async def run(argv: list[str] | None = None) -> int:
                         adapter=adapter.kind,
                         latency_ms=int((time.monotonic() - t0) * 1000),
                     )
-                    print(f"[{name}] {result.msg()}", flush=True)
-                    if projection_available:
-                        try:
-                            tasks_content, fch = apply_task_failure(
-                                task_file_path, name, result.reason or "crash"
-                            )
-                        except (FileNotFoundError, OSError):
-                            fch = False
-                        if fch:
-                            result.projection_status = "succeeded"
-                            result.projection_reason = ""
-                            print(f"  ✗ doc #auto-fail:crash [{name}]", flush=True)
+                    async with persist_lock:
+                        completed_sites.add(name)
+                        if is_parallel:
+                            parallel_sites_count += 1
                         else:
+                            serial_sites_count += 1
+                        print(f"[{name}] {result.msg()}", flush=True)
+                        if projection_available:
+                            try:
+                                tasks_content, fch = apply_task_failure(
+                                    task_file_path, name, result.reason or "crash"
+                                )
+                            except (FileNotFoundError, OSError):
+                                fch = False
+                            if fch:
+                                result.projection_status = "succeeded"
+                                result.projection_reason = ""
+                                print(f"  ✗ doc #auto-fail:crash [{name}]", flush=True)
+                            else:
+                                result.projection_status = "failed"
+                                result.projection_reason = f"task_projection_missing:{name}"
+                                print(f"  ! task projection failed; continuing [{name}]", flush=True)
+                        else:
+                            # Keep projection_status symmetric with success path when
+                            # the durable sink is unavailable on a crash failure.
                             result.projection_status = "failed"
-                            result.projection_reason = f"task_projection_missing:{name}"
-                            print(f"  ! task projection failed; continuing [{name}]", flush=True)
-                    else:
-                        # Keep projection_status symmetric with success path when
-                        # the durable sink is unavailable on a crash failure.
-                        result.projection_status = "failed"
-                        result.projection_reason = f"task_projection_unavailable:{task_file_path}"
-                    append_checkin_log(result, today_str)
-                    # Crash path guard: never overwrite a committed "done".
-                    # If the business result already persisted success before
-                    # the exception, keep it; only mark failed if not yet done.
-                    try:
-                        store.set_task_result(
-                            today_str, name, "failed", result.reason,
-                            only_if_not_done=True,
-                        )
-                    except Exception as db_err:
-                        print(f"  ! set_task_result crash failed [{name}]: {db_err}", flush=True)
-                    try:
-                        store.add_run_item(run_id, result)
-                    except Exception as audit_err:
-                        print(f"  ! add_run_item failed (crash) [{name}]: {audit_err}", flush=True)
-                    results.append(result)
+                            result.projection_reason = f"task_projection_unavailable:{task_file_path}"
+                        append_checkin_log(result, today_str)
+                        # Crash path guard: never overwrite a committed "done".
+                        # If the business result already persisted success before
+                        # the exception, keep it; only mark failed if not yet done.
+                        try:
+                            store.set_task_result(
+                                today_str, name, "failed", result.reason,
+                                only_if_not_done=True,
+                            )
+                            _emit_site_outbox(
+                                name, "failed", result.reason or "crash", result, only_if_not_done=True
+                            )
+                        except Exception as db_err:
+                            print(f"  ! set_task_result crash failed [{name}]: {db_err}", flush=True)
+                        try:
+                            store.add_run_item(run_id, result)
+                        except Exception as audit_err:
+                            print(f"  ! add_run_item failed (crash) [{name}]: {audit_err}", flush=True)
+                        results.append(result)
                 finally:
                     if tab_id:
                         try:
@@ -1936,6 +2088,31 @@ async def run(argv: list[str] | None = None) -> int:
                             print(f"  ! extra page cleanup: {e}", flush=True)
                     await silent_close_tab(tab_id, reason=result.msg())
                     await asyncio.sleep(0.8)
+
+            if concurrency > 1:
+                safe_adapters = [a for a in pending if is_concurrency_safe(a)]
+                serial_adapters = [a for a in pending if not is_concurrency_safe(a)]
+                if safe_adapters:
+                    sem = asyncio.Semaphore(concurrency)
+
+                    async def _bounded_worker(ad: SiteAdapter) -> None:
+                        async with sem:
+                            await _execute_one_site(ad, is_parallel=True)
+
+                    await asyncio.gather(*(_bounded_worker(ad) for ad in safe_adapters))
+                if not abort_stop:
+                    for ad in serial_adapters:
+                        if abort_stop:
+                            break
+                        await _execute_one_site(ad, is_parallel=False)
+                if abort_stop and hard_error is not None:
+                    _abort_adapters(pending, hard_error[1])
+            else:
+                for adapter_index, adapter in enumerate(pending):
+                    await _execute_one_site(adapter, is_parallel=False)
+                    if abort_stop and hard_error is not None:
+                        abort_remaining(adapter_index, hard_error[1])
+                        break
         finally:
             await safe_disconnect(browser)
 
@@ -1943,12 +2120,46 @@ async def run(argv: list[str] | None = None) -> int:
     print_run_summary(results)
     ec, final_reason = finalize_batch_status(results, hard_error)
     store.finish_run(run_id, ec, final_reason)
+    if emit_outbox and enqueue_best_effort(
+        store,
+        "run_recorded",
+        {
+            "day": today_str,
+            "source": source,
+            "exit_code": ec,
+            "reason": final_reason,
+            "cdp": endpoint,
+        },
+    ):
+        outbox_enqueued += 1
+    latencies = [int(getattr(r, "latency_ms", 0) or 0) for r in results]
+    telemetry = {
+        "total_ms": int((time.monotonic() - run_started) * 1000),
+        "concurrency": concurrency,
+        "parallel_sites": parallel_sites_count,
+        "serial_sites": serial_sites_count,
+        "avg_site_ms": int(sum(latencies) / len(latencies)) if latencies else 0,
+        "max_site_ms": max(latencies) if latencies else 0,
+        "outbox_enqueued": outbox_enqueued,
+        "sync_mode": sync_mode(),
+    }
     write_last_run_status(
         exit_code=ec, cdp=endpoint, results=results,
         reason=final_reason, source=source, scope=run_scope,
         target_sites=target_sites,
         update_business_run=should_update_business_run(run_scope, source),
+        telemetry=telemetry,
     )
+    if sync_mode() in ("events", "dual"):
+        cb = os.environ.get("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", "").strip()
+        tok = os.environ.get("DAILY_CHECKIN_DISPATCH_TOKEN", "").strip()
+        if cb and tok:
+            try:
+                await asyncio.to_thread(
+                    push_outbox_events, cb, tok, current_node_name(), EventOutbox(store)
+                )
+            except Exception:
+                pass
     # AI Inspection & Auto-Remediation hook (best-effort, fail-safe)
     ai_report = None
     if source in ("cron", "cli") and run_scope == "full" and hard_error is None:

@@ -947,6 +947,12 @@ class DispatchStore:
                 cache["data"] = data
             return data
 
+        def invalidate() -> None:
+            with lock:
+                cache["at"] = 0.0
+                cache["data"] = None
+
+        wrapped.invalidate = invalidate  # type: ignore[attr-defined]
         return wrapped
 
     def site_node_map(self) -> dict[str, str]:

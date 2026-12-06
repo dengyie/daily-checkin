@@ -40,6 +40,15 @@ try:
 except ImportError:
     msvcrt = None
 
+from checkin_core.outbox import EventOutbox, enqueue_best_effort
+from checkin_core.sync_protocol import (
+    current_node_name,
+    panel_authority,
+    pull_panel_delta,
+    push_outbox_events,
+    sync_mode,
+)
+
 ROOT = Path(__file__).resolve().parents[1]
 
 BIND_ENV = "DAILY_CHECKIN_DISPATCH_BIND"
@@ -665,6 +674,14 @@ class DispatchAgent:
             res = store.revert_task_manually(day, site)
         else:
             res = store.complete_task_manually(day, site)
+        if sync_mode() in ("events", "dual"):
+            status_val = str(res.get("status") or ("done" if action != "revert" else "pending"))
+            reason_val = "manual_reverted" if status_val == "pending" else "manual_confirmed"
+            enqueue_best_effort(
+                store,
+                "task_result",
+                {"day": day, "site": site, "status": status_val, "reason": reason_val},
+            )
         return "done", 0, json.dumps(res, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
     def _run_delete_site(self, body: dict) -> tuple[str, int, str]:
@@ -681,7 +698,10 @@ class DispatchAgent:
         if not site:
             return "failed", 2, "kind=delete_site requires payload.site"
         _log(f"delete site: name={site} ignore_missing={ignore_missing}")
-        res = store_from_env().delete_site(site, ignore_missing=ignore_missing)
+        store = store_from_env()
+        res = store.delete_site(site, ignore_missing=ignore_missing)
+        if sync_mode() in ("events", "dual"):
+            enqueue_best_effort(store, "site_deleted", {"site": site})
         cred_refs = res.get("credential_refs") or (
             [res["credential_ref"]] if res.get("credential_ref") else []
         )
@@ -715,15 +735,29 @@ class DispatchAgent:
             name = str(payload.get("site") or "").strip()
             if not name:
                 return "failed", 2, "kind=add_site requires payload.site"
+            day_str = str(payload.get("day") or self._today())
+            url_str = str(payload.get("url") or "")
+            prov_str = str(payload.get("provider") or "legacy_browser")
+            cm_str = str(payload.get("checkin_mode") or "auto")
+            tags_str = str(payload.get("tags") or "")
             store.upsert_task(
-                str(payload.get("day") or self._today()),
+                day_str,
                 name,
-                str(payload.get("url") or ""),
-                provider=str(payload.get("provider") or "legacy_browser"),
-                checkin_mode=str(payload.get("checkin_mode") or "auto"),
-                tags=str(payload.get("tags") or ""),
+                url_str,
+                provider=prov_str,
+                checkin_mode=cm_str,
+                tags=tags_str,
                 status="pending", source="system",
             )
+            if sync_mode() in ("events", "dual"):
+                enqueue_best_effort(
+                    store,
+                    "site_upserted",
+                    {
+                        "site": name, "url": url_str, "provider": prov_str,
+                        "checkin_mode": cm_str, "tags": tags_str, "day": day_str,
+                    },
+                )
             return "done", 0, json.dumps({"ok": True, "name": name, "action": "add_site"}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         if kind == "update_site":
@@ -737,6 +771,8 @@ class DispatchAgent:
             if not fields:
                 return "failed", 2, "kind=update_site requires at least one field"
             res = store.update_site_config(name, **fields)
+            if sync_mode() in ("events", "dual"):
+                enqueue_best_effort(store, "site_upserted", {"site": name, **fields})
             return "done", 0, json.dumps({"ok": True, "name": name, "action": "update_site", "site": res}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         if kind == "set_credential":
@@ -805,6 +841,19 @@ class DispatchAgent:
                 day=str(payload.get("day") or ""),
                 source="manual",
             )
+            if sync_mode() in ("events", "dual"):
+                enqueue_best_effort(
+                    store,
+                    "balance_recorded",
+                    {
+                        "site": name,
+                        "day": str(payload.get("day") or self._today()),
+                        "amount": amount,
+                        "currency": str(payload.get("currency") or "USD").strip().upper(),
+                        "raw_text": str(payload.get("raw_text") or "").strip(),
+                        "source": "manual",
+                    },
+                )
             return "done", 0, json.dumps({"ok": True, "name": name, "action": "update_balance", "balance": res}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         return "failed", 2, f"unknown config-write kind: {kind}"
@@ -859,34 +908,59 @@ class DispatchAgent:
         _log(f"result reporting exhausted for job #{job_id}; panel reaper will close it")
 
     def _sync_db(self) -> None:
-        # Per-node replica sync to the panel; platform twin scripts keep the
-        # same atomic scp+mv contract (Windows: sync-db-to-panel.ps1).
-        # Concurrent triggers set _sync_dirty so at least one fresh snapshot
-        # runs after an in-flight sync finishes without overlapping transfers.
+        # Per-node sync to the panel: HTTP outbox/delta events (mode='events' or
+        # 'dual') and/or legacy atomic scp+mv scripts (mode='legacy_scp' or 'dual').
+        # Concurrent triggers set _sync_dirty so at least one fresh sync runs
+        # after an in-flight sync finishes without overlapping transfers.
         if not self._sync_lock.acquire(blocking=False):
             with self._sync_dirty_lock:
                 self._sync_dirty = True
             _log("panel DB sync already in flight; coalescing trigger")
             return
         try:
-            if sys.platform == "win32":
-                script = ROOT / "scripts" / "sync-db-to-panel.ps1"
-                cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
-            else:
-                script = ROOT / "scripts" / "sync-db-to-panel-mac.sh"
-                if not script.is_file():
-                    return
-                cmd = ["/bin/zsh", str(script)]
+            mode = sync_mode()
+            cmd: list[str] | None = None
+            if mode in ("legacy_scp", "dual"):
+                if sys.platform == "win32":
+                    script = ROOT / "scripts" / "sync-db-to-panel.ps1"
+                    cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+                else:
+                    script = ROOT / "scripts" / "sync-db-to-panel-mac.sh"
+                    if script.is_file():
+                        cmd = ["/bin/zsh", str(script)]
             while True:
                 with self._sync_dirty_lock:
                     self._sync_dirty = False
-                try:
-                    self._run_sync_command(cmd, timeout_s=120)
-                    _log("panel DB sync ok")
-                except _SyncTimeout as exc:
-                    _log(f"panel DB sync timeout: {exc}")
-                except Exception as exc:
-                    _log(f"panel DB sync error: {type(exc).__name__}: {exc}")
+                if mode in ("events", "dual") and self.callback and self.token:
+                    try:
+                        from checkin_core.store import store_from_env
+                        store = store_from_env()
+                        node = current_node_name()
+                        push_res = push_outbox_events(
+                            self.callback,
+                            self.token,
+                            node,
+                            EventOutbox(store, node=node),
+                        )
+                        if push_res.get("pushed") or push_res.get("acked"):
+                            _log(
+                                f"outbox sync ok pushed={push_res.get('pushed', 0)} "
+                                f"acked={push_res.get('acked', 0)}"
+                            )
+                        if mode == "events" or panel_authority() == "single_db":
+                            pull_res = pull_panel_delta(self.callback, self.token, node, store)
+                            if not pull_res.get("ok"):
+                                _log(f"panel delta pull warning: {pull_res.get('error')}")
+                    except Exception as exc:
+                        _log(f"event sync error: {type(exc).__name__}: {exc}")
+                if cmd is not None:
+                    try:
+                        self._run_sync_command(cmd, timeout_s=120)
+                        _log("panel DB sync ok")
+                    except _SyncTimeout as exc:
+                        _log(f"panel DB sync timeout: {exc}")
+                    except Exception as exc:
+                        _log(f"panel DB sync error: {type(exc).__name__}: {exc}")
                 with self._sync_dirty_lock:
                     if not self._sync_dirty:
                         break
@@ -963,9 +1037,12 @@ class DispatchAgent:
                 today = datetime.date.today().isoformat()
                 if today != last_materialized_day:
                     from checkin_core.store import store_from_env
-                    store_from_env().materialize_day(today)
+                    store = store_from_env()
+                    store.materialize_day(today)
                     last_materialized_day = today
                     _log(f"materialized daily tasks for {today}")
+                    if sync_mode() in ("events", "dual"):
+                        enqueue_best_effort(store, "day_materialized", {"day": today})
                     # Push the fresh day's rows to the panel right away;
                     # otherwise the list stays empty until the next job sync.
                     self._sync_db()

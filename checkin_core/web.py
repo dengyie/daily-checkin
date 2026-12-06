@@ -39,6 +39,7 @@ from checkin_core.dispatch import (
     dispatch_mode,
     make_delivery_worker,
 )
+from checkin_core.sync_protocol import panel_authority
 from checkin_core.web_support.executor import JobExecutor
 from checkin_core.web_support.replicas import (
     NODE_REPLICAS_ENV,
@@ -147,6 +148,24 @@ class CheckinWebApp:
                 default_node = dispatch.default_node()
             except Exception:
                 default_node = None
+            if panel_authority() == "single_db":
+                db = None
+                try:
+                    db = sqlite3.connect(store.path, timeout=5)
+                    rows = db.execute(
+                        "SELECT name, COALESCE(node, '') FROM sites WHERE enabled=1"
+                    ).fetchall()
+                    fallback = str(default_node or "")
+                    for s_name, s_node in rows:
+                        owner = str(s_node or "").strip() or fallback
+                        if owner:
+                            data.setdefault(owner, set()).add(str(s_name))
+                except sqlite3.Error:
+                    pass
+                finally:
+                    if db is not None:
+                        db.close()
+                return data
             if default_node:
                 try:
                     data[str(default_node)] = _read_sites_sqlite(store.path, ro=False)
@@ -355,6 +374,45 @@ class CheckinWebApp:
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
+            def handle_sync_get(self, path: str) -> None:
+                """Handle node-authenticated GET /api/sync/* pull endpoints."""
+                node = self.check_node_token()
+                if not node:
+                    self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                if path == "/api/sync/pull":
+                    parsed = urlparse(self.path)
+                    params = parse_qs(parsed.query)
+                    since = (params.get("since") or [""])[0]
+                    day = (params.get("day") or [""])[0] or datetime.now().strftime("%Y-%m-%d")
+                    delta = app.store.export_node_delta(node, since=since, day=day)
+                    self.send_json(delta)
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+
+            def handle_sync_post(self, path: str) -> None:
+                """Handle node-authenticated POST /api/sync/* ingestion endpoints."""
+                node = self.check_node_token()
+                if not node:
+                    self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
+                    return
+                if path == "/api/sync/events":
+                    try:
+                        body = self.read_json()
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                        return
+                    events = body.get("events")
+                    if not isinstance(events, list):
+                        self.send_json({"error": "events must be a list"}, HTTPStatus.BAD_REQUEST)
+                        return
+                    res = app.store.apply_sync_events(node, events)
+                    if app.dispatch is not None:
+                        getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
+                    self.send_json({"ok": True, "node": node, **res})
+                    return
+                self.send_error(HTTPStatus.NOT_FOUND)
+
             def _echo_remote_write(self, job_id: int, node: str) -> None:
                 """Replay a fast config write locally the moment a node reports done.
 
@@ -442,61 +500,85 @@ class CheckinWebApp:
                     self.send_error(HTTPStatus.FORBIDDEN)
                     return
                 path = urlparse(self.path).path
+                if path.startswith("/api/sync/") and path != "/api/sync/obsidian":
+                    self.handle_sync_get(path)
+                    return
                 if path.startswith("/api/") and not self.check_auth():
                     self._send_auth_rejected()
                     return
                 if path == "/api/state":
                     day = datetime.now().strftime("%Y-%m-%d")
                     if app.dispatch_mode == "remote":
-                        # Panel host: read-only replica + dispatch queue view.
-                        data = app.store.snapshot(day, materialize=False)
-                        data["jobs"] = app.dispatch.jobs(30)
                         default_node = app.dispatch.default_node()
-                        # Unified multi-node task list: default node's rows
-                        # from the primary replica, other nodes' rows merged
-                        # from their own read-only replicas; each row carries
-                        # its execution channel in "node".
-                        for t in data["tasks"]:
-                            t["node"] = default_node
-                        rows = list(data["tasks"])
-                        for node, replica_path in node_replicas().items():
-                            for t in read_only_tasks(replica_path, day):
-                                t["node"] = node
-                                rows.append(t)
-                        # Collapse duplicated names: a site has exactly ONE
-                        # owner (the site_nodes pin), otherwise the same
-                        # enabled site renders twice (hiyo/relayfor were
-                        # enabled on both mac and win on 2026-11-09).
-                        deduped = _dedupe_tasks_by_owner(
-                            rows, app.dispatch.site_node_map()
-                        )
-                        overrides = app.dispatch.get_panel_overrides(day)
-                        if overrides:
-                            merged_tasks = []
-                            for t in deduped:
-                                ov = overrides.get(str(t.get("name") or ""))
-                                if ov:
-                                    ov_ts = str(ov.get("updated_at") or "")
-                                    row_ts = str(t.get("updated_at") or "")
-                                    if ov.get("action") == "delete_site":
-                                        continue
-                                    if ov_ts >= row_ts:
-                                        t = dict(t)
-                                        if ov.get("action") == "mark_done":
-                                            t["status"] = "done"
-                                            t["last_reason"] = "manual_confirmed"
-                                        elif ov.get("action") == "revert":
-                                            t["status"] = "pending"
-                                            t["last_reason"] = "manual_reverted"
-                                        t["updated_at"] = ov_ts
-                                merged_tasks.append(t)
-                            deduped = merged_tasks
-                        data["tasks"] = deduped
-                        data["dispatch"] = {
-                            "mode": "remote",
-                            "default_node": default_node,
-                            "nodes": app.dispatch.nodes(),
-                        }
+                        site_nodes = app.dispatch.site_node_map()
+                        if panel_authority() == "single_db":
+                            # Single authoritative DB holds all nodes' rows directly.
+                            data = app.store.snapshot(day, materialize=False)
+                            data["jobs"] = app.dispatch.jobs(30)
+                            rows = []
+                            for t in data["tasks"]:
+                                row = dict(t)
+                                row["node"] = (
+                                    str(row.get("node") or row.get("site_node") or "").strip()
+                                    or site_nodes.get(str(row.get("name") or ""))
+                                    or default_node
+                                )
+                                rows.append(row)
+                            data["tasks"] = _dedupe_tasks_by_owner(rows, site_nodes)
+                            data["dispatch"] = {
+                                "mode": "remote",
+                                "authority": "single_db",
+                                "default_node": default_node,
+                                "nodes": app.dispatch.nodes(),
+                            }
+                        else:
+                            # Panel host: read-only replica + dispatch queue view.
+                            data = app.store.snapshot(day, materialize=False)
+                            data["jobs"] = app.dispatch.jobs(30)
+                            # Unified multi-node task list: default node's rows
+                            # from the primary replica, other nodes' rows merged
+                            # from their own read-only replicas; each row carries
+                            # its execution channel in "node".
+                            for t in data["tasks"]:
+                                t["node"] = default_node
+                            rows = list(data["tasks"])
+                            for node, replica_path in node_replicas().items():
+                                for t in read_only_tasks(replica_path, day):
+                                    t["node"] = node
+                                    rows.append(t)
+                            # Collapse duplicated names: a site has exactly ONE
+                            # owner (the site_nodes pin), otherwise the same
+                            # enabled site renders twice (hiyo/relayfor were
+                            # enabled on both mac and win on 2026-11-09).
+                            deduped = _dedupe_tasks_by_owner(rows, site_nodes)
+                            overrides = app.dispatch.get_panel_overrides(day)
+                            if overrides:
+                                merged_tasks = []
+                                for t in deduped:
+                                    ov = overrides.get(str(t.get("name") or ""))
+                                    if ov:
+                                        ov_ts = str(ov.get("updated_at") or "")
+                                        row_ts = str(t.get("updated_at") or "")
+                                        if ov.get("action") == "delete_site":
+                                            continue
+                                        if ov_ts >= row_ts:
+                                            t = dict(t)
+                                            if ov.get("action") == "mark_done":
+                                                t["status"] = "done"
+                                                t["last_reason"] = "manual_confirmed"
+                                            elif ov.get("action") == "revert":
+                                                t["status"] = "pending"
+                                                t["last_reason"] = "manual_reverted"
+                                            t["updated_at"] = ov_ts
+                                    merged_tasks.append(t)
+                                deduped = merged_tasks
+                            data["tasks"] = deduped
+                            data["dispatch"] = {
+                                "mode": "remote",
+                                "authority": "replica",
+                                "default_node": default_node,
+                                "nodes": app.dispatch.nodes(),
+                            }
                     else:
                         data = app.store.snapshot(day)
                     data["csrf"] = app.csrf
@@ -565,6 +647,9 @@ class CheckinWebApp:
                 # the per-node token, not the web password/CSRF pair.
                 if path.startswith("/api/dispatch/"):
                     self.handle_dispatch_api(path)
+                    return
+                if path.startswith("/api/sync/") and path != "/api/sync/obsidian":
+                    self.handle_sync_post(path)
                     return
                 if not self.check_auth():
                     print(f"web [rejected:auth] {self.path}", flush=True)
@@ -651,9 +736,15 @@ class CheckinWebApp:
                         if checkin_mode not in ("auto", "manual"):
                             raise ValueError("checkin_mode must be 'auto' or 'manual'")
                         if app.dispatch_mode == "remote":
-                            # Site catalog writes belong to the executor node
-                            # owning the authoritative DB (same contract as
-                            # delete_site); the replica stays read-only.
+                            node_hint = app.dispatch.node_for_site_with_evidence(name)
+                            if panel_authority() == "single_db":
+                                owner_node = node_hint or app.dispatch.default_node()
+                                app.store.upsert_task(
+                                    day, name, url, provider=provider,
+                                    checkin_mode=checkin_mode, tags=tags,
+                                    status="pending", source="system", node=owner_node,
+                                )
+                            # Also dispatch to the executor node so its local DB/catalog converges.
                             self.send_json(
                                 app._dispatch_write(
                                     "add_site",
@@ -661,7 +752,7 @@ class CheckinWebApp:
                                         "site": name, "url": url, "provider": provider,
                                         "checkin_mode": checkin_mode, "tags": tags, "day": day,
                                     },
-                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
+                                    node_hint=node_hint,
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -683,45 +774,49 @@ class CheckinWebApp:
                                 app.dispatch.node_for_site_with_evidence(name)
                                 or app.dispatch.default_node()
                             )
-                            default_node = app.dispatch.default_node()
-                            with app.store.connect() as db:
-                                has_local = db.execute(
-                                    "SELECT 1 FROM sites WHERE name=?", (name,)
-                                ).fetchone() is not None
-                            if node == default_node or has_local:
+                            if panel_authority() == "single_db":
                                 res = app.store.complete_task_manually(day, name, project_obsidian=False)
-                                self._checkpoint_replica_wal()
-                                if node != default_node:
-                                    app.dispatch.set_panel_override(
-                                        name, day, node, str(res.get("action") or "mark_done")
-                                    )
+                                res["node"] = node
                             else:
-                                # Non-default node (e.g. win): never insert ghost rows
-                                # into the primary (mac) replica. Read current state from
-                                # panel_overrides / node replica and persist in panel_overrides.
-                                ov = app.dispatch.get_panel_overrides(day).get(name)
-                                current_status = ""
-                                if ov and ov.get("action") in ("mark_done", "revert"):
-                                    current_status = "done" if ov["action"] == "mark_done" else "pending"
+                                default_node = app.dispatch.default_node()
+                                with app.store.connect() as db:
+                                    has_local = db.execute(
+                                        "SELECT 1 FROM sites WHERE name=?", (name,)
+                                    ).fetchone() is not None
+                                if node == default_node or has_local:
+                                    res = app.store.complete_task_manually(day, name, project_obsidian=False)
+                                    self._checkpoint_replica_wal()
+                                    if node != default_node:
+                                        app.dispatch.set_panel_override(
+                                            name, day, node, str(res.get("action") or "mark_done")
+                                        )
                                 else:
-                                    rpath = node_replicas().get(node)
-                                    if rpath:
-                                        for row in read_only_tasks(rpath, day):
-                                            if row.get("name") == name:
-                                                current_status = str(row.get("status") or "")
-                                                break
-                                already_done = current_status in ("done", "OK", "ALREADY")
-                                next_action = "revert" if already_done else "mark_done"
-                                next_status = "pending" if already_done else "done"
-                                app.dispatch.set_panel_override(name, day, node, next_action)
-                                res = {
-                                    "ok": True,
-                                    "site": name,
-                                    "day": day,
-                                    "status": next_status,
-                                    "action": next_action,
-                                    "obsidian_projected": False,
-                                }
+                                    # Non-default node (e.g. win): never insert ghost rows
+                                    # into the primary (mac) replica. Read current state from
+                                    # panel_overrides / node replica and persist in panel_overrides.
+                                    ov = app.dispatch.get_panel_overrides(day).get(name)
+                                    current_status = ""
+                                    if ov and ov.get("action") in ("mark_done", "revert"):
+                                        current_status = "done" if ov["action"] == "mark_done" else "pending"
+                                    else:
+                                        rpath = node_replicas().get(node)
+                                        if rpath:
+                                            for row in read_only_tasks(rpath, day):
+                                                if row.get("name") == name:
+                                                    current_status = str(row.get("status") or "")
+                                                    break
+                                    already_done = current_status in ("done", "OK", "ALREADY")
+                                    next_action = "revert" if already_done else "mark_done"
+                                    next_status = "pending" if already_done else "done"
+                                    app.dispatch.set_panel_override(name, day, node, next_action)
+                                    res = {
+                                        "ok": True,
+                                        "site": name,
+                                        "day": day,
+                                        "status": next_status,
+                                        "action": next_action,
+                                        "obsidian_projected": False,
+                                    }
                             res["propagated"] = True
                             try:
                                 job_id = app.dispatch.enqueue(
@@ -778,10 +873,16 @@ class CheckinWebApp:
                         if app.dispatch_mode == "remote":
                             if not updates:
                                 raise ValueError("no valid fields to update")
+                            node_hint = app.dispatch.node_for_site_with_evidence(name)
+                            if panel_authority() == "single_db":
+                                try:
+                                    app.store.update_site_config(name, **updates)
+                                except KeyError:
+                                    pass
                             self.send_json(
                                 app._dispatch_write(
                                     "update_site", {"site": name, **updates},
-                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
+                                    node_hint=node_hint,
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -808,7 +909,20 @@ class CheckinWebApp:
                         if day and not re.fullmatch(r"^\d{4}-\d{2}-\d{2}$", day):
                             raise ValueError(f"invalid day format (expected YYYY-MM-DD): {day}")
                         if app.dispatch_mode == "remote":
-                            # Balance ledger lives in the authoritative DB.
+                            node_hint = app.dispatch.node_for_site_with_evidence(name)
+                            if panel_authority() == "single_db":
+                                try:
+                                    app.store.update_site_balance_manual(
+                                        name,
+                                        amount=amount,
+                                        currency=currency,
+                                        raw_text=raw_text,
+                                        day=day,
+                                        source="manual",
+                                    )
+                                except KeyError:
+                                    pass
+                            # Balance ledger lives in the authoritative DB or syncs to node.
                             self.send_json(
                                 app._dispatch_write(
                                     "update_balance",
@@ -816,7 +930,7 @@ class CheckinWebApp:
                                         "site": name, "amount": amount_raw,
                                         "currency": currency, "raw_text": raw_text, "day": day,
                                     },
-                                    node_hint=app.dispatch.node_for_site_with_evidence(name),
+                                    node_hint=node_hint,
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -837,7 +951,7 @@ class CheckinWebApp:
                             raise ValueError("name required")
                         ignore_missing = bool(body.get("ignore_missing", True))
                         res = app.store.delete_site(name, ignore_missing=ignore_missing)
-                        if app.dispatch_mode == "remote":
+                        if app.dispatch_mode == "remote" and panel_authority() != "single_db":
                             self._checkpoint_replica_wal()
                         res["propagated"] = True
                         cred_refs = res.get("credential_refs") or ([res.get("credential_ref")] if res.get("credential_ref") else [])
@@ -853,7 +967,7 @@ class CheckinWebApp:
                                     app.dispatch.node_for_site_with_evidence(name)
                                     or app.dispatch.default_node()
                                 )
-                                if node != app.dispatch.default_node():
+                                if panel_authority() != "single_db" and node != app.dispatch.default_node():
                                     app.dispatch.set_panel_override(name, "", node, "delete_site")
                                 job_id = app.dispatch.enqueue(
                                     "delete_site",
@@ -931,6 +1045,8 @@ class CheckinWebApp:
                                 except (ValueError, TypeError):
                                     raise ValueError(f"{k} must be an integer between {min_v} and {max_v}")
                         if app.dispatch_mode == "remote":
+                            if panel_authority() == "single_db":
+                                app.store.set_configs(mapping)
                             # Batch/runtime configs are consumed by the runner
                             # on the executor node (cron schedule, timeouts,
                             # AI inspector...) — the write must land there.
