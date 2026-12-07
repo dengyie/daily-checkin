@@ -19,6 +19,20 @@ $env:DAILY_CHECKIN_LOG_DIR = "E:\project\daily-checkin\data\logs"
 $env:CONNECT_TIMEOUT_S = "45.0"
 $env:CONNECT_RETRIES = "4"
 
+# Load optional v2 sync/concurrency env vars + dispatch token from User scope if unset.
+foreach ($k in @("DAILY_CHECKIN_DISPATCH_TOKEN", "DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_NODE_NAME", "DAILY_CHECKIN_CONCURRENCY", "DAILY_CHECKIN_PANEL_AUTHORITY")) {
+    if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
+        $v = [Environment]::GetEnvironmentVariable($k, "User")
+        if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }
+    }
+}
+if (-not $env:DAILY_CHECKIN_DISPATCH_CALLBACK_URL) {
+    $env:DAILY_CHECKIN_DISPATCH_CALLBACK_URL = "https://check-api.mangoqwq.com"
+}
+if (-not $env:DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT) {
+    $env:DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT = "19780"
+}
+
 # Pin the interpreter with the installed runner dependencies; PATH may change.
 $PythonExe = "E:\code\conda\python.exe"
 

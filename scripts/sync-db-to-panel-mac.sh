@@ -38,6 +38,17 @@ if [[ -z "$DB" || ! -f "$DB" ]]; then
   exit 0
 fi
 
+# In v2 events mode, sync incrementally via HTTP outbox + delta pull and never
+# overwrite the single authoritative panel DB with scp.
+if [[ "${DAILY_CHECKIN_SYNC_MODE:-legacy_scp}" == "events" ]]; then
+  SYNC_PY="${DAILY_CHECKIN_PYTHON:-python3}"
+  if [[ -n "${DAILY_CHECKIN_ROOT:-}" && -x "${DAILY_CHECKIN_ROOT}/.venv/bin/python" ]]; then
+    SYNC_PY="${DAILY_CHECKIN_ROOT}/.venv/bin/python"
+  fi
+  "$SYNC_PY" -m checkin_core.sync_protocol
+  exit $?
+fi
+
 # Flush WAL into the main DB and build a consistent online backup snapshot so
 # scp never copies live writer state.
 sqlite3 "$DB" "PRAGMA wal_checkpoint(TRUNCATE);" 2>/dev/null || true

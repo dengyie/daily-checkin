@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import sys
 import urllib.error
 import urllib.request
@@ -11,7 +12,7 @@ from urllib.parse import urlencode, urlparse
 
 from checkin_core.dispatch import _NoRedirectHandler
 from checkin_core.outbox import EventOutbox
-from checkin_core.store import SystemStore
+from checkin_core.store import SystemStore, store_from_env
 
 SYNC_MODE_ENV = "DAILY_CHECKIN_SYNC_MODE"
 PANEL_AUTHORITY_ENV = "DAILY_CHECKIN_PANEL_AUTHORITY"
@@ -147,3 +148,40 @@ def pull_panel_delta(
                 (server_time,),
             )
     return {"ok": True, "applied": counts, "cursor": server_time or since}
+
+
+def resolve_sync_callback_url(callback_url: str = "", tunnel_port: str = "") -> str:
+    """Prefer loopback callback tunnel when reachable so node-side proxies cannot interfere."""
+    raw_port = str(tunnel_port or os.environ.get("DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT", "")).strip()
+    if raw_port.isdigit() and int(raw_port) > 0:
+        port = int(raw_port)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                return f"http://127.0.0.1:{port}"
+        except OSError:
+            pass
+    return str(callback_url or os.environ.get("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", "")).strip()
+
+
+def sync_once_from_env() -> dict[str, Any]:
+    """Run one push+pull sync cycle using standard environment variables."""
+    cb = resolve_sync_callback_url()
+    tok = os.environ.get("DAILY_CHECKIN_DISPATCH_TOKEN", "").strip()
+    if not cb or not tok:
+        raise RuntimeError("DAILY_CHECKIN_DISPATCH_CALLBACK_URL and DAILY_CHECKIN_DISPATCH_TOKEN are required")
+    store = store_from_env()
+    node = current_node_name()
+    outbox = EventOutbox(store, node=node)
+    push_res = push_outbox_events(cb, tok, node, outbox)
+    pull_res = pull_panel_delta(cb, tok, node, store)
+    return {"ok": True, "node": node, "callback": cb, "push": push_res, "pull": pull_res}
+
+
+if __name__ == "__main__":
+    try:
+        summary = sync_once_from_env()
+        print(json.dumps(summary, ensure_ascii=False))
+        raise SystemExit(0)
+    except Exception as exc:
+        print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False), file=sys.stderr)
+        raise SystemExit(1)

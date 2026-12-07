@@ -29,6 +29,7 @@ from checkin_core.store import store_from_env
 from checkin_core.sync_protocol import (
     current_node_name,
     push_outbox_events,
+    resolve_sync_callback_url,
     sync_mode,
 )
 if sys.platform != 'win32':
@@ -2151,7 +2152,7 @@ async def run(argv: list[str] | None = None) -> int:
         telemetry=telemetry,
     )
     if sync_mode() in ("events", "dual"):
-        cb = os.environ.get("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", "").strip()
+        cb = resolve_sync_callback_url()
         tok = os.environ.get("DAILY_CHECKIN_DISPATCH_TOKEN", "").strip()
         if cb and tok:
             try:

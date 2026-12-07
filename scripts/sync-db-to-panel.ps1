@@ -20,6 +20,14 @@ if (-not $Db -or -not (Test-Path $Db)) {
     exit 0
 }
 
+# In v2 events mode, sync incrementally via HTTP outbox + delta pull and never
+# overwrite the single authoritative panel DB with scp.
+if ($env:DAILY_CHECKIN_SYNC_MODE -eq "events") {
+    $SyncPy = if (Test-Path "E:\code\conda\python.exe") { "E:\code\conda\python.exe" } else { "python" }
+    & $SyncPy -m checkin_core.sync_protocol
+    exit $LASTEXITCODE
+}
+
 $LocalSnap = Join-Path ([System.IO.Path]::GetTempPath()) ("sync-panel-snap-$PID-" + [System.Guid]::NewGuid().ToString("N") + ".db")
 try {
     # Flush WAL and take a consistent SQLite online backup snapshot before scp.

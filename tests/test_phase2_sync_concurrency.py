@@ -23,7 +23,9 @@ from checkin_core.sync_protocol import (
     panel_authority,
     pull_panel_delta,
     push_outbox_events,
+    resolve_sync_callback_url,
     sync_mode,
+    sync_once_from_env,
 )
 from checkin_core.web import CheckinWebApp
 from checkin_runner import _runtime, engine, task_projection
@@ -358,15 +360,15 @@ def test_panel_delta_export_and_apply_roundtrip(tmp_path: Path) -> None:
     win_store = SystemStore(tmp_path / "win.db")
     day = "2026-12-07"
 
+    win_store.upsert_task(day, "win_a", "https://wa.example.com", status="pending", node="win")
+    win_store.upsert_task(day, "obsolete_win", "https://old.example.com", status="pending", node="win")
+
     panel.upsert_task(day, "win_a", "https://wa.example.com", status="done", node="win")
     panel.upsert_task(day, "win_b", "https://wb.example.com", status="pending", node="win")
     panel.upsert_task(day, "mac_only", "https://ma.example.com", status="done", node="mac")
     panel.upsert_task(day, "obsolete_win", "https://old.example.com", status="pending", node="win")
     panel.set_config("site_timeout_s", "90")
     panel.delete_site("obsolete_win")
-
-    win_store.upsert_task(day, "win_a", "https://wa.example.com", status="pending", node="win")
-    win_store.upsert_task(day, "obsolete_win", "https://old.example.com", status="pending", node="win")
 
     delta = panel.export_node_delta("win", day=day)
     site_names = {s["name"] for s in delta["sites"]}
@@ -711,3 +713,76 @@ def test_runner_bounded_concurrency_and_outbox_emission(
     pending_events = EventOutbox(store).pending(limit=20)
     kinds = {ev["kind"] for ev in pending_events}
     assert {"task_result", "site_health_updated", "run_recorded"}.issubset(kinds)
+
+
+def test_resolve_sync_callback_url_sync_once_and_script_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import urlparse
+
+    class _SyncHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            body = json.loads((self.rfile.read(length) if length else b"{}").decode("utf-8"))
+            acked = [ev["event_id"] for ev in body.get("events", [])]
+            raw = json.dumps({"ok": True, "acked_event_ids": acked}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if urlparse(self.path).path == "/api/sync/pull":
+                raw = json.dumps(
+                    {"ok": True, "sites": [], "tasks": [], "configs": [], "deleted_sites": []}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _SyncHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        resolved = resolve_sync_callback_url("https://panel.example.com", str(srv.server_port))
+        assert resolved == f"http://127.0.0.1:{srv.server_port}"
+        fallback = resolve_sync_callback_url("https://panel.example.com", "1")
+        assert fallback in ("https://panel.example.com", "http://127.0.0.1:1")
+
+        db_path = tmp_path / "sync-cli.db"
+        store = SystemStore(db_path)
+        store.upsert_task("2026-12-07", "demo", "https://demo.example.com", node="win")
+        monkeypatch.setenv("DAILY_CHECKIN_DB", str(db_path))
+        monkeypatch.setenv("DAILY_CHECKIN_SYNC_MODE", "events")
+        monkeypatch.setenv("DAILY_CHECKIN_NODE_NAME", "win")
+        monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_TOKEN", "tok-test")
+        monkeypatch.setenv("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", "https://panel.example.com")
+        monkeypatch.setenv("DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT", str(srv.server_port))
+        enqueue_best_effort(store, "day_materialized", {"day": "2026-12-07"}, node="win")
+
+        res = sync_once_from_env()
+        assert res["ok"] is True
+        assert res["callback"] == f"http://127.0.0.1:{srv.server_port}"
+        assert res["push"]["acked"] == 1
+        assert EventOutbox(store, node="win").pending_count() == 0
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    root = Path(__file__).resolve().parents[1]
+    mac_sync = (root / "scripts" / "sync-db-to-panel-mac.sh").read_text(encoding="utf-8")
+    win_sync = (root / "scripts" / "sync-db-to-panel.ps1").read_text(encoding="utf-8")
+    assert 'DAILY_CHECKIN_SYNC_MODE:-legacy_scp}" == "events"' in mac_sync
+    assert "checkin_core.sync_protocol" in mac_sync
+    assert "$env:DAILY_CHECKIN_SYNC_MODE -eq \"events\"" in win_sync
+    assert "checkin_core.sync_protocol" in win_sync

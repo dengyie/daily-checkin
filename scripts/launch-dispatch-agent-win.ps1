@@ -1,4 +1,4 @@
-# Dispatch agent launcher for Windows executor nodes (2026-11-06 multi-node).
+﻿# Dispatch agent launcher for Windows executor nodes (2026-11-06 multi-node).
 # Mirrors scripts/run-checkin-win.ps1 conventions: inline env, E:\ project root,
 # UTF-8 console. Run hidden at logon via start-dispatch-agent-win-hidden.vbs +
 # a Scheduled Task (DailyCheckinDispatchAgent).
@@ -58,6 +58,14 @@ $env:DAILY_CHECKIN_SYNC_REMOTE_PATH = "/opt/daily-checkin/data/system-win.db"
 # runner 子进程继承本 env，否则面板直推作业遇冷连瞬态仍走默认 3x25s 报 exit=2。
 $env:CONNECT_TIMEOUT_S = "45.0"
 $env:CONNECT_RETRIES = "4"
+
+# Load optional v2 sync/concurrency env vars from User scope if unset.
+foreach ($k in @("DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_NODE_NAME", "DAILY_CHECKIN_CONCURRENCY", "DAILY_CHECKIN_PANEL_AUTHORITY")) {
+    if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
+        $v = [Environment]::GetEnvironmentVariable($k, "User")
+        if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }
+    }
+}
 
 Set-Location "E:\project\daily-checkin"
 
