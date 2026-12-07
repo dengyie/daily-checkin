@@ -16,6 +16,7 @@ import {
   setClientCsrf,
   setStoredPassword,
   toggleTaskComplete,
+  trackDispatchJob,
   triggerRun,
   unlockWithPassword,
 } from "../api/client";
@@ -111,13 +112,15 @@ interface AppContextValue {
   ) => void;
   dismissToast: (id: string | number, force?: boolean) => void;
   showConfirm: (opts: ConfirmOptions) => Promise<boolean>;
-  refreshState: (silent?: boolean) => Promise<SystemState | null>;
+  refreshState: (silent?: boolean, force?: boolean) => Promise<SystemState | null>;
   submitUnlock: (password: string) => Promise<boolean>;
   lockSession: () => void;
   runSites: (sites: string[]) => Promise<void>;
   toggleComplete: (siteName: string) => Promise<void>;
   removeSite: (siteName: string) => Promise<boolean>;
   removeCredential: (ref: string, label?: string) => Promise<boolean>;
+  busyToggleSites: Set<string>;
+  busyRunSites: Set<string>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -133,6 +136,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const [authError, setAuthError] = useState("");
   const [unlockLoading, setUnlockLoading] = useState(false);
   const [activeView, setActiveViewState] = useState<ViewId>(parseHashView);
+  const [pollTick, setPollTick] = useState(0);
 
   const [tasksStatusFilter, setTasksStatusFilter] =
     useState<TaskStatusFilter>("all");
@@ -156,8 +160,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   });
   const confirmResolverRef = useRef<((accepted: boolean) => void) | null>(null);
 
+  const busyToggleRef = useRef<Set<string>>(new Set());
+  const [busyToggleSites, setBusyToggleSites] = useState<Set<string>>(new Set());
+  const busyRunRef = useRef<Set<string>>(new Set());
+  const [busyRunSites, setBusyRunSites] = useState<Set<string>>(new Set());
+
   const pollTimerRef = useRef<number | null>(null);
-  const loadingRef = useRef(false);
+  const inFlightPromiseRef = useRef<Promise<SystemState | null> | null>(null);
+  const queuedForceRef = useRef<Promise<SystemState | null> | null>(null);
+  const fetchSeqRef = useRef(0);
+  const latestAppliedSeqRef = useRef(0);
+  const sessionEpochRef = useRef(0);
   const consecutiveErrorsRef = useRef(0);
   const authLockedRef = useRef(authLocked);
   authLockedRef.current = authLocked;
@@ -198,6 +211,32 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     },
     [],
   );
+
+  const clearPollTimer = useCallback(() => {
+    if (pollTimerRef.current !== null) {
+      window.clearTimeout(pollTimerRef.current);
+      pollTimerRef.current = null;
+    }
+  }, []);
+
+  const enterAuthLock = useCallback(() => {
+    sessionEpochRef.current += 1;
+    authLockedRef.current = true;
+    clearPollTimer();
+    setStoredPassword("");
+    setClientCsrf("");
+    setAuthLocked(true);
+    setState(null);
+    setSiteDrawer(null);
+    setEvidenceDrawer(null);
+    setCommandOpen(false);
+    setConfirmState((prev) => ({ ...prev, isOpen: false }));
+    if (confirmResolverRef.current) {
+      const resolve = confirmResolverRef.current;
+      confirmResolverRef.current = null;
+      resolve(false);
+    }
+  }, [clearPollTimer]);
 
   const setActiveView = useCallback((view: ViewId) => {
     setActiveViewState(view);
@@ -257,42 +296,66 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     }
   }, []);
 
-  const clearPollTimer = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearTimeout(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
-
   const refreshState = useCallback(
-    async (silent = false): Promise<SystemState | null> => {
-      if (loadingRef.current) return null;
-      loadingRef.current = true;
-      if (!silent) setRefreshing(true);
-      try {
-        const data = await fetchState();
-        consecutiveErrorsRef.current = 0;
-        setState(data);
-        setApiOnline(true);
-        setAuthLocked(false);
-        setAuthError("");
-        return data;
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          setAuthLocked(true);
-          clearPollTimer();
-          return null;
+    async (silent = false, force = false): Promise<SystemState | null> => {
+      if (inFlightPromiseRef.current) {
+        if (!force) {
+          return await inFlightPromiseRef.current;
         }
-        consecutiveErrorsRef.current += 1;
-        setApiOnline(false);
-        return null;
-      } finally {
-        loadingRef.current = false;
-        setLoading(false);
-        setRefreshing(false);
+        if (queuedForceRef.current) {
+          return await queuedForceRef.current;
+        }
+        const followUp = inFlightPromiseRef.current.finally(() => {
+          queuedForceRef.current = null;
+        }).then(() => refreshState(silent, false));
+        queuedForceRef.current = followUp;
+        return await followUp;
       }
+
+      const seq = ++fetchSeqRef.current;
+      const epoch = sessionEpochRef.current;
+      if (!silent) setRefreshing(true);
+
+      const exec = (async (): Promise<SystemState | null> => {
+        try {
+          const data = await fetchState();
+          if (epoch !== sessionEpochRef.current || authLockedRef.current) {
+            return null;
+          }
+          if (seq >= latestAppliedSeqRef.current) {
+            latestAppliedSeqRef.current = seq;
+            consecutiveErrorsRef.current = 0;
+            setState(data);
+            setApiOnline(true);
+            setAuthLocked(false);
+            setAuthError("");
+          }
+          return data;
+        } catch (err) {
+          if (epoch !== sessionEpochRef.current) {
+            return null;
+          }
+          if (err instanceof ApiError && err.status === 401) {
+            enterAuthLock();
+            return null;
+          }
+          consecutiveErrorsRef.current += 1;
+          setApiOnline(false);
+          return null;
+        } finally {
+          inFlightPromiseRef.current = null;
+          setLoading(false);
+          setRefreshing(false);
+          if (!authLockedRef.current) {
+            setPollTick((n) => n + 1);
+          }
+        }
+      })();
+
+      inFlightPromiseRef.current = exec;
+      return await exec;
     },
-    [clearPollTimer],
+    [enterAuthLock],
   );
 
   const schedulePoll = useCallback(
@@ -314,24 +377,24 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     registerAuthHandlers({
       onAuthLocked: () => {
-        setAuthLocked(true);
-        clearPollTimer();
+        enterAuthLock();
       },
       onRefreshCsrf: async () => {
+        const epoch = sessionEpochRef.current;
         const fresh = await fetchState();
-        if (fresh?.csrf) {
-          setState(fresh);
+        if (epoch === sessionEpochRef.current && !authLockedRef.current && fresh?.csrf) {
           setClientCsrf(fresh.csrf);
+          setState(fresh);
           return fresh.csrf;
         }
         return "";
       },
     });
-  }, [clearPollTimer]);
+  }, [enterAuthLock]);
 
-  // Initial load & hash navigation listener
+  // Initial load & global window listeners
   useEffect(() => {
-    void refreshState(false);
+    void refreshState(false, true);
 
     const onHashChange = () => {
       const next = parseHashView();
@@ -341,10 +404,11 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       if (document.hidden) {
         clearPollTimer();
       } else if (!authLockedRef.current) {
-        void refreshState(true);
+        void refreshState(true, true);
       }
     };
     const onKeyDown = (e: KeyboardEvent) => {
+      if (authLockedRef.current) return;
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
         setCommandOpen((open) => !open);
@@ -363,7 +427,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     };
   }, [clearPollTimer, refreshState]);
 
-  // Adaptive polling after each state update
+  // Adaptive polling re-armed on every completed cycle via pollTick
   useEffect(() => {
     if (authLocked || (typeof document !== "undefined" && document.hidden)) {
       clearPollTimer();
@@ -379,7 +443,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           ? 4000
           : 12000;
     schedulePoll(delay);
-  }, [state, authLocked, apiOnline, clearPollTimer, schedulePoll]);
+  }, [state, authLocked, apiOnline, pollTick, clearPollTimer, schedulePoll]);
 
   const submitUnlock = useCallback(
     async (password: string): Promise<boolean> => {
@@ -392,10 +456,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       setAuthError("");
       try {
         const data = await unlockWithPassword(clean);
+        sessionEpochRef.current += 1;
+        latestAppliedSeqRef.current = ++fetchSeqRef.current;
+        consecutiveErrorsRef.current = 0;
+        authLockedRef.current = false;
         setState(data);
         setAuthLocked(false);
         setApiOnline(true);
         setAuthError("");
+        setPollTick((n) => n + 1);
         pushToast("控制台已解锁", "success");
         return true;
       } catch (err) {
@@ -415,23 +484,31 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   );
 
   const lockSession = useCallback(() => {
-    setStoredPassword("");
-    setAuthLocked(true);
-    clearPollTimer();
+    enterAuthLock();
     pushToast("已锁定控制台会话", "info");
-  }, [clearPollTimer, pushToast]);
+  }, [enterAuthLock, pushToast]);
 
   const runSites = useCallback(
     async (sites: string[]) => {
+      const keys = sites.length ? sites : ["__all__"];
+      if (keys.some((k) => busyRunRef.current.has(k))) return;
+
+      keys.forEach((k) => busyRunRef.current.add(k));
+      setBusyRunSites(new Set(busyRunRef.current));
       try {
         const data = await triggerRun(sites);
         if (data.mode === "remote") {
-          const jobs =
-            data.jobs && data.jobs.length
-              ? data.jobs
-              : [{ job_id: data.job_id ?? 0, node: data.node || "mac" }];
-          const summary = jobs.map((j) => `#${j.job_id}→${j.node}`).join("、");
-          pushToast(`作业 ${summary} 已直推对应节点执行...`, "success");
+          const jobs = Array.isArray(data.jobs)
+            ? data.jobs
+            : data.job_id != null
+              ? [{ job_id: data.job_id, node: data.node || "mac" }]
+              : [];
+          if (!jobs.length) {
+            pushToast("当前没有可调度的待办站点", "info");
+          } else {
+            const summary = jobs.map((j) => `#${j.job_id}→${j.node}`).join("、");
+            pushToast(`作业 ${summary} 已直推对应节点执行...`, "success");
+          }
         } else {
           pushToast(`作业 #${data.job_id ?? "-"} 已入队执行...`, "success");
         }
@@ -441,6 +518,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           `触发失败：${err instanceof Error ? err.message : "未知错误"}`,
           "error",
         );
+      } finally {
+        keys.forEach((k) => busyRunRef.current.delete(k));
+        setBusyRunSites(new Set(busyRunRef.current));
       }
     },
     [pushToast, schedulePoll],
@@ -448,6 +528,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const toggleComplete = useCallback(
     async (siteName: string) => {
+      if (busyToggleRef.current.has(siteName)) return;
+      busyToggleRef.current.add(siteName);
+      setBusyToggleSites(new Set(busyToggleRef.current));
+
       const day = state?.day || getTodayString();
       const target = state?.tasks.find((t) => t.name === siteName);
       const wasDone = target ? isDoneTask(target) : false;
@@ -456,7 +540,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         const res = await toggleTaskComplete(siteName, day);
         if (res.ok) {
           const reverted =
-            res.status === "pending" || res.action === "revert" || (wasDone && res.status !== "done");
+            res.status === "pending" ||
+            res.action === "revert" ||
+            (wasDone && res.status !== "done");
           pushToast(
             reverted
               ? `站点「${siteName}」已取消打卡，恢复为未打卡状态。`
@@ -469,13 +555,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
               "error",
             );
           }
-          await refreshState(true);
+          await refreshState(true, true);
         }
       } catch (err) {
         pushToast(
           `标记完成失败: ${err instanceof Error ? err.message : "未知错误"}`,
           "error",
         );
+      } finally {
+        busyToggleRef.current.delete(siteName);
+        setBusyToggleSites(new Set(busyToggleRef.current));
       }
     },
     [pushToast, refreshState, state?.day, state?.tasks],
@@ -501,7 +590,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         }
         pushToast(`站点「${siteName}」已成功删除`, "success");
         setSiteDrawer(null);
-        await refreshState(true);
+        await refreshState(true, true);
         return true;
       } catch (err) {
         pushToast(
@@ -526,12 +615,27 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       if (!accepted) return false;
       try {
         const res = await deleteCredential(ref);
-        await refreshState(true);
+        await refreshState(true, true);
         if (res.queued && res.mode === "remote") {
           pushToast(
             `已发布凭据删除指令至节点 ${res.node || "mac"}（作业 #${res.job_id}）...`,
             "info",
           );
+          const settled = await trackDispatchJob(
+            res.job_id,
+            () => refreshState(true, true),
+            20000,
+          );
+          if (settled?.status === "done") {
+            pushToast("凭据已从节点 Keychain 删除", "success");
+          } else if (settled) {
+            pushToast(
+              `节点删除凭据失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
+              "error",
+            );
+          } else {
+            pushToast(`作业 #${res.job_id} 仍在节点执行，请稍后刷新队列确认`, "warning");
+          }
         } else {
           pushToast("凭据已安全删除", "success");
         }
@@ -590,6 +694,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       toggleComplete,
       removeSite,
       removeCredential,
+      busyToggleSites,
+      busyRunSites,
     }),
     [
       state,
@@ -624,6 +730,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       toggleComplete,
       removeSite,
       removeCredential,
+      busyToggleSites,
+      busyRunSites,
     ],
   );
 

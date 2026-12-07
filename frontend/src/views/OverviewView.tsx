@@ -178,13 +178,20 @@ export const OverviewView: React.FC = () => {
           icon="clock"
           deltaLabel={`手动待办 ${stats.manualCounts.pending} 站`}
         />
-        <StatCard
-          label="今日失败 / 熔断"
-          value={`${stats.counts.failed} / ${stats.counts.suppressed}`}
-          icon="alert-triangle"
-          trend={failTrend}
-          deltaLabel="点击健康中心排查"
-        />
+        <button
+          type="button"
+          onClick={() => setActiveView("health")}
+          className="text-left focus:outline-none"
+        >
+          <StatCard
+            label="今日失败 / 熔断"
+            value={`${stats.counts.failed} / ${stats.counts.suppressed}`}
+            icon="alert-triangle"
+            trend={failTrend}
+            deltaLabel="点击进入健康中心排查"
+            className="h-full transition-colors hover:border-indigo-300 dark:hover:border-indigo-700"
+          />
+        </button>
         <StatCard
           label="今日成功率"
           value={`${stats.successRate}%`}

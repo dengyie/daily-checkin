@@ -169,6 +169,18 @@ export default function MetricLineChart({
 
           {series.map((s) => {
             const pts: Array<[number, number]> = s.values.map((v, i) => [xAt(i), yAt(v)]);
+            if (pts.length === 1) {
+              return (
+                <circle
+                  key={s.name}
+                  cx={pts[0][0]}
+                  cy={pts[0][1]}
+                  r={3.5}
+                  fill={s.color}
+                  vectorEffect="non-scaling-stroke"
+                />
+              );
+            }
             return (
               <path
                 key={s.name}

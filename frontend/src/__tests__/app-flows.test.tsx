@@ -289,19 +289,22 @@ describe("frontend end-to-end UI flows", () => {
     await user.click(await screen.findByRole("button", { name: /标记完成/ }));
 
     const successToast = await screen.findByText(/已成功标记为完成/);
-    const toastWrap = document.querySelector("[data-app-toasts]") as HTMLElement;
-    expect(toastWrap).not.toBeNull();
-    expect(successToast).toBeInTheDocument();
+    // First dismiss any transient info toast cleanly so no timer ticks during waiting
+    for (const btn of screen.queryAllByRole("button", { name: /Dismiss/i })) {
+      if (!btn.closest("[role='alert']")?.textContent?.includes("已成功标记为完成")) {
+        await user.click(btn);
+      }
+    }
 
-    const dismissBtn = within(
-      (successToast.closest("[role='status']") ||
-        successToast.parentElement!) as HTMLElement,
-    ).getByRole("button", { name: /Dismiss/i });
-    // Immediate misfire click within 800ms must keep the toast visible
+    const alertEl = successToast.closest("[role='alert']") as HTMLElement;
+    expect(alertEl).not.toBeNull();
+    const dismissBtn = within(alertEl).getByRole("button", { name: /Dismiss/i });
+
+    // Immediate misfire click within 800ms must keep the sticky toast visible
     await user.click(dismissBtn);
     expect(screen.getByText(/已成功标记为完成/)).toBeInTheDocument();
 
-    // After >800ms, explicit dismiss removes the toast
+    // Wait >800ms then explicit dismiss removes the toast cleanly
     await new Promise((r) => setTimeout(r, 850));
     await user.click(dismissBtn);
     await waitFor(() =>

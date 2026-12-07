@@ -15,6 +15,7 @@ The frontend JS calls the API at ``API_BASE`` (default http://127.0.0.1:8765).
 from __future__ import annotations
 
 import argparse
+import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -73,13 +74,23 @@ class FrontendHandler(BaseHTTPRequestHandler):
         host = self.headers.get("Host", "").split(":", 1)[0].strip("[]").lower()
         return host in ALLOWED_HOSTS
 
+    def _csp_header(self) -> str:
+        extra = str(getattr(self.server, "extra_connect_src", "") or "").strip()
+        if extra and re.fullmatch(r"http://127\.0\.0\.1:\d+", extra):
+            return (
+                "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                f"connect-src 'self' {extra} {DEFAULT_API_BASE} {DEFAULT_LOCAL_DOMAIN_API_BASE} {DEFAULT_PUBLIC_API_BASE}; "
+                "base-uri 'none'; frame-ancestors 'none'"
+            )
+        return CSP
+
     def _send_file(self, path: Path) -> None:
         raw = path.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", CONTENT_TYPES[path.name])
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("Content-Security-Policy", self._csp_header())
         self.send_header("X-Content-Type-Options", "nosniff")
         self.end_headers()
         if self.command != "HEAD":

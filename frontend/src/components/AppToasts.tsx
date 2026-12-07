@@ -15,7 +15,7 @@ export const AppToasts: React.FC = () => {
 
   return (
     <div
-      className="fixed bottom-4 right-4 z-[60] flex max-w-sm flex-col gap-2 pointer-events-none"
+      className="fixed top-20 right-4 z-[60] flex max-w-sm flex-col gap-2 pointer-events-none"
       data-app-toasts
     >
       {transientToasts.length > 0 && (

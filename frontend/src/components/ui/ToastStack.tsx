@@ -44,7 +44,10 @@ const ToastCard: React.FC<{
       onDismissRef.current?.(toast.id);
     }, total);
     const raf = setInterval(() => {
-      const left = Math.max(0, 100 - ((Date.now() - started) / total) * remainingPct);
+      const left = Math.max(
+        0,
+        remainingPct - ((Date.now() - started) / total) * remainingPct,
+      );
       setRemaining(left);
     }, 100);
     return () => {

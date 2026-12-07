@@ -23,6 +23,7 @@ export interface TaskRow {
   obsidian_path?: string;
   site_created_at?: string;
   site_health_status?: string;
+  site_health_reason?: string;
   site_health_failures?: number;
   last_balance?: number | null;
   last_balance_text?: string;
@@ -57,9 +58,17 @@ export interface EvidenceTraceStep {
 
 export interface ParsedEvidence {
   trace?: EvidenceTraceStep[];
+  identity?: unknown;
+  pre_state?: unknown;
+  action?: unknown;
+  transition?: unknown;
+  post_state?: unknown;
   confirmation?: unknown;
   post?: unknown;
   attribution?: string | Record<string, unknown>;
+  projection_status?: unknown;
+  projection_reason?: unknown;
+  balance?: unknown;
   [key: string]: unknown;
 }
 

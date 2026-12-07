@@ -64,17 +64,21 @@ export const StatCard: React.FC<StatCardProps> = ({
       <div className="mt-2 flex items-end justify-between gap-3">
         <div>
           <div className="text-2xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-50">{value}</div>
-          {typeof delta === "number" && (
+          {(typeof delta === "number" || deltaLabel) && (
             <div className="mt-1 flex items-center gap-1">
-              <UiIcon
-                name={positive ? "trending-up" : "trending-down"}
-                size={13}
-                className={positive ? "text-emerald-500" : "text-red-500"}
-              />
-              <span className={`text-[11px] font-medium ${positive ? "text-emerald-600 dark:text-emerald-500" : "text-red-600 dark:text-red-500"}`}>
-                {positive ? "+" : ""}
-                {delta}%
-              </span>
+              {typeof delta === "number" && (
+                <>
+                  <UiIcon
+                    name={positive ? "trending-up" : "trending-down"}
+                    size={13}
+                    className={positive ? "text-emerald-500" : "text-red-500"}
+                  />
+                  <span className={`text-[11px] font-medium ${positive ? "text-emerald-600 dark:text-emerald-500" : "text-red-600 dark:text-red-500"}`}>
+                    {positive ? "+" : ""}
+                    {delta}%
+                  </span>
+                </>
+              )}
               {deltaLabel && (
                 <span className="text-[11px] text-zinc-400 dark:text-zinc-500">{deltaLabel}</span>
               )}

@@ -11,6 +11,7 @@ import { useApp } from "../context/AppContext";
 import {
   classifyFailureBucket,
   isFailedTask,
+  isSafeHttpUrl,
   isSuppressedTask,
 } from "../lib/tasks";
 
@@ -23,8 +24,16 @@ const BUCKET_TONES: Record<string, SegmentBreakdownItem["tone"]> = {
 };
 
 export const HealthView: React.FC = () => {
-  const { state, openSiteDrawer, runSites, toggleComplete, showConfirm } =
-    useApp();
+  const {
+    state,
+    openSiteDrawer,
+    runSites,
+    toggleComplete,
+    showConfirm,
+    pushToast,
+    busyToggleSites,
+    busyRunSites,
+  } = useApp();
 
   const unhealthyTasks = useMemo(
     () =>
@@ -37,7 +46,9 @@ export const HealthView: React.FC = () => {
   const breakdownItems = useMemo<SegmentBreakdownItem[]>(() => {
     const map = new Map<string, number>();
     for (const task of unhealthyTasks) {
-      const bucket = classifyFailureBucket(task.last_reason);
+      const bucket = classifyFailureBucket(
+        task.last_reason || task.site_health_reason,
+      );
       map.set(bucket, (map.get(bucket) || 0) + 1);
     }
     return Array.from(map.entries())
@@ -122,6 +133,14 @@ export const HealthView: React.FC = () => {
               onOpenDetail={(name) => openSiteDrawer(name, "health")}
               onRunSite={(name) => void runSites([name])}
               onToggleComplete={(name) => void toggleComplete(name)}
+              toggleBusy={busyToggleSites.has(task.name)}
+              runBusy={busyRunSites.has(task.name)}
+              onOpenUrl={(name, url) => {
+                if (isSafeHttpUrl(url)) {
+                  window.open(url, "_blank", "noopener,noreferrer");
+                  pushToast(`已在新标签页打开「${name}」`, "info");
+                }
+              }}
             />
           ))}
         </div>

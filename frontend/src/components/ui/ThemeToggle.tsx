@@ -19,11 +19,11 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
   const resolveTheme = (m: ThemeMode): "light" | "dark" => {
     if (m === "light" || m === "dark") return m;
     const hour = new Date().getHours();
-    const isNight =
-      (typeof window !== "undefined" &&
-        window.matchMedia("(prefers-color-scheme: dark)").matches) ||
-      hour >= 19 ||
-      hour < 7;
+    const prefersDark =
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      Boolean(window.matchMedia("(prefers-color-scheme: dark)")?.matches);
+    const isNight = prefersDark || hour >= 19 || hour < 7;
     return isNight ? "dark" : "light";
   };
 
@@ -38,12 +38,21 @@ export const ThemeToggle: React.FC<ThemeToggleProps> = ({
       document.documentElement.classList.remove("dark");
     }
     setMode(nextMode);
-    localStorage.setItem(storageKey, nextMode);
+    try {
+      localStorage.setItem(storageKey, nextMode);
+    } catch {
+      // Ignore storage restriction errors in sandboxed frames
+    }
     if (onChange) onChange(nextMode, resolved);
   };
 
   useEffect(() => {
-    const saved = (localStorage.getItem(storageKey) as ThemeMode) || "auto";
+    let saved: ThemeMode = "auto";
+    try {
+      saved = (localStorage.getItem(storageKey) as ThemeMode) || "auto";
+    } catch {
+      saved = "auto";
+    }
     applyTheme(saved);
   }, []);
 

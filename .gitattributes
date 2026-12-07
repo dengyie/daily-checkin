@@ -1,10 +1,22 @@
 # Windows scripts must keep CRLF: PowerShell 5.1 / cmd tolerate LF, but mixed
 # endings across the repo caused whole-file diffs on every edit (run-checkin-win.ps1
-# CRLF→LF drift in c205701 created 137 lines of noise for a 2-line change).
+# CRLF->LF drift in c205701 created 137 lines of noise for a 2-line change).
 # eol=crlf makes git normalize to CRLF in the working tree on every platform.
 *.ps1 text eol=crlf
 *.bat text eol=crlf
 *.vbs text eol=crlf
-# Shell scripts and everything else: LF everywhere.
+# Shell scripts, Python, and Web/Frontend sources & compiled artifacts: LF everywhere.
 *.sh text eol=lf
 *.py text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
+*.js text eol=lf
+*.mjs text eol=lf
+*.css text eol=lf
+*.html text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.svg text eol=lf
+web/* text eol=lf

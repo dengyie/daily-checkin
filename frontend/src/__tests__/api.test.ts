@@ -6,6 +6,7 @@ import {
   resolveApiBase,
   setClientCsrf,
   setStoredPassword,
+  trackDispatchJob,
 } from "../api/client";
 
 describe("api client", () => {
@@ -108,5 +109,74 @@ describe("api client", () => {
     await expect(apiRequest("/api/state", { method: "GET" })).rejects.toThrow(
       "尝试次数过多，请稍后再试",
     );
+  });
+
+  it("handles check.example.com, window.API_BASE override, AbortError timeouts, network errors, and 403 non-csrf", async () => {
+    expect(
+      resolveApiBase({
+        hostname: "check.example.com",
+        protocol: "https:",
+        port: "",
+      }),
+    ).toBe("https://check-api.example.com");
+    expect(resolveApiBase(undefined, "http://custom.local:9999")).toBe(
+      "http://custom.local:9999",
+    );
+
+    const abortErr = new Error("Aborted");
+    abortErr.name = "AbortError";
+    vi.stubGlobal(
+      "fetch",
+      vi
+        .fn()
+        .mockRejectedValueOnce(abortErr)
+        .mockRejectedValueOnce(new Error("ECONNREFUSED"))
+        .mockResolvedValueOnce(new Response("bad gateway", { status: 502 }))
+        .mockResolvedValueOnce(
+          new Response(JSON.stringify({ error: "forbidden" }), { status: 403 }),
+        ),
+    );
+
+    await expect(apiRequest("/api/state", { method: "GET" })).rejects.toThrow(
+      "请求超时，请检查后端连接",
+    );
+    await expect(apiRequest("/api/state", { method: "GET" })).rejects.toThrow(
+      "ECONNREFUSED",
+    );
+    await expect(apiRequest("/api/state", { method: "GET" })).rejects.toThrow(
+      "HTTP 502",
+    );
+    await expect(apiRequest("/api/run", { method: "POST", body: {} })).rejects.toThrow(
+      "forbidden",
+    );
+  });
+
+  it("tracks dispatch jobs to terminal state and handles timeout cleanly", async () => {
+    let polls = 0;
+    const settled = await trackDispatchJob(
+      77,
+      async () => {
+        polls += 1;
+        return {
+          day: "2026-12-08",
+          tasks: [],
+          credentials: [],
+          runs: [],
+          history: [],
+          jobs: [
+            {
+              id: 77,
+              kind: "update_config",
+              status: polls >= 2 ? "done" : "running",
+            },
+          ],
+        };
+      },
+      5000,
+    );
+    expect(settled?.status).toBe("done");
+
+    const missing = await trackDispatchJob(undefined, async () => null, 100);
+    expect(missing).toBeNull();
   });
 });

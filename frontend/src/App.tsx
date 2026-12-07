@@ -2,6 +2,7 @@ import React from "react";
 import { AppShell } from "./components/AppShell";
 import { AppToasts } from "./components/AppToasts";
 import { AuthGate } from "./components/AuthGate";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { EvidenceDrawer } from "./components/EvidenceDrawer";
 import { GlobalCommandPalette } from "./components/GlobalCommandPalette";
 import { SiteDetailDrawer } from "./components/SiteDetailDrawer";
@@ -63,9 +64,11 @@ const MainContent: React.FC = () => {
 };
 
 export const App: React.FC = () => (
-  <AppProvider>
-    <MainContent />
-  </AppProvider>
+  <ErrorBoundary>
+    <AppProvider>
+      <MainContent />
+    </AppProvider>
+  </ErrorBoundary>
 );
 
 export default App;

@@ -1,11 +1,15 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { createTask, trackDispatchJob } from "../api/client";
 import { TagsPicker } from "../components/TagsPicker";
 import { AlertBanner } from "../components/ui/AlertBanner";
 import { PageHeader } from "../components/ui/PageHeader";
 import { UiIcon } from "../components/ui/UiIcon";
 import { useApp } from "../context/AppContext";
-import { getAllKnownTags, normalizeTagsForMode } from "../lib/tasks";
+import {
+  getAllKnownTags,
+  isSafeHttpUrl,
+  normalizeTagsForMode,
+} from "../lib/tasks";
 
 export const SiteManageView: React.FC = () => {
   const { state, refreshState, pushToast, setActiveView } = useApp();
@@ -21,12 +25,24 @@ export const SiteManageView: React.FC = () => {
   const [tags, setTags] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
 
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = name.trim();
     const cleanUrl = url.trim();
     if (!cleanName || !cleanUrl) {
       pushToast("请填写站点名称与目标 URL", "error");
+      return;
+    }
+    if (!isSafeHttpUrl(cleanUrl)) {
+      pushToast("签到入口 URL 必须以 http:// 或 https:// 开头", "error");
       return;
     }
 
@@ -46,8 +62,9 @@ export const SiteManageView: React.FC = () => {
       setProvider("auto");
       setTags([]);
 
-      await refreshState(true);
+      await refreshState(true, true);
 
+      let completed = true;
       if (res.queued && res.mode === "remote") {
         pushToast(
           `已发布新增站点指令至节点 ${res.node || "mac"}（作业 #${res.job_id}），正在等待执行...`,
@@ -55,29 +72,38 @@ export const SiteManageView: React.FC = () => {
         );
         const settled = await trackDispatchJob(
           res.job_id,
-          () => refreshState(true),
+          () => refreshState(true, true),
           20000,
         );
         if (settled?.status === "done") {
           pushToast(`站点「${cleanName}」已在节点创建并同步至看板！`, "success");
         } else if (settled) {
+          completed = false;
           pushToast(
             `节点创建站点失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
             "error",
+          );
+        } else {
+          completed = false;
+          pushToast(
+            `作业 #${res.job_id} 仍在节点执行，站点稍后会出现在列表`,
+            "warning",
           );
         }
       } else {
         pushToast(`站点「${cleanName}」已成功配置并保存到今日待办！`, "success");
       }
 
-      setActiveView(checkinMode === "manual" ? "manual" : "tasks");
+      if (mountedRef.current && completed) {
+        setActiveView(checkinMode === "manual" ? "manual" : "tasks");
+      }
     } catch (err) {
       pushToast(
         `保存失败: ${err instanceof Error ? err.message : "未知错误"}`,
         "error",
       );
     } finally {
-      setSubmitting(false);
+      if (mountedRef.current) setSubmitting(false);
     }
   };
 

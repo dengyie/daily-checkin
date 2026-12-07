@@ -21,6 +21,8 @@ export const ManualView: React.FC = () => {
     toggleComplete,
     showConfirm,
     pushToast,
+    busyToggleSites,
+    busyRunSites,
   } = useApp();
 
   const [statusFilter, setStatusFilter] = useState<"all" | "pending" | "done">(
@@ -154,6 +156,8 @@ export const ManualView: React.FC = () => {
                   onRunSite={(name) => void runSites([name])}
                   onToggleComplete={(name) => void toggleComplete(name)}
                   onOpenUrl={openUrlWithToast}
+                  toggleBusy={busyToggleSites.has(task.name)}
+                  runBusy={busyRunSites.has(task.name)}
                 />
               ))}
             </div>

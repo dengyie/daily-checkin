@@ -10,6 +10,7 @@ import { UiIcon } from "../components/ui/UiIcon";
 
 export const HistoryView: React.FC = () => {
   const { state, stats, openEvidenceDrawer } = useApp();
+  const [chartRange, setChartRange] = useState("14d");
   const [expandedRunIds, setExpandedRunIds] = useState<Record<number, boolean>>(
     {},
   );
@@ -27,7 +28,10 @@ export const HistoryView: React.FC = () => {
     ? Math.round((totalSuccessEver / totalTasksEver) * 100)
     : stats.successRate;
 
-  const chrono = useMemo(() => [...history].reverse(), [history]);
+  const chrono = useMemo(() => {
+    const raw = [...history].reverse();
+    return chartRange === "7d" ? raw.slice(-7) : raw;
+  }, [chartRange, history]);
 
   const dailyRows = useMemo<DataTableRow[]>(
     () =>
@@ -91,7 +95,10 @@ export const HistoryView: React.FC = () => {
           headline="历史签到成功率走势"
           value={`${avgRate}%`}
           deltaTone={avgRate >= 80 ? "up" : "flat"}
-          labels={chrono.map((h) => h.day.slice(5))}
+          ranges={["7d", "14d"]}
+          defaultRange={chartRange}
+          onRangeChange={setChartRange}
+          labels={chrono.map((h) => (h.day ? h.day.slice(5) : "-"))}
           series={[
             {
               name: "已完成",

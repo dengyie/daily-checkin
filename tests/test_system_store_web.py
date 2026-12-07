@@ -1546,6 +1546,44 @@ class FrontendServerTests(unittest.TestCase):
         self.assertIn("http://check.mangoqwq.com:8765", csp)
         self.assertIn("http://check-api.mangoqwq.com:8765", csp)
 
+    def test_head_and_favicon_alias_work(self):
+        """Verify HEAD requests and /favicon.svg + /favicon.ico fallback alias."""
+        resp, body = self.request("HEAD", "/")
+        self.assertEqual(resp.status, 200)
+        self.assertGreater(int(resp.getheader("Content-Length") or 0), 0)
+        self.assertEqual(body, b"")
+
+        # Put a valid favicon.svg and verify both /favicon.svg and /favicon.ico serve it
+        (self.dir / "favicon.svg").write_text("<svg></svg>", encoding="utf-8")
+        resp_svg, body_svg = self.request("GET", "/favicon.svg")
+        self.assertEqual(resp_svg.status, 200)
+        self.assertIn("image/svg+xml", resp_svg.getheader("Content-Type") or "")
+        self.assertEqual(body_svg, b"<svg></svg>")
+        resp_ico, body_ico = self.request("GET", "/favicon.ico")
+        self.assertEqual(resp_ico.status, 200)
+        self.assertEqual(body_ico, b"<svg></svg>")
+
+    def test_serves_real_compiled_web_directory(self):
+        """Real web/ directory mounts index.html, app.js, style.css, and favicon.svg with 200."""
+        real_web = Path(__file__).parent.parent / "web"
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FrontendHandler)
+        srv.frontend_dir = real_web
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for path in ("/", "/app.js", "/style.css", "/favicon.svg"):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=5)
+                conn.request("GET", path, headers={"Host": "127.0.0.1"})
+                r = conn.getresponse()
+                r.read()
+                self.assertEqual(r.status, 200, path)
+                self.assertIn("default-src 'self'", r.getheader("Content-Security-Policy") or "")
+                conn.close()
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t.join(3)
+
 
 class FrontendStaticAssetIntegrityTests(unittest.TestCase):
     """Sanity checks for compiled React+Tailwind web assets, CSP compliance, and domain parity."""
@@ -1559,7 +1597,7 @@ class FrontendStaticAssetIntegrityTests(unittest.TestCase):
         self.style_css = (self.web_dir / "style.css").read_text(encoding="utf-8")
 
     def test_zero_inline_styles_across_web_assets(self):
-        """Strict CSP compliance: no inline style="..." and only the 5 whitelisted web files."""
+        """Strict CSP compliance: no inline style="..." and only the 4 top-level files in web/."""
         names = {p.name for p in self.web_dir.iterdir() if p.is_file()}
         self.assertEqual(names, {"index.html", "app.js", "style.css", "favicon.svg"})
         for path in self.web_dir.glob("*.*"):

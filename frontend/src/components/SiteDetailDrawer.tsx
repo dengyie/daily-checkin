@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   bindCredential,
   fetchBalanceHistory,
@@ -48,10 +48,13 @@ export const SiteDetailDrawer: React.FC = () => {
     openEvidenceDrawer,
     refreshState,
     pushToast,
+    showConfirm,
     runSites,
     toggleComplete,
     removeSite,
     removeCredential,
+    busyToggleSites,
+    busyRunSites,
   } = useApp();
 
   const task = useMemo(
@@ -103,8 +106,26 @@ export const SiteDetailDrawer: React.FC = () => {
   const [balLoading, setBalLoading] = useState(false);
   const [balError, setBalError] = useState("");
 
+  // Track which drawer target was initialized so 4s/12s polls NEVER reset tab or dirty form inputs
+  const initializedRef = useRef<object | null>(null);
+  const activeSiteRef = useRef<string | null>(null);
+  activeSiteRef.current = siteDrawer?.siteName || null;
+
   useEffect(() => {
-    if (!siteDrawer || !task) return;
+    if (!siteDrawer) {
+      initializedRef.current = null;
+      setCredKind("token");
+      setCredAccount("");
+      setCredSecret("");
+      setCredLabel("");
+      setBalHistory([]);
+      setBalError("");
+      return;
+    }
+    if (!task) return;
+    if (initializedRef.current === siteDrawer) return;
+    initializedRef.current = siteDrawer;
+
     setTab(siteDrawer.initialTab || "config");
     const manual = isManualTask(task);
     setCheckinMode(manual ? "manual" : "auto");
@@ -112,11 +133,21 @@ export const SiteDetailDrawer: React.FC = () => {
     setUrlVal(task.url || "");
     setProviderVal(task.provider || "auto");
     setEnabledVal(task.enabled !== false && task.enabled !== 0);
+
+    // Reset credential draft whenever opening/switching sites (prevents cross-site secret leak)
+    setCredKind("token");
+    setCredAccount("");
+    setCredSecret("");
+    setCredLabel("");
+
     setBalAmount(
       task.last_balance != null ? String(Number(task.last_balance)) : "",
     );
-    setBalRawText(task.last_balance_text || "");
+    // Keep custom display text empty by default so numeric adjustments re-format cleanly
+    setBalRawText("");
     setBalDay("");
+    setBalHistory([]);
+    setBalError("");
     if (task.last_balance_currency) {
       setBalCurrency(task.last_balance_currency);
     } else if (task.last_balance_text) {
@@ -145,15 +176,17 @@ export const SiteDetailDrawer: React.FC = () => {
     setBalError("");
     fetchBalanceHistory(siteName)
       .then((res) => {
-        if (!active) return;
+        if (!active || activeSiteRef.current !== siteName) return;
         setBalHistory(res?.history || []);
       })
       .catch((err) => {
-        if (!active) return;
+        if (!active || activeSiteRef.current !== siteName) return;
         setBalError(err instanceof Error ? err.message : "读取历史记录失败");
       })
       .finally(() => {
-        if (active) setBalLoading(false);
+        if (active && activeSiteRef.current === siteName) {
+          setBalLoading(false);
+        }
       });
     return () => {
       active = false;
@@ -167,6 +200,7 @@ export const SiteDetailDrawer: React.FC = () => {
       runId: number;
       day: string;
       startedAt: string;
+      run: NonNullable<NonNullable<typeof state>["runs"]>[number];
       item: NonNullable<NonNullable<typeof state>["runs"][number]["items"]>[number];
     }> = [];
     for (const run of state?.runs || []) {
@@ -177,6 +211,7 @@ export const SiteDetailDrawer: React.FC = () => {
             runId: run.id,
             day: run.day || "-",
             startedAt: run.started_at || "-",
+            run,
             item,
           });
         }
@@ -198,16 +233,37 @@ export const SiteDetailDrawer: React.FC = () => {
   const failed = task ? isFailedTask(task) : false;
   const suppressed = task ? isSuppressedTask(task) : false;
   const safeUrl = isSafeHttpUrl(task?.url) ? task?.url : null;
+  const toggleBusy = task ? busyToggleSites.has(task.name) : false;
+  const runBusy = task ? busyRunSites.has(task.name) : false;
 
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!task) return;
+
+    const cleanUrl = urlVal.trim();
+    if (cleanUrl && !isSafeHttpUrl(cleanUrl)) {
+      pushToast("入口网址必须以 http:// 或 https:// 开头", "error");
+      return;
+    }
+
+    const wasEnabled = task.enabled !== false && task.enabled !== 0;
+    if (wasEnabled && !enabledVal) {
+      const confirmed = await showConfirm({
+        title: "停用站点确认",
+        description: `停用后「${task.name}」将从今日看板与每日自动签到中隐藏，确定停用？`,
+        confirmText: "确认停用",
+        cancelText: "取消",
+        tone: "warning",
+      });
+      if (!confirmed) return;
+    }
+
     setSavingConfig(true);
     try {
       const cleanTags = normalizeTagsForMode(tagsList, checkinMode);
       const res = await updateSite({
         name: task.name,
-        url: urlVal.trim(),
+        url: cleanUrl,
         provider: providerVal.trim() || undefined,
         checkin_mode: checkinMode,
         tags: cleanTags,
@@ -220,7 +276,7 @@ export const SiteDetailDrawer: React.FC = () => {
         );
         const settled = await trackDispatchJob(
           res.job_id,
-          () => refreshState(true),
+          () => refreshState(true, true),
           20000,
         );
         if (settled?.status === "done") {
@@ -230,6 +286,8 @@ export const SiteDetailDrawer: React.FC = () => {
             `节点更新失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
             "error",
           );
+        } else {
+          pushToast(`作业 #${res.job_id} 仍在节点执行，配置稍后生效`, "warning");
         }
       } else {
         pushToast(
@@ -237,7 +295,10 @@ export const SiteDetailDrawer: React.FC = () => {
           "success",
         );
       }
-      await refreshState(true);
+      await refreshState(true, true);
+      if (!enabledVal) {
+        closeSiteDrawer();
+      }
     } catch (err) {
       pushToast(
         `更新配置失败: ${err instanceof Error ? err.message : "未知错误"}`,
@@ -251,10 +312,11 @@ export const SiteDetailDrawer: React.FC = () => {
   const handleBindCred = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!task) return;
+    const siteName = task.name;
     setSavingCred(true);
     try {
       const payload = buildCredentialPayload({
-        site: task.name,
+        site: siteName,
         kind: credKind,
         account: credAccount,
         secret: credSecret,
@@ -264,12 +326,27 @@ export const SiteDetailDrawer: React.FC = () => {
       setCredAccount("");
       setCredSecret("");
       setCredLabel("");
-      await refreshState(true);
+      await refreshState(true, true);
       if (res.queued && res.mode === "remote") {
         pushToast(
           `已发布凭据保存指令至节点 ${res.node || "mac"}（作业 #${res.job_id}）...`,
           "info",
         );
+        const settled = await trackDispatchJob(
+          res.job_id,
+          () => refreshState(true, true),
+          20000,
+        );
+        if (settled?.status === "done") {
+          pushToast("凭据已保存到节点 Keychain", "success");
+        } else if (settled) {
+          pushToast(
+            `节点保存凭据失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
+            "error",
+          );
+        } else {
+          pushToast(`作业 #${res.job_id} 仍在执行，凭据稍后生效`, "warning");
+        }
       } else {
         pushToast("凭据已安全保存到 Keychain", "success");
       }
@@ -283,10 +360,11 @@ export const SiteDetailDrawer: React.FC = () => {
   const handleSaveBalance = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!task) return;
+    const siteName = task.name;
     setSavingBalance(true);
     try {
       const res = await saveSiteBalance({
-        name: task.name,
+        name: siteName,
         amount: balAmount,
         currency: balCurrency,
         raw_text: balRawText.trim(),
@@ -297,15 +375,34 @@ export const SiteDetailDrawer: React.FC = () => {
           `已发布资产更新指令至节点 ${res.node || "mac"}（作业 #${res.job_id}）...`,
           "info",
         );
+        const settled = await trackDispatchJob(
+          res.job_id,
+          () => refreshState(true, true),
+          20000,
+        );
+        if (settled?.status === "done") {
+          pushToast(`站点「${siteName}」资产已在节点更新`, "success");
+        } else if (settled) {
+          pushToast(
+            `节点更新资产失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
+            "error",
+          );
+        } else {
+          pushToast(`作业 #${res.job_id} 仍在执行，资产流水稍后刷新`, "warning");
+        }
       } else {
         pushToast(
-          `站点「${task.name}」资产已更新为 ${res.balance?.raw_text || balAmount}`,
+          `站点「${siteName}」资产已更新为 ${res.balance?.raw_text || balAmount}`,
           "success",
         );
       }
-      await refreshState(true);
-      const refreshedHist = await fetchBalanceHistory(task.name);
-      setBalHistory(refreshedHist?.history || []);
+      await refreshState(true, true);
+      if (activeSiteRef.current === siteName) {
+        const refreshedHist = await fetchBalanceHistory(siteName);
+        if (activeSiteRef.current === siteName) {
+          setBalHistory(refreshedHist?.history || []);
+        }
+      }
     } catch (err) {
       pushToast(
         `更新资产失败: ${err instanceof Error ? err.message : "未知错误"}`,
@@ -315,6 +412,8 @@ export const SiteDetailDrawer: React.FC = () => {
       setSavingBalance(false);
     }
   };
+
+  const healthReasonText = task ? (task.last_reason || task.site_health_reason || "") : "";
 
   return (
     <SideDrawer
@@ -328,11 +427,16 @@ export const SiteDetailDrawer: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              disabled={runBusy}
               onClick={() => void runSites([task.name])}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <UiIcon name="zap" size={13} />
-              <span>立即执行</span>
+              <UiIcon
+                name={runBusy ? "loader" : "zap"}
+                size={13}
+                className={runBusy ? "animate-spin" : ""}
+              />
+              <span>{runBusy ? "启动中..." : "立即执行"}</span>
             </button>
             {safeUrl ? (
               <a
@@ -348,15 +452,26 @@ export const SiteDetailDrawer: React.FC = () => {
             ) : null}
             <button
               type="button"
+              disabled={toggleBusy}
               onClick={() => void toggleComplete(task.name)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold ${
+              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-semibold disabled:cursor-not-allowed disabled:opacity-50 ${
                 done
                   ? "border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300"
                   : "bg-emerald-600 text-white hover:bg-emerald-500"
               }`}
             >
-              <UiIcon name="check" size={13} />
-              <span>{done ? "取消打卡 (恢复待办)" : "标记为已完成"}</span>
+              <UiIcon
+                name={toggleBusy ? "loader" : "check"}
+                size={13}
+                className={toggleBusy ? "animate-spin" : ""}
+              />
+              <span>
+                {toggleBusy
+                  ? "提交中..."
+                  : done
+                    ? "取消打卡 (恢复待办)"
+                    : "标记为已完成"}
+              </span>
             </button>
           </div>
         ) : null
@@ -716,14 +831,14 @@ export const SiteDetailDrawer: React.FC = () => {
                       htmlFor="drawer-bal-raw"
                       className="mb-1 block text-xs text-zinc-600 dark:text-zinc-400"
                     >
-                      展示文案 (可选)
+                      展示文案 (可选，留空自动格式化)
                     </label>
                     <input
                       id="drawer-bal-raw"
                       type="text"
                       value={balRawText}
                       onChange={(e) => setBalRawText(e.target.value)}
-                      placeholder="例如: $15.50"
+                      placeholder={task.last_balance_text || "留空则按币种自动生成"}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
                     />
                   </div>
@@ -817,11 +932,11 @@ export const SiteDetailDrawer: React.FC = () => {
                 </div>
               </div>
 
-              {task.last_reason && !done ? (
+              {healthReasonText && !done ? (
                 <AlertBanner
                   tone="warning"
                   title="最新归因"
-                  description={task.last_reason}
+                  description={healthReasonText}
                   actionText="重试执行"
                   onAction={() => void runSites([task.name])}
                 />
@@ -893,6 +1008,7 @@ export const SiteDetailDrawer: React.FC = () => {
                             title: `批次 #${entry.runId} · ${task.name}`,
                             subtitle: `状态 ${entry.item.status} · 启动于 ${entry.startedAt}`,
                             item: entry.item,
+                            run: entry.run,
                           })
                         }
                         className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"

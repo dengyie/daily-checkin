@@ -18,6 +18,8 @@ export interface SiteTileCardProps {
   onRunSite: (siteName: string) => void;
   onToggleComplete: (siteName: string) => void;
   onOpenUrl?: (siteName: string, url: string) => void;
+  toggleBusy?: boolean;
+  runBusy?: boolean;
 }
 
 export const SiteTileCard: React.FC<SiteTileCardProps> = ({
@@ -26,6 +28,8 @@ export const SiteTileCard: React.FC<SiteTileCardProps> = ({
   onRunSite,
   onToggleComplete,
   onOpenUrl,
+  toggleBusy = false,
+  runBusy = false,
 }) => {
   const done = isDoneTask(task);
   const failed = isFailedTask(task);
@@ -160,15 +164,17 @@ export const SiteTileCard: React.FC<SiteTileCardProps> = ({
           </div>
         </div>
 
-        {/* Last Reason Alert */}
-        {task.last_reason && !done ? (
+        {/* Last Reason / Health Suppression Reason Alert */}
+        {(task.last_reason || task.site_health_reason) && !done ? (
           <div className="mt-2.5 flex items-start gap-1.5 rounded-lg bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
             <UiIcon
               name="alert-triangle"
               size={13}
               className="mt-0.5 shrink-0 text-amber-500"
             />
-            <span className="line-clamp-2 break-all">{task.last_reason}</span>
+            <span className="line-clamp-2 break-all">
+              {task.last_reason || task.site_health_reason}
+            </span>
           </div>
         ) : task.last_reason === "manual_confirmed" && done ? (
           <div className="mt-2.5 flex items-center gap-1.5 rounded-lg bg-emerald-50 px-2.5 py-1.5 text-[11px] text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300">
@@ -200,25 +206,35 @@ export const SiteTileCard: React.FC<SiteTileCardProps> = ({
 
           <button
             type="button"
+            disabled={toggleBusy}
             onClick={() => onToggleComplete(task.name)}
-            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1 text-[11px] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
               done
                 ? "border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-800/60 dark:bg-emerald-950/50 dark:text-emerald-300"
                 : "border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
             }`}
           >
-            <UiIcon name={done ? "check-circle" : "check"} size={12} />
-            <span>{done ? "已打卡" : "标记完成"}</span>
+            <UiIcon
+              name={toggleBusy ? "loader" : done ? "check-circle" : "check"}
+              size={12}
+              className={toggleBusy ? "animate-spin" : ""}
+            />
+            <span>{toggleBusy ? "提交中..." : done ? "已打卡" : "标记完成"}</span>
           </button>
 
           {!manual ? (
             <button
               type="button"
+              disabled={runBusy}
               onClick={() => onRunSite(task.name)}
-              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500"
+              className="inline-flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <UiIcon name="zap" size={12} />
-              <span>执行</span>
+              <UiIcon
+                name={runBusy ? "loader" : "zap"}
+                size={12}
+                className={runBusy ? "animate-spin" : ""}
+              />
+              <span>{runBusy ? "启动中..." : "执行"}</span>
             </button>
           ) : null}
         </div>

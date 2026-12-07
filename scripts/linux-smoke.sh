@@ -15,12 +15,21 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$REPO_ROOT"
 
-echo "==[1/5] py_compile =="
-python3 -m py_compile \
-  stealth_checkin_runner.py \
-  scripts/daily-checkin-cron.py \
-  checkin_core/*.py \
-  checkin_core/providers/*.py
+echo "==[1/6] py_compile =="
+python3 - <<'PY'
+import pathlib, py_compile
+files = [
+    pathlib.Path("stealth_checkin_runner.py"),
+    pathlib.Path("cdp_launch.py"),
+    *sorted(pathlib.Path("checkin_core").rglob("*.py")),
+    *sorted(pathlib.Path("checkin_runner").rglob("*.py")),
+    *sorted(pathlib.Path("scripts").rglob("*.py")),
+]
+for p in files:
+    if p.is_file():
+        py_compile.compile(str(p), doraise=True)
+print(f"compiled {len(files)} files cleanly")
+PY
 
 echo "==[2/5] import deps =="
 python3 -c "import playwright, yaml; from importlib.metadata import version; print('playwright', version('playwright')); print('pyyaml', version('PyYAML'))"

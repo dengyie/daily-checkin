@@ -13,6 +13,10 @@ import os
 import unittest
 from pathlib import Path
 
+import pytest
+
+pytestmark = [pytest.mark.ops]
+
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 

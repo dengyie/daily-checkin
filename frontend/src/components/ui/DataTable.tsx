@@ -79,7 +79,13 @@ export const DataTable: React.FC<DataTableProps> = ({
       const av = a[sortKey];
       const bv = b[sortKey];
       if (av === bv) return 0;
-      const result = String(av ?? "") > String(bv ?? "") ? 1 : -1;
+      const result =
+        typeof av === "number" && typeof bv === "number"
+          ? av - bv
+          : String(av ?? "").localeCompare(String(bv ?? ""), undefined, {
+              numeric: true,
+              sensitivity: "base",
+            });
       return sortDir === "asc" ? result : -result;
     });
   }, [rows, sortKey, sortDir, onSort]);
@@ -222,7 +228,7 @@ export const DataTable: React.FC<DataTableProps> = ({
                 })}
                 {actions.length > 0 && (
                   <td className="px-3 py-2">
-                    <div className="flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                    <div className="flex items-center justify-end gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity">
                       {actions.map((action) => (
                         <button
                           key={action.label}

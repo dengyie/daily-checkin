@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 
 export type FallbackHealth = "healthy" | "degraded" | "down";
 
@@ -45,6 +45,22 @@ export default function AgentModelFallbackList({
 }: AgentModelFallbackListProps) {
   const [ids, setIds] = useState<string[]>(entries.map((e) => e.id));
   const [moveFlash, setMoveFlash] = useState<string | null>(null);
+
+  useEffect(() => {
+    const incoming = entries.map((e) => e.id);
+    setIds((prev) => {
+      const kept = prev.filter((id) => incoming.includes(id));
+      const added = incoming.filter((id) => !kept.includes(id));
+      const merged = [...kept, ...added];
+      if (
+        merged.length === prev.length &&
+        merged.every((id, idx) => id === prev[idx])
+      ) {
+        return prev;
+      }
+      return merged;
+    });
+  }, [entries]);
 
   const ordered = ids
     .map((id) => entries.find((e) => e.id === id))
@@ -105,30 +121,32 @@ export default function AgentModelFallbackList({
                   {entry.latency ? ` · ${entry.latency}` : ""}
                 </p>
               </div>
-              <div className="flex shrink-0 flex-col gap-0.5">
-                <button
-                  type="button"
-                  data-fallback-up
-                  title="Promote"
-                  aria-label={`Promote ${entry.model}`}
-                  disabled={i === 0}
-                  onClick={() => move(entry.id, -1)}
-                  className="rounded border border-zinc-200 px-1.5 text-[10px] leading-4 text-zinc-500 disabled:opacity-30 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200"
-                >
-                  ↑
-                </button>
-                <button
-                  type="button"
-                  data-fallback-down
-                  title="Demote"
-                  aria-label={`Demote ${entry.model}`}
-                  disabled={i === ordered.length - 1}
-                  onClick={() => move(entry.id, 1)}
-                  className="rounded border border-zinc-200 px-1.5 text-[10px] leading-4 text-zinc-500 disabled:opacity-30 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200"
-                >
-                  ↓
-                </button>
-              </div>
+              {onReorder ? (
+                <div className="flex shrink-0 flex-col gap-0.5">
+                  <button
+                    type="button"
+                    data-fallback-up
+                    title="Promote"
+                    aria-label={`Promote ${entry.model}`}
+                    disabled={i === 0}
+                    onClick={() => move(entry.id, -1)}
+                    className="rounded border border-zinc-200 px-1.5 text-[10px] leading-4 text-zinc-500 disabled:opacity-30 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  >
+                    ↑
+                  </button>
+                  <button
+                    type="button"
+                    data-fallback-down
+                    title="Demote"
+                    aria-label={`Demote ${entry.model}`}
+                    disabled={i === ordered.length - 1}
+                    onClick={() => move(entry.id, 1)}
+                    className="rounded border border-zinc-200 px-1.5 text-[10px] leading-4 text-zinc-500 disabled:opacity-30 hover:border-zinc-300 hover:text-zinc-700 dark:border-zinc-700 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  >
+                    ↓
+                  </button>
+                </div>
+              ) : null}
             </div>
           );
         })}

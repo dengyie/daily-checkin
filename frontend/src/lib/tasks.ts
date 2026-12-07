@@ -527,6 +527,22 @@ export function classifyFailureBucket(reason?: string): string {
   return "其他异常";
 }
 
+export function isTruthyConfig(
+  val: string | boolean | undefined | null,
+  defaultValue = false,
+): boolean {
+  if (val === undefined || val === null || val === "") return defaultValue;
+  if (typeof val === "boolean") return val;
+  const norm = String(val).trim().toLowerCase();
+  if (norm === "true" || norm === "1" || norm === "yes" || norm === "on") {
+    return true;
+  }
+  if (norm === "false" || norm === "0" || norm === "no" || norm === "off") {
+    return false;
+  }
+  return defaultValue;
+}
+
 export function inferToastType(
   message: string,
   explicitType?: "success" | "error" | "warning" | "info",

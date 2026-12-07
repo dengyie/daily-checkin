@@ -34,6 +34,8 @@ export const TasksView: React.FC = () => {
     toggleComplete,
     setActiveView,
     showConfirm,
+    busyToggleSites,
+    busyRunSites,
   } = useApp();
 
   const [searchInput, setSearchInput] = useState("");
@@ -56,6 +58,20 @@ export const TasksView: React.FC = () => {
       setTasksNodeFilter(effectiveNode);
     }
   }, [effectiveNode, tasksNodeFilter, setTasksNodeFilter]);
+
+  // Reset conditional status filter if matching count drops to zero
+  useEffect(() => {
+    if (tasksStatusFilter === "suppressed" && stats.counts.suppressed === 0) {
+      setTasksStatusFilter("all");
+    } else if (tasksStatusFilter === "balance" && stats.counts.withBalance === 0) {
+      setTasksStatusFilter("all");
+    }
+  }, [
+    tasksStatusFilter,
+    stats.counts.suppressed,
+    stats.counts.withBalance,
+    setTasksStatusFilter,
+  ]);
 
   const filteredTasks = useMemo(
     () =>
@@ -301,6 +317,8 @@ export const TasksView: React.FC = () => {
                   onOpenDetail={(name) => openSiteDrawer(name)}
                   onRunSite={(name) => void runSites([name])}
                   onToggleComplete={(name) => void toggleComplete(name)}
+                  toggleBusy={busyToggleSites.has(task.name)}
+                  runBusy={busyRunSites.has(task.name)}
                 />
               ))}
             </div>

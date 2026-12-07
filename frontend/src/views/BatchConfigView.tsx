@@ -14,7 +14,18 @@ import { Tabs } from "../components/ui/Tabs";
 import { ToggleSwitch } from "../components/ui/ToggleSwitch";
 import { UiIcon } from "../components/ui/UiIcon";
 import { useApp } from "../context/AppContext";
+import { isTruthyConfig } from "../lib/tasks";
 import type { SystemConfigs } from "../types/checkin";
+
+const NUMERIC_CONFIG_BOUNDS: Record<string, [number, number, string]> = {
+  batch_timeout_s: [60, 7200, "整批运行总超时"],
+  site_timeout_s: [10, 600, "单站点执行超时"],
+  sso_timeout_s: [5, 300, "OAuth / SSO 登录超时"],
+  cf_wait_s: [5, 300, "Cloudflare 等待超时"],
+  captcha_wait_s: [5, 300, "人机验证码等待"],
+  connect_retries: [0, 10, "网络瞬断重试次数"],
+  ai_auto_retry_max: [1, 10, "AI 自动重试上限"],
+};
 
 const DEFAULT_CONFIGS: SystemConfigs = {
   schedule_cron_time: "08:10",
@@ -105,7 +116,7 @@ export const BatchConfigView: React.FC = () => {
         condition: "主用质检渠道",
       },
     ];
-    if (configs.ai_inspector_fallback_enabled === "true") {
+    if (isTruthyConfig(configs.ai_inspector_fallback_enabled, false)) {
       list.push({
         id: "fallback",
         model: configs.ai_inspector_fallback_model || "gpt-4o-mini",
@@ -133,6 +144,17 @@ export const BatchConfigView: React.FC = () => {
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    for (const [key, [minV, maxV, label]] of Object.entries(
+      NUMERIC_CONFIG_BOUNDS,
+    )) {
+      const raw = String(configs[key] ?? "").trim();
+      const parsed = Number(raw);
+      if (!raw || !Number.isInteger(parsed) || parsed < minV || parsed > maxV) {
+        pushToast(`${label} 必须为 ${minV}–${maxV} 之间的整数`, "error");
+        return;
+      }
+    }
+
     setSaving(true);
     try {
       const res = await updateConfig(configs);
@@ -144,21 +166,27 @@ export const BatchConfigView: React.FC = () => {
           );
           const settled = await trackDispatchJob(
             res.job_id,
-            () => refreshState(true),
+            () => refreshState(true, true),
             20000,
           );
           if (settled?.status === "done") {
             pushToast("批次调度与全局配置已在节点生效！", "success");
+            await loadConfigs();
           } else if (settled) {
             pushToast(
               `节点更新配置失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
               "error",
             );
+          } else {
+            pushToast(
+              `作业 #${res.job_id} 仍在节点执行，当前修改保留，请稍后点击重置刷新确认。`,
+              "warning",
+            );
           }
         } else {
           pushToast("批次调度与全局配置已成功保存！", "success");
+          await loadConfigs();
         }
-        await loadConfigs();
       }
     } catch (err) {
       pushToast(
@@ -356,7 +384,7 @@ export const BatchConfigView: React.FC = () => {
           <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
             <div className="space-y-4 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
               <ToggleSwitch
-                checked={configs.ai_inspector_enabled === "true"}
+                checked={isTruthyConfig(configs.ai_inspector_enabled, false)}
                 onChange={(checked) =>
                   setField("ai_inspector_enabled", checked ? "true" : "false")
                 }
@@ -395,7 +423,7 @@ export const BatchConfigView: React.FC = () => {
                   <input
                     id="cfg-ai-retry-max"
                     type="number"
-                    min={0}
+                    min={1}
                     max={10}
                     value={configs.ai_auto_retry_max}
                     onChange={(e) =>
@@ -407,7 +435,7 @@ export const BatchConfigView: React.FC = () => {
               </div>
 
               <ToggleSwitch
-                checked={configs.ai_auto_retry_enabled !== "false"}
+                checked={isTruthyConfig(configs.ai_auto_retry_enabled, true)}
                 onChange={(checked) =>
                   setField("ai_auto_retry_enabled", checked ? "true" : "false")
                 }
@@ -528,7 +556,7 @@ export const BatchConfigView: React.FC = () => {
                 </h3>
                 <ToggleSwitch
                   size="sm"
-                  checked={configs.ai_inspector_fallback_enabled === "true"}
+                  checked={isTruthyConfig(configs.ai_inspector_fallback_enabled, false)}
                   onChange={(checked) =>
                     setField(
                       "ai_inspector_fallback_enabled",
@@ -635,7 +663,7 @@ export const BatchConfigView: React.FC = () => {
       {!loadingCfg && activeTab === "notify" ? (
         <div className="max-w-2xl space-y-4 rounded-xl border border-zinc-200 bg-white p-6 dark:border-zinc-800 dark:bg-zinc-900">
           <ToggleSwitch
-            checked={configs.tg_notify_enabled !== "false"}
+            checked={isTruthyConfig(configs.tg_notify_enabled, true)}
             onChange={(checked) =>
               setField("tg_notify_enabled", checked ? "true" : "false")
             }

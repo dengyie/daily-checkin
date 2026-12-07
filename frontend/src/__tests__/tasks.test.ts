@@ -1,15 +1,23 @@
 import { describe, expect, it } from "vitest";
 import {
   buildCredentialPayload,
+  categorizeSite,
+  classifyFailureBucket,
   computeTaskStats,
   filterAndSortAutoTasks,
+  filterManualTasks,
   getRewardBadgeText,
+  inferToastType,
   isDoneTask,
   isFailedTask,
   isManualTask,
   isPendingTask,
+  isSafeHttpUrl,
   isSuppressedTask,
+  isTruthyConfig,
   normalizeTagsForMode,
+  parseAiInspection,
+  parseEvidence,
   resolveEffectiveNodeFilter,
 } from "../lib/tasks";
 import type { TaskRow } from "../types/checkin";
@@ -164,5 +172,103 @@ describe("domain task rules", () => {
       dispatch,
     });
     expect(filteredWin.map((t) => t.name)).toEqual(["implicit-default"]);
+  });
+
+  it("handles boolean config normalization, safe URL checks, evidence/AI parsing, and failure buckets", () => {
+    expect(isTruthyConfig("1", false)).toBe(true);
+    expect(isTruthyConfig("yes", false)).toBe(true);
+    expect(isTruthyConfig("0", true)).toBe(false);
+    expect(isTruthyConfig("off", true)).toBe(false);
+    expect(isTruthyConfig("", true)).toBe(true);
+
+    expect(isSafeHttpUrl("https://example.com")).toBe(true);
+    expect(isSafeHttpUrl("http://127.0.0.1:8765")).toBe(true);
+    expect(isSafeHttpUrl("javascript:alert(1)")).toBe(false);
+    expect(isSafeHttpUrl("data:text/html,hi")).toBe(false);
+
+    expect(categorizeSite({ name: "s1", tags: "manual,forum", provider: "discourse" })).toBe("FORUM");
+    expect(categorizeSite({ name: "s2", tags: "manual", provider: "newapi" })).toBe("newapi");
+
+    expect(classifyFailureBucket("Cloudflare Turnstile timeout")).toBe("Cloudflare / 人机验证");
+    expect(classifyFailureBucket("HTTP 401 cookie expired")).toBe("登录态 / 凭据失效");
+    expect(classifyFailureBucket("dead_url connect failed")).toBe("网络 / 域名不可达");
+    expect(classifyFailureBucket("button selector not found")).toBe("页面结构 / 断言变更");
+    expect(classifyFailureBucket("")).toBe("其他异常");
+
+    expect(inferToastType("站点已成功删除")).toBe("success");
+    expect(inferToastType("请求失败: HTTP 500")).toBe("error");
+    expect(inferToastType("正在刷新数据...")).toBe("info");
+
+    expect(parseEvidence("{broken")).toBeNull();
+    expect(parseEvidence({ action: "click", confirmation: "ok" })).toEqual({
+      action: "click",
+      confirmation: "ok",
+    });
+
+    const parsedAi = parseAiInspection({
+      structured_json: "{invalid",
+      remediation_log: JSON.stringify([{ site_name: "a", action: "retry", status: "scheduled" }]),
+    });
+    expect(parsedAi.structured).toEqual({});
+    expect(parsedAi.remediations).toHaveLength(1);
+
+    const manualFiltered = filterManualTasks(
+      [
+        { name: "m1", checkin_mode: "manual", status: "pending", url: "https://m1.test" },
+        { name: "m2", checkin_mode: "manual", status: "OK", url: "https://m2.test" },
+        { name: "a1", checkin_mode: "auto", status: "pending" },
+      ],
+      { statusFilter: "done", search: "m2" },
+    );
+    expect(manualFiltered.map((t) => t.name)).toEqual(["m2"]);
+  });
+
+  it("supports all sort modes including alpha, status, health, and balance_asc", () => {
+    const tasks: TaskRow[] = [
+      { name: "z-site", site_id: 1, status: "OK", last_balance: 5, site_health_failures: 0 },
+      { name: "a-site", site_id: 2, status: "pending", last_balance: 50, site_health_failures: 1 },
+      {
+        name: "m-site",
+        site_id: 3,
+        status: "FAIL",
+        site_health_status: "suppressed",
+        site_health_failures: 5,
+      },
+    ];
+    expect(
+      filterAndSortAutoTasks(tasks, {
+        statusFilter: "all",
+        nodeFilter: "all",
+        search: "",
+        sort: "alpha_asc",
+      }).map((t) => t.name),
+    ).toEqual(["a-site", "m-site", "z-site"]);
+
+    expect(
+      filterAndSortAutoTasks(tasks, {
+        statusFilter: "all",
+        nodeFilter: "all",
+        search: "",
+        sort: "health",
+      }).map((t) => t.name),
+    ).toEqual(["m-site", "a-site", "z-site"]);
+
+    expect(
+      filterAndSortAutoTasks(tasks, {
+        statusFilter: "all",
+        nodeFilter: "all",
+        search: "",
+        sort: "status",
+      }).map((t) => t.name),
+    ).toEqual(["a-site", "m-site", "z-site"]);
+
+    expect(
+      filterAndSortAutoTasks(tasks, {
+        statusFilter: "all",
+        nodeFilter: "all",
+        search: "",
+        sort: "balance_asc",
+      }).map((t) => t.name),
+    ).toEqual(["z-site", "a-site", "m-site"]);
   });
 });
