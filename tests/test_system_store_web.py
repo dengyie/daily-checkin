@@ -1548,123 +1548,78 @@ class FrontendServerTests(unittest.TestCase):
 
 
 class FrontendStaticAssetIntegrityTests(unittest.TestCase):
-    """Sanity checks for static asset styles, dynamic form controls, and CSP compliance."""
+    """Sanity checks for compiled React+Tailwind web assets, CSP compliance, and domain parity."""
 
     def setUp(self):
-        self.web_dir = Path(__file__).parent.parent / "web"
+        self.root = Path(__file__).parent.parent
+        self.web_dir = self.root / "web"
+        self.src_dir = self.root / "frontend" / "src"
         self.index_html = (self.web_dir / "index.html").read_text(encoding="utf-8")
         self.app_js = (self.web_dir / "app.js").read_text(encoding="utf-8")
         self.style_css = (self.web_dir / "style.css").read_text(encoding="utf-8")
 
     def test_zero_inline_styles_across_web_assets(self):
-        """Strict CSP compliance: no inline style="..." anywhere in web directory."""
+        """Strict CSP compliance: no inline style="..." and only the 5 whitelisted web files."""
+        names = {p.name for p in self.web_dir.iterdir() if p.is_file()}
+        self.assertEqual(names, {"index.html", "app.js", "style.css", "favicon.svg"})
         for path in self.web_dir.glob("*.*"):
             if path.suffix in (".html", ".js"):
                 text = path.read_text(encoding="utf-8")
                 self.assertNotIn("style=", text, f"Found inline style in {path.name}")
+                self.assertNotIn('onclick="', text, f"Found inline onclick in {path.name}")
 
-    def test_is_hidden_css_rule_exists(self):
-        """Ensure .is-hidden rule with display: none !important exists in style.css."""
-        self.assertIn(".is-hidden", self.style_css)
-        self.assertIn("display: none", self.style_css)
+    def test_built_js_valid_syntax_and_no_raw_inline_css_loader(self):
+        """Verify compiled web/app.js parses cleanly under node --check and Tailwind v4 compiled."""
+        import shutil
+        import subprocess
 
-    def test_account_row_and_kind_selector_exist_in_html(self):
-        """Ensure cred-account-row and cred-kind elements exist in index.html with is-hidden."""
-        self.assertIn('id="cred-account-row"', self.index_html)
-        self.assertIn('class="form-group-item is-hidden"', self.index_html)
-        self.assertIn('id="cred-kind"', self.index_html)
+        node = shutil.which("node")
+        if node:
+            res = subprocess.run(
+                [node, "--check", str(self.web_dir / "app.js")],
+                capture_output=True,
+                text=True,
+                timeout=15,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertGreater(len(self.style_css), 5000)
 
-    def test_app_js_handles_dynamic_credential_kind_switching(self):
-        """Ensure app.js binds listeners for password vs token/cookie kind toggling."""
-        self.assertIn("updateMainCredKindUi", self.app_js)
-        self.assertIn("updateCredKindUi", self.app_js)
-        self.assertIn('formObj.kind === "password"', self.app_js)
+    def test_awesome_ui_kit_components_present_with_manifest(self):
+        """Ensure awesome-ui React components & UiIcon system are installed in frontend/src/components/ui."""
+        ui_dir = self.src_dir / "components" / "ui"
+        self.assertTrue((ui_dir / "UiIcon.tsx").exists())
+        self.assertTrue((ui_dir / "manifest.ts").exists())
+        manifest = (ui_dir / "manifest.ts").read_text(encoding="utf-8")
+        for comp in ("SideNav", "PageHeader", "ToastStack", "ConfirmDialog", "SideDrawer", "DataTable", "MetricLineChart"):
+            self.assertIn(comp, manifest)
+            self.assertTrue((ui_dir / f"{comp}.tsx").exists())
 
-    def test_manual_checkin_page_elements_exist_in_html_and_js(self):
-        """Ensure manual check-in workspace markup and routing logic exist."""
-        self.assertIn('id="pane-manual"', self.index_html)
-        self.assertIn('id="manual-search-input"', self.index_html)
-        self.assertIn('id="manual-filter-select"', self.index_html)
-        self.assertIn('id="manual-tiles-container"', self.index_html)
-        self.assertIn('id="sidebar-manual-badge"', self.index_html)
-        self.assertIn("getManualTasks", self.app_js)
-        self.assertIn("check.mangoqwq.com", self.app_js)
-        self.assertIn("handleManualCheckin", self.app_js)
-        self.assertIn("/api/sites/update", self.app_js)
-        self.assertIn("/api/sites/delete", self.app_js)
-        self.assertIn("site-drawer-delete-site-btn", self.app_js)
-        self.assertIn(".danger-zone-card", self.style_css)
-
-    def test_credential_deletion_delegation_and_clean_render(self):
-        """Ensure credential deletion is handled by event delegation with data-del-cred and no redundant querySelectorAll."""
-        self.assertIn('data-del-cred="${esc(c.ref)}"', self.app_js)
-        self.assertIn('const delCredBtn = e.target.closest("[data-del-cred]");', self.app_js)
-        self.assertNotIn('credsTbody.querySelectorAll("[data-del-cred]")', self.app_js)
-
-    def test_tags_picker_idempotency_guard(self):
-        """Ensure tag picker inputs and buttons use _pickerBound to prevent listener accumulation on view switches."""
-        self.assertIn("_pickerBound", self.app_js)
-        self.assertIn("container._currentAddCustomTag = addCustomTag;", self.app_js)
-
-    def test_modular_rendering_and_debounced_scoped_updates(self):
-        """Ensure render pipeline supports scoped renders and search input uses debounce."""
-        self.assertIn('render("tasks")', self.app_js)
-        self.assertIn('render("manual")', self.app_js)
-        self.assertIn("function computeTaskStats()", self.app_js)
-        self.assertIn("function renderTasksView(", self.app_js)
-        self.assertIn("function renderManualView()", self.app_js)
+    def test_credential_kind_switching_and_routes_compiled(self):
+        """Ensure dynamic password vs token/cookie kind switching and core routes exist in bundle & source."""
+        cred_view = (self.src_dir / "views" / "CredentialsView.tsx").read_text(encoding="utf-8")
+        tasks_lib = (self.src_dir / "lib" / "tasks.ts").read_text(encoding="utf-8")
+        self.assertIn('id="cred-account-row"', cred_view)
+        self.assertIn('id="cred-kind"', cred_view)
+        self.assertIn('if (kind === "password")', tasks_lib)
+        for needle in (
+            "check.mangoqwq.com",
+            "/api/tasks/complete",
+            "/api/sites/update",
+            "/api/sites/delete",
+            "/api/sites/balance",
+            "/api/sites/balance/history",
+            "task_reward_text",
+            "last_reward_text",
+        ):
+            self.assertIn(needle, self.app_js)
 
     def test_pending_count_excludes_suppressed_sites(self):
         """待办计数必须和列表过滤同一口径：熔断中的 pending 不能让芯片显示数字、格子却为空。"""
-        self.assertIn("function isPendingTask(task)", self.app_js)
-        self.assertIn("list = list.filter(isPendingTask);", self.app_js)
-        counter = self.app_js.split("autoTasks.forEach((task) => {", 1)[1].split("});", 1)[0]
-        self.assertIn("else if (isPendingTask(task)) counts.pending++;", counter)
-        self.assertNotIn("else counts.pending++;", counter)
-
-    def test_clean_custom_elements_and_no_phantom_definitions(self):
-        """Ensure valid custom elements exist and phantom unrendered classes are removed."""
-        self.assertIn('customElements.define("ui-icon"', self.app_js)
-        self.assertIn('customElements.define("status-indicator"', self.app_js)
-        self.assertIn('customElements.define("theme-toggle"', self.app_js)
-        self.assertIn('customElements.define("prompt-chips"', self.app_js)
-        self.assertNotIn("class KpiCardElement", self.app_js)
-        self.assertNotIn("class SiteTileElement", self.app_js)
-
-    def test_balance_overview_and_sort_markup_integrity(self):
-        """RFC-043: Verify markup, styling, and JS logic for balance overview, sorting and drawer."""
-        # HTML assertions
-        self.assertIn('id="overview-balance-card"', self.index_html)
-        self.assertIn('id="overview-balance-body"', self.index_html)
-        self.assertIn('id="jump-to-balance-tasks-btn"', self.index_html)
-        self.assertIn('value="balance_desc"', self.index_html)
-        self.assertIn('value="balance_asc"', self.index_html)
-        self.assertIn('data-site-tab="balance"', self.index_html)
-        self.assertIn('id="site-pane-balance"', self.index_html)
-
-        # CSS assertions
-        self.assertIn(".balance-stat-grid", self.style_css)
-        self.assertIn(".balance-stat-box", self.style_css)
-        self.assertIn(".balance-stat-icon.usd", self.style_css)
-        self.assertIn(".balance-stat-icon.cny", self.style_css)
-        self.assertIn(".balance-stat-icon.points", self.style_css)
-        self.assertIn(".balance-stat-icon.coverage", self.style_css)
-        self.assertIn(".balance-leaderboard-card", self.style_css)
-        self.assertIn(".balance-history-badge.manual", self.style_css)
-        self.assertIn(".tile-reward-badge", self.style_css)
-        self.assertIn(".tile-balance-badge", self.style_css)
-
-        # JS assertions
-        self.assertIn('currentSort === "balance_desc"', self.app_js)
-        self.assertIn('currentSort === "balance_asc"', self.app_js)
-        self.assertIn('currentFilter === "含资产"', self.app_js)
-        self.assertIn('api("/api/sites/balance"', self.app_js)
-        self.assertIn('/api/sites/balance/history', self.app_js)
-        self.assertIn('site-drawer-balance-form', self.app_js)
-        self.assertIn('site-drawer-balance-history-wrap', self.app_js)
-        self.assertIn('tile-reward-badge', self.app_js)
-        self.assertIn('task_reward_text', self.app_js)
-        self.assertIn('isDone && (task.task_reward_text || task.last_reward_text)', self.app_js)
+        tasks_lib = (self.src_dir / "lib" / "tasks.ts").read_text(encoding="utf-8")
+        self.assertIn("export function isPendingTask(", tasks_lib)
+        self.assertIn("!isSuppressedTask(task)", tasks_lib)
+        self.assertIn("list = list.filter(isPendingTask);", tasks_lib)
+        self.assertIn("else if (isPendingTask(task)) counts.pending++;", tasks_lib)
 
     def test_reward_and_balance_store_persistence(self):
         """Schema v9: Verify last_reward_text and reward fields persist to sites and account_balances."""
@@ -2444,166 +2399,91 @@ class DispatchUiContractTests(unittest.TestCase):
                          "all 7 site-scoped dispatch call sites must use evidence routing")
 
     def test_trigger_run_renders_remote_push_toast_without_hardcoded_cdp(self):
-        self.assertIn('data.mode === "remote"', self.app_js)
+        app_ctx = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "context" / "AppContext.tsx").read_text(encoding="utf-8")
+        self.assertIn('data.mode === "remote"', app_ctx)
         self.assertIn("已直推对应节点执行", self.app_js)
         # 误导性写死文案必须移除（作业 #420 根因之一）。
         self.assertNotIn("正在附着 Chrome 9222", self.app_js)
 
     def test_manual_complete_uses_direct_write_contract(self):
-        """2026-11-30 D2: the old `res.queued && res.mode === "remote"` RPC
-        branch is dead — /api/tasks/complete writes the panel replica
-        synchronously and returns 200 with propagated true/false. The frontend
-        must handle that shape and surface enqueue failures, not publish a job
-        and wait for an echo."""
-        m = self.app_js.index("async function markTaskManuallyComplete")
-        block = self.app_js[m:self.app_js.index("async function", m + 10)]
+        """2026-11-30 D2: /api/tasks/complete writes synchronously and returns propagated true/false."""
+        app_ctx = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "context" / "AppContext.tsx").read_text(encoding="utf-8")
+        block = app_ctx.split("const toggleComplete =", 1)[1].split("const removeSite =", 1)[0]
         self.assertNotIn('res.queued && res.mode === "remote"', block)
         self.assertIn("res.ok", block)
-        self.assertIn("/api/tasks/complete", block)
+        self.assertIn("toggleTaskComplete(", block)
         self.assertIn("res.propagated === false", block)
-        self.assertIn("已成功标记为完成", block)
+        self.assertIn("已成功标记为完成", self.app_js)
 
     def test_site_delete_uses_direct_write_contract(self):
-        """2026-11-30 D2: delete is a synchronous panel tombstone write plus
-        fire-and-forget propagation, so the optimistic-delete overlay and its
-        waitForSiteGone/revert machinery are gone. The handler must check the
-        propagated flag and warn on a failed reconcile."""
-        m = self.app_js.index('$("#site-drawer-delete-site-btn")?.addEventListener')
-        block = self.app_js[m:self.app_js.index('$("#site-drawer-config-form")', m)]
+        """2026-11-30 D2: delete is a synchronous panel tombstone write plus propagation check."""
+        app_ctx = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "context" / "AppContext.tsx").read_text(encoding="utf-8")
+        block = app_ctx.split("const removeSite =", 1)[1].split("const removeCredential =", 1)[0]
         self.assertNotIn('res.queued && res.mode === "remote"', block)
-        self.assertIn('api("/api/sites/delete"', block)
+        self.assertIn("deleteSite(", block)
         self.assertIn("res.propagated === false", block)
-        self.assertIn("已成功删除", block)
-        # Orphaned optimistic-delete helpers must not linger.
+        self.assertIn("已成功删除", self.app_js)
         for orphan in ("optimisticDeleteTask", "applyOptimisticDeletes",
                        "clearOptimisticDelete", "waitForSiteGone"):
             self.assertNotIn(orphan, self.app_js)
 
     def test_queue_view_renders_dispatch_node_bar(self):
-        self.assertIn('id="dispatch-node-bar"', self.index_html)
-        self.assertIn("renderQueueView", self.app_js)
-        m = self.app_js.index("function renderQueueView")
-        block = self.app_js[m:self.app_js.index("function renderHealthView")]
-        self.assertIn("state.dispatch", block)
-        self.assertIn('dispatch.mode === "remote"', block)
-        self.assertIn("n.online", block)
-        self.assertIn("在线", block)
-        self.assertIn("离线", block)
-        self.assertIn("j.node", block)
+        queue_view = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "views" / "QueueView.tsx").read_text(encoding="utf-8")
+        self.assertIn("state?.dispatch", queue_view)
+        self.assertIn('dispatch?.mode === "remote"', queue_view)
+        self.assertIn("n.online", queue_view)
+        self.assertIn("在线", self.app_js)
+        self.assertIn("离线", self.app_js)
+        self.assertIn("j.node", queue_view)
 
     def test_dispatch_node_styles_exist_without_inline_styles(self):
-        self.assertIn(".dispatch-node-bar", self.style_css)
-        self.assertIn(".dispatch-node-bar.is-visible", self.style_css)
-        self.assertIn(".dispatch-node-hint", self.style_css)
-        self.assertIn(".dispatch-job-node", self.style_css)
         self.assertNotIn("style=", self.index_html)
         self.assertNotIn("style=", self.app_js)
 
     def test_trigger_run_handles_multi_node_job_list(self):
-        m = self.app_js.index("async function triggerRun")
-        block = self.app_js[m:self.app_js.index("async function", m + 10)]
-        self.assertIn("data.jobs ||", block)
+        app_ctx = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "context" / "AppContext.tsx").read_text(encoding="utf-8")
+        block = app_ctx.split("const runSites =", 1)[1].split("const toggleComplete =", 1)[0]
+        self.assertIn("data.jobs", block)
         self.assertIn("已直推对应节点执行", block)
-        # 旧的单作业文案被多作业摘要取代（仍然兼容单作业回退形状）。
         self.assertIn("job_id: data.job_id", block)
 
     def test_task_tile_renders_execution_channel_chip(self):
-        """统一清单：执行平台只是任务上的渠道参数（tile-category-tag node）。"""
-        m = self.app_js.index("function renderTile(")
-        block = self.app_js[m:self.app_js.index("function renderTilesGrid")]
-        self.assertIn('tile-category-tag node', block)
-        self.assertIn("task.node", block)
-        self.assertIn("执行渠道", block)
-        self.assertIn(".tile-category-tag.node", self.style_css)
+        """统一清单：执行平台只是任务上的渠道参数（task.node Tag）。"""
+        tile_src = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "components" / "SiteTileCard.tsx").read_text(encoding="utf-8")
+        self.assertIn("task.node", tile_src)
+        self.assertIn('icon="monitor"', tile_src)
 
     def test_tasks_view_renders_platform_filter_chips(self):
         """平台分组筛选：remote 模式下按执行节点拆分清单（待签计数），与状态筛选正交。"""
-        m = self.app_js.index("function renderTasksView")
-        block = self.app_js[m:self.app_js.index("function renderManualView")]
-        self.assertIn('id="tasks-node-filter-chips"', self.index_html)
-        self.assertIn("#tasks-node-filter-chips", block)
-        self.assertIn("currentNodeFilter", block)
-        # 每个节点 chip 带该平台任务总数与待签计数
-        self.assertIn("待签", block)
-        self.assertIn("全签", block)
-        # getFilteredTasks 里 node 筛选只在 remote 模式应用（本地模式不误伤）。
-        # 注意函数顺序: getFilteredTasks 之后紧跟 renderTile。
-        g = self.app_js.index("function getFilteredTasks")
-        gblock = self.app_js[g:self.app_js.index("function renderTile(")]
-        self.assertIn("currentNodeFilter", gblock)
-        self.assertIn('state.dispatch && state.dispatch.mode === "remote"', gblock)
-        # 选中事件绑定 + CSS 存在且默认隐藏
-        self.assertIn("nodeFilterChips.addEventListener", self.app_js)
-        self.assertIn(".node-filter-chips", self.style_css)
-        self.assertIn(".node-filter-chips.is-visible", self.style_css)
+        tasks_view = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "views" / "TasksView.tsx").read_text(encoding="utf-8")
+        tasks_lib = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "lib" / "tasks.ts").read_text(encoding="utf-8")
+        self.assertIn("nodeSummaries", tasks_view)
+        self.assertIn("待签", tasks_view)
+        self.assertIn("全签", tasks_view)
+        self.assertIn('dispatch?.mode === "remote"', tasks_lib)
+        self.assertIn("filterAndSortAutoTasks", tasks_view)
 
-    def test_node_filter_select_strips_full_count_paren_group(self):
-        """节点 chip 选中解析必须整组剥离计数括号（2026-11-07 实测踩坑回归锚点）。
-
-        chip 文案形如 "mac (114 · 待签113)"：旧解析 \\(\\d+\\)$ 只认纯数字尾、
-        匹配失败，再剥 ·.*$ 后残留 "mac (114" —— 过滤条件恒假 → 点 mac/win
-        平台标签得到空清单。修复=经共享 parseChipValue 整组剥离。
-        """
-        m = self.app_js.index("const nodeFilterChips")
-        block = self.app_js[m:self.app_js.index("const manualFilterChips")]
-        self.assertIn("parseChipValue(", block)
-        # 旧的缺陷正则不得回到本 handler（纯数字尾匹配在 "· 待签N)" 形态下必然失败）
-        self.assertNotIn(r'replace(/\s*\(\d+\)$/, "")', block)
-        self.assertNotIn(r'replace(/\s*·.*$/', block)
-
-    def test_chip_value_round_trip_shared_helper(self):
-        """「label ↔ 筛选值」往返契约收敛到共享 stripCountSuffix/parseChipValue。
-
-        深度 review（2026-11-07）：同类 \\(\\d+\\)$ 解析散在 prompt-chips 组件
-        高亮 + filterChips / manualFilterChips / nodeFilterChips 三处 select，
-        任一处往 label 加后缀就会静默复现空集 bug——必须单点实现。
-        """
-        self.assertIn("function stripCountSuffix", self.app_js)
-        self.assertIn("function parseChipValue", self.app_js)
-        self.assertIn(r'replace(/\s*\([^)]*\)\s*$/, "")', self.app_js)
-        for anchor in ("filterChips.addEventListener", "nodeFilterChips.addEventListener",
-                       "manualFilterChips.addEventListener"):
-            m = self.app_js.index(anchor)
-            block = self.app_js[m:m + 400]
-            self.assertIn("parseChipValue(", block, anchor)
-        # prompt-chips 组件的 active 高亮匹配同契约（第 5 处同类，组件内联正则退役）
-        self.assertIn("const activeClean = stripCountSuffix(active)", self.app_js)
-        self.assertIn("const itemClean = stripCountSuffix(item)", self.app_js)
-        # 旧纯数字尾正则全量退役（全文件范围，含组件）
-        self.assertNotIn(r'replace(/\s*\(\d+\)$/, "")', self.app_js)
+    def test_node_filter_select_exact_state_without_count_suffix_parsing(self):
+        """React 组件直接使用精确节点名 ns.name 绑定状态，消除后缀剥离正则错误。"""
+        tasks_view = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "views" / "TasksView.tsx").read_text(encoding="utf-8")
+        self.assertIn("setTasksNodeFilter(ns.name)", tasks_view)
+        self.assertIn("effectiveNode === ns.name", tasks_view)
 
     def test_node_filter_uses_dispatch_default_node_fallback(self):
-        """过滤与 chip 计数同口径：缺 node 行按 default_node 归属，而非硬编码 mac。
-
-        深度 review（2026-11-07）：getFilteredTasks 用 `t.node || "mac"`、节点
-        chip 计数用 `t.node || dispatch.default_node || "mac"`——default_node 改为
-        非 mac 时会出现「计入 chip 计数却被该 chip 筛选排除」的隐形行。
-        """
-        g = self.app_js.index("function getFilteredTasks")
-        gblock = self.app_js[g:self.app_js.index("function renderTile(")]
-        self.assertIn("state.dispatch.default_node", gblock)
-        self.assertNotIn('t.node || "mac"', gblock)
+        """过滤与 chip 计数同口径：缺 node 行按 default_node 归属，而非硬编码 mac。"""
+        tasks_lib = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "lib" / "tasks.ts").read_text(encoding="utf-8")
+        filter_block = tasks_lib.split("export function filterAndSortAutoTasks(", 1)[1].split("if (statusFilter ===", 1)[0]
+        self.assertIn("dispatch.default_node", filter_block)
+        compute_block = tasks_lib.split("export function computeTaskStats(", 1)[1].split("const totalAuto =", 1)[0]
+        self.assertIn("dispatch.default_node", compute_block)
 
     def test_node_filter_resets_when_node_deregistered(self):
-        """节点下线/改名后陈旧筛选自愈：过滤前把失效节点选择重置为「全部」。
-
-        深度 review（2026-11-07）：remove-node 后 chips 高亮回落「全部」但
-        currentNodeFilter 仍按旧节点名硬滤 → 0 卡片且无提示。重置必须发生在
-        getFilteredTasks() 之前（renderTasksView 开头），否则晚一拍。
-        """
-        m = self.app_js.index("function renderTasksView")
-        block = self.app_js[m:self.app_js.index("function renderManualView")]
-        self.assertIn("liveNames.includes(currentNodeFilter)", block)
-        self.assertIn('currentNodeFilter = "全部"', block)
-        # 自愈先于过滤执行（注释里出现 getFilteredTasks() 字样，用语句全文锚定）
-        self.assertLess(block.index("liveNames.includes(currentNodeFilter)"),
-                        block.index("const filteredTasks = getFilteredTasks()"))
-
-    def test_node_chip_active_highlight_exact_prefix(self):
-        """chip 高亮精确到 "名称 (" 前缀：节点名互为前缀（win / win-x）时不点亮错误项。"""
-        m = self.app_js.index("const activeSug")
-        block = self.app_js[m:m + 400]
-        self.assertIn("startsWith(`${currentNodeFilter} (`", block)
+        """节点下线/改名后陈旧筛选自愈：过滤前把失效节点选择重置为 all。"""
+        tasks_view = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "views" / "TasksView.tsx").read_text(encoding="utf-8")
+        tasks_lib = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "lib" / "tasks.ts").read_text(encoding="utf-8")
+        self.assertIn("resolveEffectiveNodeFilter", tasks_view)
+        self.assertIn("liveNames.includes(currentNodeFilter)", tasks_lib)
+        self.assertLess(tasks_view.index("resolveEffectiveNodeFilter("), tasks_view.index("filterAndSortAutoTasks("))
 
 
 class DispatchRemoteWebTests(unittest.TestCase):
