@@ -25,7 +25,7 @@ from checkin_core.outbox import (
     outbox_enabled,
 )
 from checkin_core.registry import ProviderRegistry
-from checkin_core.store import store_from_env
+from checkin_core.store import build_run_item_payload, store_from_env
 from checkin_core.sync_protocol import (
     current_node_name,
     push_outbox_events,
@@ -1668,6 +1668,7 @@ async def run(argv: list[str] | None = None) -> int:
 
     results: list[CheckinResult] = []
     run_started = time.monotonic() if "run_started" not in locals() else run_started
+    run_started_iso = store.now()
     run_id = store.create_run(today_str, source, endpoint)
     hard_error: tuple[int, str] | None = None
     concurrency = clamp_concurrency(
@@ -2121,15 +2122,19 @@ async def run(argv: list[str] | None = None) -> int:
     print_run_summary(results)
     ec, final_reason = finalize_batch_status(results, hard_error)
     store.finish_run(run_id, ec, final_reason)
+    run_finished_iso = store.now()
     if emit_outbox and enqueue_best_effort(
         store,
         "run_recorded",
         {
             "day": today_str,
             "source": source,
+            "started_at": run_started_iso,
+            "finished_at": run_finished_iso,
             "exit_code": ec,
             "reason": final_reason,
             "cdp": endpoint,
+            "items": [build_run_item_payload(r) for r in results],
         },
     ):
         outbox_enqueued += 1

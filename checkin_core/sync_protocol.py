@@ -50,6 +50,31 @@ def _validate_callback_base(callback_url: str) -> str:
     return base
 
 
+def _chunk_events_by_bytes(
+    node: str,
+    events: list[dict[str, Any]],
+    max_batch_bytes: int,
+) -> list[list[dict[str, Any]]]:
+    """Split outbox events into UTF-8 JSON payloads bounded by `max_batch_bytes`."""
+    limit = max(1, int(max_batch_bytes))
+    envelope_bytes = len(json.dumps({"node": node, "events": []}, ensure_ascii=False).encode("utf-8"))
+    chunks: list[list[dict[str, Any]]] = []
+    cur: list[dict[str, Any]] = []
+    cur_bytes = envelope_bytes
+    for ev in events:
+        ev_bytes = len(json.dumps(ev, ensure_ascii=False).encode("utf-8")) + (2 if cur else 0)
+        if cur and cur_bytes + ev_bytes > limit:
+            chunks.append(cur)
+            cur = [ev]
+            cur_bytes = envelope_bytes + len(json.dumps(ev, ensure_ascii=False).encode("utf-8"))
+        else:
+            cur.append(ev)
+            cur_bytes += ev_bytes
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 def push_outbox_events(
     callback_url: str,
     node_token: str,
@@ -59,6 +84,7 @@ def push_outbox_events(
     timeout_s: float = 15.0,
     batch_size: int = 100,
     max_batches: int = 20,
+    max_batch_bytes: int = 512_000,
 ) -> dict[str, Any]:
     """Drain pending outbox events to the panel's `/api/sync/events` endpoint."""
     base = _validate_callback_base(callback_url)
@@ -70,26 +96,31 @@ def push_outbox_events(
         batch = outbox.pending(limit=batch_size)
         if not batch:
             break
-        body = json.dumps({"node": node, "events": batch}, ensure_ascii=False).encode("utf-8")
-        req = urllib.request.Request(
-            f"{base}/api/sync/events",
-            data=body,
-            headers={
-                "Content-Type": "application/json",
-                "X-Node-Token": node_token,
-                "User-Agent": "DailyCheckinSync/2",
-            },
-            method="POST",
-        )
-        with opener.open(req, timeout=timeout_s) as resp:
-            if resp.status not in (200, 201):
-                raise RuntimeError(f"sync events HTTP {resp.status}")
-            res = json.loads(resp.read(1_048_576).decode("utf-8") or "{}")
-        acked_ids = res.get("acked_event_ids") or []
-        acked = outbox.ack(acked_ids)
-        total_pushed += len(batch)
-        total_acked += acked
-        if len(acked_ids) < len(batch):
+        partial_ack = False
+        for chunk in _chunk_events_by_bytes(node, batch, max_batch_bytes):
+            body = json.dumps({"node": node, "events": chunk}, ensure_ascii=False).encode("utf-8")
+            req = urllib.request.Request(
+                f"{base}/api/sync/events",
+                data=body,
+                headers={
+                    "Content-Type": "application/json",
+                    "X-Node-Token": node_token,
+                    "User-Agent": "DailyCheckinSync/2",
+                },
+                method="POST",
+            )
+            with opener.open(req, timeout=timeout_s) as resp:
+                if resp.status not in (200, 201):
+                    raise RuntimeError(f"sync events HTTP {resp.status}")
+                res = json.loads(resp.read(1_048_576).decode("utf-8") or "{}")
+            acked_ids = res.get("acked_event_ids") or []
+            acked = outbox.ack(acked_ids)
+            total_pushed += len(chunk)
+            total_acked += acked
+            if len(acked_ids) < len(chunk):
+                partial_ack = True
+                break
+        if partial_ack:
             break
 
     return {

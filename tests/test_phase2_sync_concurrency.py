@@ -714,6 +714,79 @@ def test_runner_bounded_concurrency_and_outbox_emission(
     kinds = {ev["kind"] for ev in pending_events}
     assert {"task_result", "site_health_updated", "run_recorded"}.issubset(kinds)
 
+    run_ev = next(ev for ev in pending_events if ev["kind"] == "run_recorded")
+    run_payload = run_ev["payload"]
+    assert run_payload.get("started_at")
+    assert run_payload.get("finished_at")
+    assert len(run_payload.get("items") or []) == 3
+    for it in run_payload["items"]:
+        ev_obj = json.loads(it["evidence_json"])
+        assert "action" in ev_obj and "confirmation" in ev_obj
+
+    panel_store = SystemStore(tmp_path / "panel-sync-replay.db")
+    apply_res = panel_store.apply_sync_events("mac", pending_events)
+    assert apply_res["ok"] is True
+    with panel_store.connect() as db:
+        ri_rows = db.execute("SELECT site_name, status, evidence_json FROM run_items ORDER BY site_name").fetchall()
+        assert [r["site_name"] for r in ri_rows] == ["s1", "s2", "s3"]
+        assert all(
+            json.loads(r["evidence_json"]).get("attribution") == "legacy_unknown"
+            and json.loads(r["evidence_json"]).get("projection_status") == "succeeded"
+            for r in ri_rows
+        )
+
+
+def test_push_outbox_events_splits_batches_by_byte_budget(tmp_path: Path) -> None:
+    from http.server import BaseHTTPRequestHandler
+
+    seen_batches: list[list[str]] = []
+
+    class _ChunkedSyncHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length else b"{}"
+            assert len(raw_body) <= 500
+            body = json.loads(raw_body.decode("utf-8"))
+            ids = [ev["event_id"] for ev in body.get("events", [])]
+            seen_batches.append(ids)
+            raw = json.dumps({"ok": True, "acked_event_ids": ids}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    store = SystemStore(tmp_path / "chunked.db")
+    outbox = EventOutbox(store, node="mac")
+    for idx in range(5):
+        outbox.enqueue(
+            "run_recorded",
+            {"day": "2026-12-08", "source": "cli", "items": [{"site_name": f"s{idx}", "pad": "x" * 120}]},
+        )
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), _ChunkedSyncHandler)
+    thr = threading.Thread(target=srv.serve_forever, daemon=True)
+    thr.start()
+    try:
+        res = push_outbox_events(
+            f"http://127.0.0.1:{srv.server_port}",
+            "tok-test",
+            "mac",
+            outbox,
+            max_batch_bytes=500,
+        )
+        assert res["ok"] is True
+        assert res["pushed"] == 5
+        assert res["acked"] == 5
+        assert res["remaining"] == 0
+        assert len(seen_batches) >= 2
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
 
 def test_resolve_sync_callback_url_sync_once_and_script_guards(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

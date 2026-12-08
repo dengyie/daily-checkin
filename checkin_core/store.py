@@ -42,6 +42,39 @@ def default_db_path() -> Path:
     return Path.home() / ".hermes" / "checkin" / "system.db"
 
 
+def build_run_item_payload(result: Any) -> dict[str, Any]:
+    """Normalize a CheckinResult or dict into the run_items + evidence_json payload."""
+    raw = asdict(result) if is_dataclass(result) else dict(result)
+    evidence = {
+        k: raw.get(k)
+        for k in (
+            "action",
+            "confirmation",
+            "identity",
+            "pre_state",
+            "post_state",
+            "transition",
+            "attribution",
+            "business_status",
+            "business_reason",
+            "projection_status",
+            "projection_reason",
+            "balance",
+        )
+    }
+    if not evidence.get("attribution"):
+        evidence["attribution"] = "legacy_unknown"
+    return {
+        "site_name": str(raw.get("site_name") or raw.get("site") or ""),
+        "status": str(raw.get("status") or "FAIL"),
+        "stage": str(raw.get("stage") or ""),
+        "reason": str(raw.get("reason") or ""),
+        "provider": str(raw.get("provider") or ""),
+        "latency_ms": int(raw.get("latency_ms") or 0),
+        "evidence_json": json.dumps(evidence, ensure_ascii=False),
+    }
+
+
 DEFAULT_DB = default_db_path()
 SCHEMA_VERSION = 11
 logger = logging.getLogger("checkin.store")
@@ -782,23 +815,25 @@ class SystemStore:
             return int(cur.lastrowid)
 
     def add_run_item(self, run_id: int, result: Any) -> None:
-        raw = asdict(result) if is_dataclass(result) else dict(result)
-        name = str(raw.get("site") or "")
-        evidence = {k: raw.get(k) for k in (
-            "action", "confirmation", "identity", "pre_state", "post_state",
-            "transition", "attribution", "business_status", "business_reason",
-            "projection_status", "projection_reason", "balance",
-        )}
-        if not evidence.get("attribution"):
-            evidence["attribution"] = "legacy_unknown"
+        item = build_run_item_payload(result)
+        name = item["site_name"]
         with self.connect() as db:
             site = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
             db.execute(
                 """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,
                        latency_ms,evidence_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)""",
-                (run_id, site[0] if site else None, name, raw.get("status", "FAIL"),
-                 raw.get("stage", ""), raw.get("reason", ""), raw.get("provider", ""),
-                 int(raw.get("latency_ms") or 0), json.dumps(evidence, ensure_ascii=False), self.now()),
+                (
+                    run_id,
+                    site[0] if site else None,
+                    name,
+                    item["status"],
+                    item["stage"],
+                    item["reason"],
+                    item["provider"],
+                    item["latency_ms"],
+                    item["evidence_json"],
+                    self.now(),
+                ),
             )
 
     def record_site_balance(self, name: str, day: str, balance: Any) -> None:
