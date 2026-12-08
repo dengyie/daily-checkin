@@ -1167,9 +1167,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # 签到入口 /profile。通用 newapi_profile 通道。
     _N("xuehua", "https://api.209422.xyz/profile", prefer_catalog_url=True),
     # xuehua-2 —— 2026-11-27 删除(站方换库 @mangoqqq 无账号需邀请码注册,用户弃用)。
-    # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API
-    # v1.0.0-rc.51, linuxdo_oauth=true,签到入口 /profile。通用 newapi_profile。
-    _N("birdman", "https://birdman.ipv64.de/profile", prefer_catalog_url=True),
+    # birdman(birdman.us.ci / 社会你鸟人)—— 2026-11-27 接入,2026-12-07 迁移
+    # birdman.ipv64.de → birdman.us.ci(同站,/api/status 同 rc.51,入口仍 /profile)。
+    # 标准 New API, linuxdo_oauth=true。通用 newapi_profile。
+    _N("birdman", "https://birdman.us.ci/profile", prefer_catalog_url=True),
     # igrok(igrok.lvyrix.com / iGrok)—— 2026-11-30 接入。标准 New API fork
     # (fork-17b5bafb1e7e, checkin_enabled=true, linuxdo_oauth=true),
     # 签到入口 /profile。通用 newapi_profile(会话走 new_api_has_session cookie)。

@@ -13,6 +13,7 @@ export interface CommandItem {
 export interface CommandPaletteProps {
   items: CommandItem[];
   isOpen: boolean;
+  escapeEnabled?: boolean;
   onClose?: () => void;
   onSelect?: (item: CommandItem) => void;
   placeholder?: string;
@@ -22,6 +23,7 @@ export interface CommandPaletteProps {
 export const CommandPalette: React.FC<CommandPaletteProps> = ({
   items = [],
   isOpen,
+  escapeEnabled = true,
   onClose,
   onSelect,
   placeholder = "Type a command or search...",
@@ -56,6 +58,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     if (!isOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        if (!escapeEnabled) return;
         e.preventDefault();
         onClose?.();
       } else if (e.key === "ArrowDown") {
@@ -75,7 +78,7 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [isOpen, filtered, activeIndex, onClose, onSelect]);
+  }, [isOpen, escapeEnabled, filtered, activeIndex, onClose, onSelect]);
 
   if (!isOpen) return null;
 

@@ -203,14 +203,22 @@ export const HistoryView: React.FC = () => {
                           { key: "latency", label: "耗时", align: "right" },
                           { key: "summary", label: "结果摘要" },
                         ]}
-                        rows={items.map((item, idx) => ({
-                          _idx: idx,
-                          site: item.site_name || item.site || "-",
-                          status: item.status,
-                          provider: item.provider || "auto",
-                          latency: `${item.latency_ms ?? item.duration_ms ?? 0} ms`,
-                          summary: item.reason || "打卡成功",
-                        }))}
+                        rows={items.map((item, idx) => {
+                          const ok = item.status === "OK" || item.status === "ALREADY";
+                          const summaryFallback = ok
+                            ? "打卡成功"
+                            : item.status === "PENDING"
+                              ? "待执行"
+                              : `状态: ${item.status}`;
+                          return {
+                            _idx: idx,
+                            site: item.site_name || item.site || "-",
+                            status: item.status,
+                            provider: item.provider || "auto",
+                            latency: `${item.latency_ms ?? item.duration_ms ?? 0} ms`,
+                            summary: item.reason || summaryFallback,
+                          };
+                        })}
                         actions={[
                           {
                             label: "查看证据",

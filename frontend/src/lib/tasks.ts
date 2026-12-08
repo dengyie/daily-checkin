@@ -214,7 +214,7 @@ export function computeTaskStats(
   let manualDone = 0;
   for (const task of manualTasks) {
     if (isDoneTask(task)) manualDone++;
-    else if (!isSuppressedTask(task)) manualPending++;
+    else manualPending++;
   }
 
   let totalUsd = 0;

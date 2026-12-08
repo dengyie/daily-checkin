@@ -11,6 +11,7 @@ import { useApp } from "../context/AppContext";
 import {
   classifyFailureBucket,
   isFailedTask,
+  isManualTask,
   isSafeHttpUrl,
   isSuppressedTask,
 } from "../lib/tasks";
@@ -38,7 +39,7 @@ export const HealthView: React.FC = () => {
   const unhealthyTasks = useMemo(
     () =>
       (state?.tasks || []).filter(
-        (t) => isSuppressedTask(t) || isFailedTask(t),
+        (t) => !isManualTask(t) && (isSuppressedTask(t) || isFailedTask(t)),
       ),
     [state?.tasks],
   );

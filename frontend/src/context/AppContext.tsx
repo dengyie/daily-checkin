@@ -105,6 +105,8 @@ interface AppContextValue {
   closeEvidenceDrawer: () => void;
   commandOpen: boolean;
   setCommandOpen: React.Dispatch<React.SetStateAction<boolean>>;
+  confirmOpen: boolean;
+  isSessionLocked: () => boolean;
   toasts: AppToast[];
   pushToast: (
     message: string,
@@ -222,6 +224,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
   const enterAuthLock = useCallback(() => {
     sessionEpochRef.current += 1;
     authLockedRef.current = true;
+    inFlightPromiseRef.current = null;
+    queuedForceRef.current = null;
     clearPollTimer();
     setStoredPassword("");
     setClientCsrf("");
@@ -298,6 +302,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
 
   const refreshState = useCallback(
     async (silent = false, force = false): Promise<SystemState | null> => {
+      if (authLockedRef.current) {
+        return null;
+      }
       if (inFlightPromiseRef.current) {
         if (!force) {
           return await inFlightPromiseRef.current;
@@ -305,9 +312,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
         if (queuedForceRef.current) {
           return await queuedForceRef.current;
         }
+        const queuedEpoch = sessionEpochRef.current;
         const followUp = inFlightPromiseRef.current.finally(() => {
           queuedForceRef.current = null;
-        }).then(() => refreshState(silent, false));
+        }).then(() => {
+          if (authLockedRef.current || queuedEpoch !== sessionEpochRef.current) {
+            return null;
+          }
+          return refreshState(silent, false);
+        });
         queuedForceRef.current = followUp;
         return await followUp;
       }
@@ -316,7 +329,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       const epoch = sessionEpochRef.current;
       if (!silent) setRefreshing(true);
 
-      const exec = (async (): Promise<SystemState | null> => {
+      let exec: Promise<SystemState | null> | null = null;
+      exec = (async (): Promise<SystemState | null> => {
         try {
           const data = await fetchState();
           if (epoch !== sessionEpochRef.current || authLockedRef.current) {
@@ -343,11 +357,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
           setApiOnline(false);
           return null;
         } finally {
-          inFlightPromiseRef.current = null;
-          setLoading(false);
-          setRefreshing(false);
-          if (!authLockedRef.current) {
-            setPollTick((n) => n + 1);
+          if (inFlightPromiseRef.current === exec) {
+            inFlightPromiseRef.current = null;
+          }
+          if (epoch === sessionEpochRef.current) {
+            setLoading(false);
+            setRefreshing(false);
+            if (!authLockedRef.current) {
+              setPollTick((n) => n + 1);
+            }
           }
         }
       })();
@@ -457,6 +475,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       try {
         const data = await unlockWithPassword(clean);
         sessionEpochRef.current += 1;
+        inFlightPromiseRef.current = null;
+        queuedForceRef.current = null;
         latestAppliedSeqRef.current = ++fetchSeqRef.current;
         consecutiveErrorsRef.current = 0;
         authLockedRef.current = false;
@@ -656,6 +676,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
     [state?.tasks, state?.dispatch],
   );
 
+  const isSessionLocked = useCallback(() => authLockedRef.current, []);
+
   const value = useMemo<AppContextValue>(
     () => ({
       state,
@@ -683,6 +705,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       closeEvidenceDrawer,
       commandOpen,
       setCommandOpen,
+      confirmOpen: confirmState.isOpen,
+      isSessionLocked,
       toasts,
       pushToast,
       dismissToast,
@@ -719,6 +743,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({
       openEvidenceDrawer,
       closeEvidenceDrawer,
       commandOpen,
+      confirmState.isOpen,
+      isSessionLocked,
       toasts,
       pushToast,
       dismissToast,

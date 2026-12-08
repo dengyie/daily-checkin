@@ -54,7 +54,20 @@ class WebE2ECspTests(unittest.TestCase):
             provider="newapi",
         )
         self.store.update_site_config("e2e-site", checkin_mode="auto", tags="api")
+        self.store.upsert_site(
+            "e2e-manual",
+            url="https://manual.example.com",
+            provider="manual",
+        )
+        self.store.update_site_config("e2e-manual", checkin_mode="manual", tags="manual")
+        self.store.upsert_site(
+            "e2e-failed",
+            url="https://failed.example.com",
+            provider="newapi",
+        )
+        self.store.update_site_config("e2e-failed", checkin_mode="auto", tags="api")
         self.store.materialize_day(day)
+        self.store.set_task_result(day, "e2e-failed", "failed", reason="captcha timeout")
         run_id = self.store.create_run(day, "e2e")
         self.store.add_run_item(
             run_id,
@@ -111,14 +124,19 @@ class WebE2ECspTests(unittest.TestCase):
             os.environ["DAILY_CHECKIN_DISPATCH_MODE"] = self._orig_dispatch
 
     def test_real_browser_unlocks_and_walks_views_with_zero_csp_errors(self):
+        is_ci = str(os.environ.get("CI") or "").strip().lower() in ("1", "true", "yes")
         try:
             from playwright.sync_api import sync_playwright
         except ImportError:
+            if is_ci:
+                self.fail("playwright not installed under CI=true")
             self.skipTest("playwright not installed")
 
         with sync_playwright() as p:
             browser = _launch_browser(p)
             if browser is None:
+                if is_ci:
+                    self.fail("No Chromium/Edge/Chrome browser binary available under CI=true")
                 self.skipTest("No Chromium/Edge/Chrome browser binary available locally")
 
             page = browser.new_page(viewport={"width": 1440, "height": 900})
@@ -165,7 +183,7 @@ class WebE2ECspTests(unittest.TestCase):
                 page.get_by_role("button", name="Dismiss").first.click()
 
                 # Walk views & verify drawers cleanly against REAL Python backend
-                for nav_id in ("tasks", "history", "queue", "health", "site-manage", "credentials", "batch-config"):
+                for nav_id in ("tasks", "history", "manual", "queue", "health", "site-manage", "credentials", "batch-config"):
                     page.locator(f'[data-nav-id="{nav_id}"]').first.click()
                     page.wait_for_timeout(120)
                     if nav_id == "tasks":
@@ -180,6 +198,12 @@ class WebE2ECspTests(unittest.TestCase):
                         page.get_by_role("button", name="查看证据").first.click()
                         page.get_by_text("账号身份识别").wait_for(timeout=5000)
                         page.keyboard.press("Escape")
+                    elif nav_id == "manual":
+                        page.get_by_text("e2e-manual").first.wait_for(timeout=5000)
+                        page.get_by_role("button", name="标记完成").first.click()
+                        page.get_by_text("已打卡").first.wait_for(timeout=5000)
+                    elif nav_id == "health":
+                        page.get_by_text("e2e-failed").first.wait_for(timeout=5000)
 
                 page.keyboard.press("Control+k")
                 page.get_by_placeholder("搜索站点名称、视图或快捷命令...").wait_for(timeout=5000)

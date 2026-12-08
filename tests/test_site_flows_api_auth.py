@@ -1604,6 +1604,55 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("azurekiln_win"), "win")
 
+    def test_chatflowsai_win_inherits_chatflowsai_catalog_entry(self):
+        """chatflowsai_win(台式机账号)经 inherit: chatflowsai 克隆 sub2api iframe
+        通道(kind/iframe_url_hint/iframe_btn_id/选择器),同 mengmaai_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "chatflowsai"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "chatflowsai_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 chatflowsai 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 chatflowsai_win 条目(inherit: chatflowsai)")
+        self.assertEqual(win.kind, "sub2api")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertEqual(win.iframe_url_hint, base.iframe_url_hint)
+        self.assertEqual(win.iframe_btn_id, base.iframe_btn_id)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("chatflowsai_win"), "win")
+
+    def test_gogo_win_inherits_gogo_catalog_entry(self):
+        """gogo_win(台式机账号)经 inherit: gogo 克隆 browser 通道,同 chatflowsai_win 先例。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "gogo"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "gogo_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 gogo 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 gogo_win 条目(inherit: gogo)")
+        self.assertEqual(win.kind, "browser")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("gogo_win"), "win")
+
+    def test_yaml_registers_gogo_entry(self):
+        """gogo(轻享AI,Sub2API 系 /api/v1 端点族)纯 UI 通道:API 要 Bearer,
+        禁用 signin_api;补签按钮分离,already 断言不含宽词「签到」。"""
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "gogo"), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["url"], "https://gogo.aiqingxiang.xyz/check-in")
+        self.assertEqual(entry["kind"], "browser")
+        self.assertNotIn("signin_api", entry)
+        self.assertTrue(entry["prefer_catalog_url"])
+        self.assertEqual(entry["signs"], ['button:has-text("立即签到")'])
+        self.assertIn('button:has-text("今日已签到")', entry["already"])
+        # 已签 disabled 按钮是 ALREADY 主判据;已获文案兜底
+        self.assertIn("text=今日已获得", entry["already"])
+
     def test_abnt_checkin_already_authed_skips_sso(self):
         """已登录态下(9222 共享 profile)直接访问 /profile 签到,不调用 try_linuxdo_sso。"""
         import asyncio

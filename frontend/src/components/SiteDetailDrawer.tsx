@@ -46,6 +46,10 @@ export const SiteDetailDrawer: React.FC = () => {
     siteDrawer,
     closeSiteDrawer,
     openEvidenceDrawer,
+    evidenceDrawer,
+    commandOpen,
+    confirmOpen,
+    isSessionLocked,
     refreshState,
     pushToast,
     showConfirm,
@@ -87,21 +91,25 @@ export const SiteDetailDrawer: React.FC = () => {
   const [urlVal, setUrlVal] = useState("");
   const [providerVal, setProviderVal] = useState("");
   const [enabledVal, setEnabledVal] = useState(true);
-  const [savingConfig, setSavingConfig] = useState(false);
+  const [savingConfigSite, setSavingConfigSite] = useState<string | null>(null);
 
   // Credential bind state
   const [credKind, setCredKind] = useState("token");
   const [credAccount, setCredAccount] = useState("");
   const [credSecret, setCredSecret] = useState("");
   const [credLabel, setCredLabel] = useState("");
-  const [savingCred, setSavingCred] = useState(false);
+  const [savingCredSite, setSavingCredSite] = useState<string | null>(null);
 
   // Balance form & ledger state
   const [balAmount, setBalAmount] = useState("");
   const [balCurrency, setBalCurrency] = useState("USD");
   const [balRawText, setBalRawText] = useState("");
   const [balDay, setBalDay] = useState("");
-  const [savingBalance, setSavingBalance] = useState(false);
+  const [savingBalanceSite, setSavingBalanceSite] = useState<string | null>(null);
+
+  const savingConfig = Boolean(task && savingConfigSite === task.name);
+  const savingCred = Boolean(task && savingCredSite === task.name);
+  const savingBalance = Boolean(task && savingBalanceSite === task.name);
   const [balHistory, setBalHistory] = useState<BalanceHistoryRow[]>([]);
   const [balLoading, setBalLoading] = useState(false);
   const [balError, setBalError] = useState("");
@@ -239,6 +247,7 @@ export const SiteDetailDrawer: React.FC = () => {
   const handleSaveConfig = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!task) return;
+    const siteName = task.name;
 
     const cleanUrl = urlVal.trim();
     if (cleanUrl && !isSafeHttpUrl(cleanUrl)) {
@@ -250,7 +259,7 @@ export const SiteDetailDrawer: React.FC = () => {
     if (wasEnabled && !enabledVal) {
       const confirmed = await showConfirm({
         title: "停用站点确认",
-        description: `停用后「${task.name}」将从今日看板与每日自动签到中隐藏，确定停用？`,
+        description: `停用后「${siteName}」将从今日看板与每日自动签到中隐藏，确定停用？`,
         confirmText: "确认停用",
         cancelText: "取消",
         tone: "warning",
@@ -258,11 +267,11 @@ export const SiteDetailDrawer: React.FC = () => {
       if (!confirmed) return;
     }
 
-    setSavingConfig(true);
+    setSavingConfigSite(siteName);
     try {
       const cleanTags = normalizeTagsForMode(tagsList, checkinMode);
       const res = await updateSite({
-        name: task.name,
+        name: siteName,
         url: cleanUrl,
         provider: providerVal.trim() || undefined,
         checkin_mode: checkinMode,
@@ -278,9 +287,10 @@ export const SiteDetailDrawer: React.FC = () => {
           res.job_id,
           () => refreshState(true, true),
           20000,
+          { shouldStop: () => isSessionLocked() },
         );
         if (settled?.status === "done") {
-          pushToast(`站点「${task.name}」配置已在节点生效`, "success");
+          pushToast(`站点「${siteName}」配置已在节点生效`, "success");
         } else if (settled) {
           pushToast(
             `节点更新失败（作业 #${res.job_id}）：${settled.message || settled.status}`,
@@ -291,12 +301,12 @@ export const SiteDetailDrawer: React.FC = () => {
         }
       } else {
         pushToast(
-          `站点「${task.name}」配置已更新为 ${checkinMode === "manual" ? "手动签到" : "自动签到"}`,
+          `站点「${siteName}」配置已更新为 ${checkinMode === "manual" ? "手动签到" : "自动签到"}`,
           "success",
         );
       }
       await refreshState(true, true);
-      if (!enabledVal) {
+      if (!enabledVal && activeSiteRef.current === siteName) {
         closeSiteDrawer();
       }
     } catch (err) {
@@ -305,7 +315,7 @@ export const SiteDetailDrawer: React.FC = () => {
         "error",
       );
     } finally {
-      setSavingConfig(false);
+      setSavingConfigSite((curr) => (curr === siteName ? null : curr));
     }
   };
 
@@ -313,7 +323,7 @@ export const SiteDetailDrawer: React.FC = () => {
     e.preventDefault();
     if (!task) return;
     const siteName = task.name;
-    setSavingCred(true);
+    setSavingCredSite(siteName);
     try {
       const payload = buildCredentialPayload({
         site: siteName,
@@ -323,9 +333,11 @@ export const SiteDetailDrawer: React.FC = () => {
         label: credLabel,
       });
       const res = await bindCredential(payload);
-      setCredAccount("");
-      setCredSecret("");
-      setCredLabel("");
+      if (activeSiteRef.current === siteName) {
+        setCredAccount("");
+        setCredSecret("");
+        setCredLabel("");
+      }
       await refreshState(true, true);
       if (res.queued && res.mode === "remote") {
         pushToast(
@@ -336,6 +348,7 @@ export const SiteDetailDrawer: React.FC = () => {
           res.job_id,
           () => refreshState(true, true),
           20000,
+          { shouldStop: () => isSessionLocked() },
         );
         if (settled?.status === "done") {
           pushToast("凭据已保存到节点 Keychain", "success");
@@ -353,7 +366,7 @@ export const SiteDetailDrawer: React.FC = () => {
     } catch (err) {
       pushToast(err instanceof Error ? err.message : "保存凭据失败", "error");
     } finally {
-      setSavingCred(false);
+      setSavingCredSite((curr) => (curr === siteName ? null : curr));
     }
   };
 
@@ -361,7 +374,7 @@ export const SiteDetailDrawer: React.FC = () => {
     e.preventDefault();
     if (!task) return;
     const siteName = task.name;
-    setSavingBalance(true);
+    setSavingBalanceSite(siteName);
     try {
       const res = await saveSiteBalance({
         name: siteName,
@@ -379,6 +392,7 @@ export const SiteDetailDrawer: React.FC = () => {
           res.job_id,
           () => refreshState(true, true),
           20000,
+          { shouldStop: () => isSessionLocked() },
         );
         if (settled?.status === "done") {
           pushToast(`站点「${siteName}」资产已在节点更新`, "success");
@@ -398,9 +412,13 @@ export const SiteDetailDrawer: React.FC = () => {
       }
       await refreshState(true, true);
       if (activeSiteRef.current === siteName) {
-        const refreshedHist = await fetchBalanceHistory(siteName);
-        if (activeSiteRef.current === siteName) {
-          setBalHistory(refreshedHist?.history || []);
+        try {
+          const refreshedHist = await fetchBalanceHistory(siteName);
+          if (activeSiteRef.current === siteName) {
+            setBalHistory(refreshedHist?.history || []);
+          }
+        } catch {
+          // Non-fatal: balance write succeeded; avoid overriding success toast
         }
       }
     } catch (err) {
@@ -409,7 +427,7 @@ export const SiteDetailDrawer: React.FC = () => {
         "error",
       );
     } finally {
-      setSavingBalance(false);
+      setSavingBalanceSite((curr) => (curr === siteName ? null : curr));
     }
   };
 
@@ -418,6 +436,7 @@ export const SiteDetailDrawer: React.FC = () => {
   return (
     <SideDrawer
       isOpen={Boolean(siteDrawer && task)}
+      escapeEnabled={!confirmOpen && !commandOpen && !evidenceDrawer}
       onClose={closeSiteDrawer}
       title={task?.name || "站点详情"}
       description={safeUrl || categorizeSite(task || { name: "" })}
@@ -996,8 +1015,13 @@ export const SiteDetailDrawer: React.FC = () => {
                           </span>
                         </div>
                         <div className="mt-1 truncate text-[11px] text-zinc-500">
-                          {entry.item.reason || "签到完成"} ·{" "}
-                          {entry.item.latency_ms ?? entry.item.duration_ms ?? 0}{" "}
+                          {entry.item.reason ||
+                            (ok
+                              ? "签到完成"
+                              : entry.item.status === "PENDING"
+                                ? "待执行"
+                                : `状态: ${entry.item.status}`)}{" "}
+                          · {entry.item.latency_ms ?? entry.item.duration_ms ?? 0}{" "}
                           ms
                         </div>
                       </div>

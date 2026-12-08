@@ -316,37 +316,60 @@ def _compute_expected_state(
         if best_h is not None:
             winning_health[name] = best_h
 
-    # 4. Merge daily_tasks per (site_name, day) for surviving sites
+    # 4. Merge daily_tasks per (site_name, day), preferring winning owner dump
     merged_tasks: dict[tuple[str, str], dict[str, Any]] = {}
     for d in dumps:
+        src_node = str(d["node"])
         for t in d["tasks"]:
             s_name = str(t["site_name"])
-            if s_name not in winning_sites:
+            winner = winning_sites.get(s_name)
+            if winner is None:
                 continue
+            owner_node = str(winner["_source_node"])
+            cand = dict(t)
+            cand["_is_owner"] = src_node == owner_node
             key = (s_name, str(t["day"]))
             prev = merged_tasks.get(key)
             if prev is None:
-                merged_tasks[key] = dict(t)
+                merged_tasks[key] = cand
+                continue
+            if cand["_is_owner"] and not prev["_is_owner"]:
+                merged_tasks[key] = cand
+                continue
+            if not cand["_is_owner"] and prev["_is_owner"]:
                 continue
             prev_ts = str(prev.get("updated_at") or "")
-            new_ts = str(t.get("updated_at") or "")
+            new_ts = str(cand.get("updated_at") or "")
             if new_ts > prev_ts:
-                merged_tasks[key] = dict(t)
+                merged_tasks[key] = cand
             elif new_ts == prev_ts:
-                if _TASK_STATUS_RANK.get(str(t.get("status")), 0) > _TASK_STATUS_RANK.get(str(prev.get("status")), 0):
-                    merged_tasks[key] = dict(t)
+                if _TASK_STATUS_RANK.get(str(cand.get("status")), 0) > _TASK_STATUS_RANK.get(str(prev.get("status")), 0):
+                    merged_tasks[key] = cand
 
-    # 5. Merge account_balances per (site_name, day)
+    # 5. Merge account_balances per (site_name, day), preferring winning owner dump
     merged_balances: dict[tuple[str, str], dict[str, Any]] = {}
     for d in dumps:
+        src_node = str(d["node"])
         for b in d["balances"]:
             s_name = str(b["site_name"])
-            if s_name not in winning_sites:
+            winner = winning_sites.get(s_name)
+            if winner is None:
                 continue
+            owner_node = str(winner["_source_node"])
+            cand_b = dict(b)
+            cand_b["_is_owner"] = src_node == owner_node
             key = (s_name, str(b["day"]))
             prev = merged_balances.get(key)
-            if prev is None or str(b.get("created_at") or "") > str(prev.get("created_at") or ""):
-                merged_balances[key] = dict(b)
+            if prev is None:
+                merged_balances[key] = cand_b
+                continue
+            if cand_b["_is_owner"] and not prev["_is_owner"]:
+                merged_balances[key] = cand_b
+                continue
+            if not cand_b["_is_owner"] and prev["_is_owner"]:
+                continue
+            if str(cand_b.get("created_at") or "") > str(prev.get("created_at") or ""):
+                merged_balances[key] = cand_b
 
     # 6. Merge credentials for surviving sites (prefer winning owner node)
     merged_creds: dict[str, dict[str, Any]] = {}
@@ -373,10 +396,16 @@ def _compute_expected_state(
 
     # 8. Deduplicate runs & ai_inspections across dumps
     runs: list[dict[str, Any]] = []
-    seen_run_keys: set[tuple[str, str, str, str]] = set()
+    seen_run_keys: set[tuple[str, str, str, str, str]] = set()
     for d in dumps:
         for r in d["runs"]:
-            rk = (str(r["day"]), str(r["source"]), str(r["started_at"]), str(r.get("reason") or ""))
+            rk = (
+                str(r["day"]),
+                str(r["source"]),
+                str(r["started_at"]),
+                str(r.get("reason") or ""),
+                str(r.get("cdp_json") or "{}"),
+            )
             if rk in seen_run_keys:
                 continue
             seen_run_keys.add(rk)
@@ -648,13 +677,19 @@ def merge_sources_to_single_db(
                 (k, str(cfg.get("value") or ""), str(cfg.get("updated_at") or store.now())),
             )
 
-        # 8. runs + run_items (idempotent dedup by natural key)
+        # 8. runs + run_items (idempotent dedup by natural key incl. cdp_json)
         existing_runs = {
-            (str(r["day"]), str(r["source"]), str(r["started_at"]), str(r["reason"] or ""))
-            for r in db.execute("SELECT day, source, started_at, reason FROM runs").fetchall()
+            (str(r["day"]), str(r["source"]), str(r["started_at"]), str(r["reason"] or ""), str(r["cdp_json"] or "{}"))
+            for r in db.execute("SELECT day, source, started_at, reason, cdp_json FROM runs").fetchall()
         }
         for r in expected["runs"]:
-            rk = (str(r["day"]), str(r["source"]), str(r["started_at"]), str(r.get("reason") or ""))
+            rk = (
+                str(r["day"]),
+                str(r["source"]),
+                str(r["started_at"]),
+                str(r.get("reason") or ""),
+                str(r.get("cdp_json") or "{}"),
+            )
             if rk in existing_runs:
                 continue
             cur = db.execute(
@@ -786,6 +821,12 @@ def verify_parity(
             str(r["key"]): str(r["value"])
             for r in conn.execute("SELECT key, value FROM system_config").fetchall()
         }
+        actual_health = {
+            str(r["name"]): str(r["status"] or "active")
+            for r in conn.execute(
+                "SELECT s.name, sh.status FROM site_health sh JOIN sites s ON s.id=sh.site_id"
+            ).fetchall()
+        }
         task_sql = (
             "SELECT s.name, dt.day, dt.status FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id"
             + (" WHERE dt.day=?" if day else "")
@@ -818,6 +859,27 @@ def verify_parity(
                     "key": name,
                     "expected": exp_s.get("enabled"),
                     "actual": act["enabled"],
+                }
+            )
+        if exp_s.get("last_balance") is not None and act["last_balance"] != exp_s.get("last_balance"):
+            mismatches.append(
+                {
+                    "kind": "site_last_balance",
+                    "key": name,
+                    "expected": exp_s.get("last_balance"),
+                    "actual": act["last_balance"],
+                }
+            )
+
+    for name, exp_h in expected["health"].items():
+        act_h = actual_health.get(name)
+        if act_h != str(exp_h.get("status") or "active"):
+            mismatches.append(
+                {
+                    "kind": "site_health_status",
+                    "key": name,
+                    "expected": exp_h.get("status"),
+                    "actual": act_h,
                 }
             )
 

@@ -179,4 +179,55 @@ describe("api client", () => {
     const missing = await trackDispatchJob(undefined, async () => null, 100);
     expect(missing).toBeNull();
   });
+
+  it("ignores stale 401 after unlock, preserves retried 403 csrf business errors, and honors shouldStop", async () => {
+    const onAuthLocked = vi.fn();
+    registerAuthHandlers({
+      onAuthLocked,
+      onRefreshCsrf: async () => "fresh-csrf",
+    });
+
+    let resolveStaleReq!: (res: Response) => void;
+    const fetchMock = vi
+      .fn()
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            resolveStaleReq = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "csrf" }), { status: 403 }),
+      )
+      .mockResolvedValueOnce(
+        new Response(JSON.stringify({ error: "upstream_boom" }), { status: 500 }),
+      );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const staleReq = apiRequest("/api/state", { method: "GET" });
+    setStoredPassword("unlocked-new-pass");
+    resolveStaleReq(
+      new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 }),
+    );
+    await expect(staleReq).rejects.toThrow(ApiError);
+    expect(onAuthLocked).not.toHaveBeenCalled();
+
+    // Retried POST fails with 500 from upstream; must rethrow "upstream_boom" (not "HTTP 403")
+    await expect(
+      apiRequest("/api/sites/update", { method: "POST", body: { name: "x" } }),
+    ).rejects.toThrow("upstream_boom");
+
+    let polls = 0;
+    const stopped = await trackDispatchJob(
+      88,
+      async () => {
+        polls += 1;
+        return null;
+      },
+      5000,
+      { shouldStop: () => true },
+    );
+    expect(stopped).toBeNull();
+    expect(polls).toBe(0);
+  });
 });

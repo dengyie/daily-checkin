@@ -1061,15 +1061,6 @@ async def checkin_on_page(
 CONCURRENCY_SAFE_KINDS = frozenset({
     "browser",
     "newapi_profile",
-    "agentrouter",
-    "tabitoken",
-    "justwoker",
-    "gorouter",
-    "mzlone",
-    "ultrarouter",
-    "abnt",
-    "relayfor",
-    "darkforger",
     "ilovecat",
     "jianzhile",
     "nailao",
@@ -1077,7 +1068,6 @@ CONCURRENCY_SAFE_KINDS = frozenset({
     "howtofix",
     "liuguang",
     "91token",
-    "xiebanle",
     "mengmaai",
 })
 
@@ -1699,6 +1689,31 @@ async def run(argv: list[str] | None = None) -> int:
         print(f"CDP startup failed ({CDP_HTTP}): {e}")
         reason = f"cdp_startup:{e}"[:120]
         store.finish_run(run_id, 2, reason)
+        if emit_outbox:
+            enqueue_best_effort(
+                store,
+                "run_recorded",
+                {
+                    "day": today_str,
+                    "source": source,
+                    "started_at": run_started_iso,
+                    "finished_at": store.now(),
+                    "exit_code": 2,
+                    "reason": reason,
+                    "cdp": endpoint,
+                    "items": [],
+                },
+            )
+            if sync_mode() in ("events", "dual"):
+                cb = resolve_sync_callback_url()
+                tok = os.environ.get("DAILY_CHECKIN_DISPATCH_TOKEN", "").strip()
+                if cb and tok:
+                    try:
+                        await asyncio.to_thread(
+                            push_outbox_events, cb, tok, current_node_name(), EventOutbox(store)
+                        )
+                    except Exception:
+                        pass
         write_last_run_status(
             exit_code=2, cdp=endpoint, results=None,
             reason=reason,
@@ -1719,6 +1734,31 @@ async def run(argv: list[str] | None = None) -> int:
             print(f"CDP connect failed ({CDP_HTTP}): {e}")
             reason = f"cdp_connect:{e}"[:120]
             store.finish_run(run_id, 2, reason)
+            if emit_outbox:
+                enqueue_best_effort(
+                    store,
+                    "run_recorded",
+                    {
+                        "day": today_str,
+                        "source": source,
+                        "started_at": run_started_iso,
+                        "finished_at": store.now(),
+                        "exit_code": 2,
+                        "reason": reason,
+                        "cdp": endpoint,
+                        "items": [],
+                    },
+                )
+                if sync_mode() in ("events", "dual"):
+                    cb = resolve_sync_callback_url()
+                    tok = os.environ.get("DAILY_CHECKIN_DISPATCH_TOKEN", "").strip()
+                    if cb and tok:
+                        try:
+                            await asyncio.to_thread(
+                                push_outbox_events, cb, tok, current_node_name(), EventOutbox(store)
+                            )
+                        except Exception:
+                            pass
             write_last_run_status(
                 exit_code=2, cdp=endpoint, results=None,
                 reason=reason,
@@ -1734,8 +1774,9 @@ async def run(argv: list[str] | None = None) -> int:
             abort_stop = False
             tab_lock = asyncio.Lock()
             persist_lock = asyncio.Lock()
+            active_workers = 0
 
-            def _emit_site_outbox(name: str, db_status: str, db_reason: str, result: CheckinResult, *, only_if_not_done: bool = False) -> None:
+            def _emit_site_outbox(name: str, db_status: str, db_reason: str, result: CheckinResult, *, only_if_not_done: bool = False, emit_health: bool = True) -> None:
                 nonlocal outbox_enqueued
                 if not emit_outbox:
                     return
@@ -1751,7 +1792,7 @@ async def run(argv: list[str] | None = None) -> int:
                     },
                 ):
                     outbox_enqueued += 1
-                if enqueue_best_effort(
+                if emit_health and enqueue_best_effort(
                     store,
                     "site_health_updated",
                     {"site": name, "status": result.status, "reason": result.reason or ""},
@@ -1818,7 +1859,7 @@ async def run(argv: list[str] | None = None) -> int:
                 _abort_adapters(pending[start_index:], detail)
 
             async def _execute_one_site(adapter: SiteAdapter, *, is_parallel: bool = False) -> None:
-                nonlocal browser, hard_error, abort_stop, parallel_sites_count, serial_sites_count
+                nonlocal browser, hard_error, abort_stop, parallel_sites_count, serial_sites_count, active_workers
                 if abort_stop:
                     return
                 remaining = batch_deadline - time.monotonic()
@@ -1836,16 +1877,19 @@ async def run(argv: list[str] | None = None) -> int:
                 print(f"Running {name} [{adapter.kind}]...", flush=True)
                 tab_id = None
                 async with tab_lock:
-                    # Reconnect if Chrome/WS dropped mid-batch (never launch a new browser).
-                    try:
-                        browser, reconn = await ensure_connected(p, browser, endpoint)
-                        if reconn:
-                            print("  reconnected CDP mid-batch", flush=True)
-                    except Exception as e:
-                        print(f"  ! CDP reconnect failed: {e} — aborting remaining sites", flush=True)
-                        hard_error = (2, f"cdp_lost:{e}"[:120])
-                        abort_stop = True
-                        return
+                    active_workers += 1
+                    # Never restart shared Playwright driver while a sibling worker is active.
+                    if active_workers == 1:
+                        try:
+                            browser, reconn = await ensure_connected(p, browser, endpoint)
+                            if reconn:
+                                print("  reconnected CDP mid-batch", flush=True)
+                        except Exception as e:
+                            active_workers = max(0, active_workers - 1)
+                            print(f"  ! CDP reconnect failed: {e} — aborting remaining sites", flush=True)
+                            hard_error = (2, f"cdp_lost:{e}"[:120])
+                            abort_stop = True
+                            return
                     pre_page_ids = page_ids(browser)
                 result = fail_result("not_started", site=name, adapter=adapter.kind)
                 t0 = time.monotonic()
@@ -1917,7 +1961,7 @@ async def run(argv: list[str] | None = None) -> int:
                             )
                             try:
                                 store.set_task_result(today_str, name, "pending", only_if_not_done=True)
-                                _emit_site_outbox(name, "pending", result.reason or "", result, only_if_not_done=True)
+                                _emit_site_outbox(name, "pending", result.reason or "", result, only_if_not_done=True, emit_health=False)
                             except Exception as db_err:
                                 print(f"  ! set_task_result pending failed [{name}]: {db_err}", flush=True)
                             append_checkin_log(result, today_str)
@@ -2069,7 +2113,7 @@ async def run(argv: list[str] | None = None) -> int:
                                 only_if_not_done=True,
                             )
                             _emit_site_outbox(
-                                name, "failed", result.reason or "crash", result, only_if_not_done=True
+                                name, "failed", result.reason or "crash", result, only_if_not_done=True, emit_health=False
                             )
                         except Exception as db_err:
                             print(f"  ! set_task_result crash failed [{name}]: {db_err}", flush=True)
@@ -2079,6 +2123,8 @@ async def run(argv: list[str] | None = None) -> int:
                             print(f"  ! add_run_item failed (crash) [{name}]: {audit_err}", flush=True)
                         results.append(result)
                 finally:
+                    async with tab_lock:
+                        active_workers = max(0, active_workers - 1)
                     if tab_id:
                         try:
                             await close_extra_pages(
@@ -2234,6 +2280,28 @@ async def run(argv: list[str] | None = None) -> int:
                                 store.update_latest_ai_remediation_log(today_str, remediation_records)
                             except Exception as upd_err:
                                 print(f"  AI remediation log update skipped: {upd_err}", flush=True)
+                        if emit_outbox and hasattr(store, "get_latest_ai_inspection"):
+                            try:
+                                latest_ai = store.get_latest_ai_inspection(today_str)
+                                if latest_ai:
+                                    enqueue_best_effort(
+                                        store,
+                                        "ai_inspection_recorded",
+                                        {
+                                            "day": latest_ai.get("day", today_str),
+                                            "source": latest_ai.get("source", source),
+                                            "model": latest_ai.get("model", ""),
+                                            "prompt_tokens": latest_ai.get("prompt_tokens", 0),
+                                            "completion_tokens": latest_ai.get("completion_tokens", 0),
+                                            "latency_ms": latest_ai.get("latency_ms", 0),
+                                            "status": latest_ai.get("status", "ok"),
+                                            "summary": latest_ai.get("summary", ""),
+                                            "structured_json": latest_ai.get("structured_json", "{}"),
+                                            "remediation_log": latest_ai.get("remediation_log", "[]"),
+                                        },
+                                    )
+                            except Exception:
+                                pass
         except Exception as ai_exc:
             print(f"  AI inspector hook skipped: {ai_exc}", flush=True)
 

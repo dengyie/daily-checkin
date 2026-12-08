@@ -310,3 +310,80 @@ def test_runner_cli_dry_run_smoke(tmp_path: Path) -> None:
     )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "Dry run" in proc.stdout or "Pending" in proc.stdout or "No pending" in proc.stdout
+
+
+def test_migrate_v2_single_db_prefers_owner_node_and_preserves_same_second_runs(tmp_path: Path) -> None:
+    mig_path = ROOT / "scripts" / "migrate-v2-single-db.py"
+    spec = importlib.util.spec_from_file_location("migrate_v2_single_db", mig_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    mac_db = tmp_path / "mac.db"
+    win_db = tmp_path / "win.db"
+    dispatch_db = tmp_path / "dispatch.db"
+    target_db = tmp_path / "panel_target.db"
+    day = "2026-12-08"
+
+    mac = SystemStore(mac_db)
+    win = SystemStore(win_db)
+    disp = DispatchStore(dispatch_db)
+    disp.add_node("mac", "http://127.0.0.1:18766")
+    disp.add_node("win", "http://127.0.0.1:18767")
+    disp.set_site_node("site_mac", "mac")
+    disp.set_site_node("site_win", "win")
+
+    # Owner mac has done/$30 for site_mac; non-owner win has stale pending/$1 with newer timestamp
+    mac.upsert_task(day, "site_mac", "https://mac.example.com", status="done", node="mac")
+    mac.update_site_balance_manual("site_mac", amount=30.0, raw_text="$30.00", currency="USD", day=day, source="manual")
+    mac.record_site_health("site_mac", "OK", "")
+
+    win.upsert_task(day, "site_mac", "https://mac.example.com", status="pending", node="win")
+    win.update_site_balance_manual("site_mac", amount=1.0, raw_text="$1.00", currency="USD", day=day, source="manual")
+    with win.connect() as db:
+        db.execute(
+            "UPDATE daily_tasks SET updated_at='2099-01-01T00:00:00' WHERE day=? AND obsidian_name='site_mac'",
+            (day,),
+        )
+        db.execute(
+            "UPDATE account_balances SET created_at='2099-01-01T00:00:00'",
+        )
+
+    win.upsert_task(day, "site_win", "https://win.example.com", status="done", node="win")
+    win.update_site_balance_manual("site_win", amount=15.0, raw_text="$15.00", currency="USD", day=day, source="manual")
+
+    # Same-second runs with distinct cdp_json must BOTH survive dedup
+    with mac.connect() as db:
+        db.execute(
+            "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,?,?,?)",
+            (day, "cron", f"{day}T08:00:00", f"{day}T08:01:00", 0, "ok", '{"port":9222}'),
+        )
+        db.execute(
+            "INSERT INTO runs(day,source,started_at,finished_at,exit_code,reason,cdp_json) VALUES(?,?,?,?,?,?,?)",
+            (day, "cron", f"{day}T08:00:00", f"{day}T08:01:00", 0, "ok", '{"port":9223}'),
+        )
+
+    sources = [("mac", mac_db), ("win", win_db)]
+    merge_res = mod.merge_sources_to_single_db(
+        sources, target_db, dispatch_db=dispatch_db, dry_run=False, backup=False
+    )
+    assert merge_res["ok"] is True
+
+    merged = SystemStore(target_db)
+    tasks_by_name = {t["name"]: t for t in merged.tasks(day)}
+    assert tasks_by_name["site_mac"]["status"] == "done"
+    with merged.connect() as db:
+        site_bal = db.execute("SELECT last_balance FROM sites WHERE name='site_mac'").fetchone()["last_balance"]
+        run_cnt = db.execute("SELECT COUNT(*) FROM runs WHERE started_at=?", (f"{day}T08:00:00",)).fetchone()[0]
+    assert site_bal == pytest.approx(30.0)
+    assert run_cnt == 2
+
+    parity_ok = mod.verify_parity(sources, target_db, dispatch_db=dispatch_db, day=day)
+    assert parity_ok["ok"] is True, parity_ok["mismatches"]
+
+    # Corrupting last_balance must fail verify_parity cleanly
+    with merged.connect() as db:
+        db.execute("UPDATE sites SET last_balance=999 WHERE name='site_mac'")
+    parity_bad = mod.verify_parity(sources, target_db, dispatch_db=dispatch_db, day=day)
+    assert parity_bad["ok"] is False
+    assert any(m["kind"] == "site_last_balance" for m in parity_bad["mismatches"])

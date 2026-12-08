@@ -1840,11 +1840,14 @@ sites:
   # 双账号后缀命名先例(hiyo-2/apikey.casa-2)保留:独立条目与主条目同构,
   # dispatch site_nodes 指派 win,Mac DB 不登记任务行避免双跑,不投影 Obsidian。
 
-  # birdman(birdman.ipv64.de / 社会你鸟人)—— 2026-11-27 接入。标准 New API v1.0.0-rc.51
-  # (checkin_enabled=true, linuxdo_oauth=true, turnstile_check=false, quota_per_unit=500000),
-  # 签到入口 /profile,通用 newapi_profile 通道 + LinuxDO SSO 兜底(9222 会话复用)。
+  # birdman(birdman.us.ci / 社会你鸟人)—— 2026-11-27 接入,2026-12-07 迁移
+  # birdman.ipv64.de → birdman.us.ci(用户指正换址)。同站迁移:/api/status 实证
+  # 同 system_name/version rc.51/checkin_enabled=true/linuxdo_oauth=true,签到
+  # 入口仍 /profile「立即签到」,通用 newapi_profile 通道 + LinuxDO SSO 兜底。
+  # 迁移首日 9222 共享 profile 对新域无会话,runner SSO 兜底自动重授权(connect
+  # 侧 redirect_uri 已配新域,手工 authorize 实证全链通)。
   - name: 'birdman'
-    url: https://birdman.ipv64.de/profile
+    url: https://birdman.us.ci/profile
     kind: newapi_profile
     prefer_catalog_url: true
 
@@ -2160,3 +2163,35 @@ sites:
   # data/tasks 每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
   - name: 'mengmaai_win'
     inherit: mengmaai
+  # gogo(轻享AI / gogo.aiqingxiang.xyz)—— 2026-12-08 接入,mac 节点。仿 New API
+  # 前端但**非 New API 后端**:/api/status 与 /api/user/checkin 均 404,实际 API 为
+  # /api/v1 端点族(auth/me、check-in/calendar、check-in/history),Sub2API 系判据
+  # (同 mengmaai/apifuli)。API 要 Bearer → 禁走 signin_api,纯 UI 通道页面自取
+  # token。账号 dengyietech(9222 已登录,非 LinuxDO SSO 站,不登记账密)。
+  # /check-in 原生签到页:按钮「立即签到」→ 已签「今日已签到」(disabled) +
+  # 「今日已获得 US$X」;基础 US$5/天,连签每 +1 天奖励累加 5%。补签按钮分离,
+  # 不会被签到 selector 命中。取证即首签:+US$5(余额 $50→$55)。
+  - name: 'gogo'
+    url: https://gogo.aiqingxiang.xyz/check-in
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'button:has-text("今日已签到")'
+      - 'text=今日已签到'
+      - 'text=今日已获得'
+  # chatflowsai_win(ChatflowsAI 账号2: 台式机账号)—— 2026-12-08 接入。同
+  # mengmaai_win/azurekiln_win 先例:Windows 9222 浏览器自己的登录态跑同构
+  # sub2api iframe flow(签到轮次北京 12:00 重置);dispatch site_nodes 指 win,
+  # Mac staging DB 不登记防双跑;win 本地 data/tasks 每日投影行供调度 seed,
+  # 不新增 Mac Obsidian 每日任务行。选择器经 inherit 克隆,主条目改版自动跟随。
+  - name: 'chatflowsai_win'
+    inherit: chatflowsai
+  # gogo_win(轻享AI 账号2: 台式机账号)—— 2026-12-08 接入。同 chatflowsai_win/
+  # mengmaai_win 先例:Windows 9222 浏览器自己的登录态跑同构 browser 通道;
+  # dispatch site_nodes 指 win,Mac staging DB 不登记防双跑;win 本地 data/tasks
+  # 每日投影行供调度 seed(--only 手动跑后必须回写,否则次日起晨批漏跑),
+  # 不新增 Mac Obsidian 每日任务行。选择器经 inherit 克隆,主条目改版自动跟随。
+  - name: 'gogo_win'
+    inherit: gogo

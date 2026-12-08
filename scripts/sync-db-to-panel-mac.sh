@@ -38,15 +38,37 @@ if [[ -z "$DB" || ! -f "$DB" ]]; then
   exit 0
 fi
 
+# Interactive shells sometimes invoke sync-db-to-panel-mac.sh after exporting
+# DAILY_CHECKIN_DB without sourcing staging env.sh first; hydrate unset mode
+# flags so single_db / events guards still hold.
+ENV_FILE="${DAILY_CHECKIN_ENV_FILE:-$HOME/daily-checkin-staging/env.sh}"
+if [[ -z "${DAILY_CHECKIN_SYNC_MODE:-}" && -f "$ENV_FILE" ]]; then
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+fi
+
+SYNC_MODE_NORM="$(printf '%s' "${DAILY_CHECKIN_SYNC_MODE:-legacy_scp}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+PANEL_AUTH_NORM="$(printf '%s' "${DAILY_CHECKIN_PANEL_AUTHORITY:-replica}" | tr '[:upper:]' '[:lower:]' | tr -d '[:space:]')"
+
 # In v2 events mode, sync incrementally via HTTP outbox + delta pull and never
 # overwrite the single authoritative panel DB with scp.
-if [[ "${DAILY_CHECKIN_SYNC_MODE:-legacy_scp}" == "events" ]]; then
+if [[ "$SYNC_MODE_NORM" == "events" ]]; then
+  SCRIPT_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+  REPO_ROOT="${DAILY_CHECKIN_ROOT:-$SCRIPT_ROOT}"
+  cd "$REPO_ROOT" || exit 1
   SYNC_PY="${DAILY_CHECKIN_PYTHON:-python3}"
-  if [[ -n "${DAILY_CHECKIN_ROOT:-}" && -x "${DAILY_CHECKIN_ROOT}/.venv/bin/python" ]]; then
-    SYNC_PY="${DAILY_CHECKIN_ROOT}/.venv/bin/python"
+  if [[ -n "$REPO_ROOT" && -x "${REPO_ROOT}/.venv/bin/python" ]]; then
+    SYNC_PY="${REPO_ROOT}/.venv/bin/python"
   fi
   "$SYNC_PY" -m checkin_core.sync_protocol
   exit $?
+fi
+
+if [[ "$PANEL_AUTH_NORM" == "single_db" ]]; then
+  echo "sync-db-to-panel-mac: refusing legacy scp overwrite when DAILY_CHECKIN_PANEL_AUTHORITY=single_db" >&2
+  exit 2
 fi
 
 # Flush WAL into the main DB and build a consistent online backup snapshot so
@@ -56,8 +78,14 @@ LOCAL_SNAP="$(mktemp "${TMPDIR:-/tmp}/sync-panel-snap.XXXXXX")"
 trap 'rm -f "$LOCAL_SNAP"' EXIT
 
 PY_BIN="${DAILY_CHECKIN_PYTHON:-python3}"
-if command -v "$PY_BIN" >/dev/null 2>&1; then
-  SYNC_SRC="$DB" SYNC_DST="$LOCAL_SNAP" "$PY_BIN" -c '
+if [[ -n "${DAILY_CHECKIN_ROOT:-}" && -x "${DAILY_CHECKIN_ROOT}/.venv/bin/python" ]]; then
+  PY_BIN="${DAILY_CHECKIN_ROOT}/.venv/bin/python"
+fi
+if ! command -v "$PY_BIN" >/dev/null 2>&1; then
+  echo "sync-db-to-panel-mac: python binary missing ($PY_BIN), refusing raw WAL copy" >&2
+  exit 1
+fi
+if ! SYNC_SRC="$DB" SYNC_DST="$LOCAL_SNAP" "$PY_BIN" -c '
 import os, sqlite3
 src = sqlite3.connect(os.environ["SYNC_SRC"], timeout=10)
 dst = sqlite3.connect(os.environ["SYNC_DST"])
@@ -66,9 +94,9 @@ try:
 finally:
     dst.close()
     src.close()
-' 2>/dev/null || cp "$DB" "$LOCAL_SNAP"
-else
-  cp "$DB" "$LOCAL_SNAP"
+' 2>/dev/null; then
+  echo "sync-db-to-panel-mac: sqlite online backup failed, refusing raw WAL copy" >&2
+  exit 1
 fi
 
 scp -q -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no \

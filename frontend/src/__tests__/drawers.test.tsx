@@ -231,4 +231,33 @@ describe("SiteDetailDrawer & EvidenceDrawer contracts", () => {
     await screen.findByText("未记录具体失败原因");
     expect(screen.queryByText(/签到断言通过/)).toBeNull();
   });
+
+  it("respects Escape precedence (EvidenceDrawer before SiteDetailDrawer) and shows FAIL fallback in run history", async () => {
+    const user = userEvent.setup();
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(makeDrawerState()), { status: 200 })),
+    );
+
+    render(<App />);
+    await user.click(await screen.findByText("site-b"));
+    await user.click(await screen.findByRole("tab", { name: /运行历史/ }));
+
+    await screen.findByText(/状态: FAIL/);
+    await user.click(await screen.findByRole("button", { name: /证据/ }));
+    await screen.findByText(/执行证据详情|批次 #700 · site-b/);
+
+    // First Escape closes only EvidenceDrawer; SiteDetailDrawer stays open
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: /动作流水/ })).toBeNull();
+    });
+    expect(screen.getByRole("tab", { name: /运行历史/ })).toBeTruthy();
+
+    // Second Escape closes SiteDetailDrawer
+    await user.keyboard("{Escape}");
+    await waitFor(() => {
+      expect(screen.queryByRole("tab", { name: /运行历史/ })).toBeNull();
+    });
+  });
 });

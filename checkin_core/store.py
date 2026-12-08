@@ -210,12 +210,12 @@ class SystemStore:
         else:
             db = sqlite3.connect(self.path, timeout=10)
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=10000")
-        db.execute("PRAGMA foreign_keys=ON")
-        if immediate:
-            db.execute("BEGIN IMMEDIATE")
         committed = False
         try:
+            db.execute("PRAGMA busy_timeout=10000")
+            db.execute("PRAGMA foreign_keys=ON")
+            if immediate:
+                db.execute("BEGIN IMMEDIATE")
             yield db
             if immediate:
                 db.execute("COMMIT")
@@ -223,7 +223,7 @@ class SystemStore:
                 db.commit()
             committed = True
         finally:
-            if not committed:
+            if not committed and getattr(db, "in_transaction", False):
                 try:
                     if immediate:
                         db.execute("ROLLBACK")
@@ -538,29 +538,20 @@ class SystemStore:
     def import_obsidian_tasks(
         self, day: str, rows: Iterable[tuple[str, str, bool]], path: str,
         catalog_urls: dict[str, str] | None = None,
+        *, node: str = "",
     ) -> int:
         """Import new catalog rows without overriding authoritative system state.
 
         Single transaction for the whole batch (was N+1 connections: one per row
         for upsert_site + one for the task upsert). Authorization contract is
         unchanged — ON CONFLICT keeps current status/source, only refreshing
-        obsidian_path/obsidian_name. provider is preserved for existing sites
-        (a hardcoded legacy_browser would clobber wisart/newapi/arkengine
-        classifications set by other writers).
-
-        catalog_urls maps site names the runner's yaml catalog marks
-        prefer_catalog_url=True to their catalog URL. Daily task files are
-        seeded from the previous day's rows, so a note-row URL can stay stale
-        after a catalog re-adaptation; without this guard the import would
-        roll sites.url back to the dead URL every morning (apikey.casa
-        2026-11-13: /profile note row reverted a fresh /redeem upsert). For
-        those sites the catalog wins, mirroring resolve_site's navigation
-        precedence; other sites keep the note-URL-wins contract.
+        obsidian_path/obsidian_name without advancing updated_at on no-ops.
         """
         count = 0
         now = self.now()
         catalog_urls = catalog_urls or {}
-        with self.connect() as db:
+        clean_node = str(node or os.environ.get("DAILY_CHECKIN_NODE_NAME") or "").strip()
+        with self.connect(immediate=True) as db:
             tombstones = {row[0] for row in db.execute("SELECT name FROM deleted_sites").fetchall()}
             for name, url, done in rows:
                 if name in tombstones:
@@ -569,13 +560,14 @@ class SystemStore:
                 if name in catalog_urls:
                     url = catalog_urls[name]
                 db.execute(
-                    """INSERT INTO sites(name,url,provider,created_at,updated_at)
-                       VALUES(?,?,?,?,?)
+                    """INSERT INTO sites(name,url,provider,node,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?)
                        ON CONFLICT(name) DO UPDATE SET
-                         url=CASE WHEN excluded.url<>'' THEN excluded.url ELSE sites.url END,
+                         url=CASE WHEN excluded.url<>'' AND excluded.url<>sites.url THEN excluded.url ELSE sites.url END,
                          provider=sites.provider,
-                         updated_at=excluded.updated_at""",
-                    (name, url, "legacy_browser", now, now),
+                         node=CASE WHEN COALESCE(sites.node,'')='' AND excluded.node<>'' THEN excluded.node ELSE sites.node END,
+                         updated_at=CASE WHEN excluded.url<>'' AND excluded.url<>sites.url THEN excluded.updated_at ELSE sites.updated_at END""",
+                    (name, url, "legacy_browser", clean_node, now, now),
                 )
                 site_id = int(db.execute(
                     "SELECT id FROM sites WHERE name=?", (name,)
@@ -586,8 +578,9 @@ class SystemStore:
                        ) VALUES(?,?,?,?,?,?,?)
                        ON CONFLICT(day,site_id) DO UPDATE SET
                            obsidian_path=excluded.obsidian_path,
-                           obsidian_name=excluded.obsidian_name,
-                           updated_at=excluded.updated_at""",
+                           obsidian_name=excluded.obsidian_name
+                       WHERE daily_tasks.obsidian_path IS NOT excluded.obsidian_path
+                          OR daily_tasks.obsidian_name IS NOT excluded.obsidian_name""",
                     (
                         day, site_id, "done" if done else "pending", "obsidian",
                         path, name, now,
@@ -749,7 +742,7 @@ class SystemStore:
             if isinstance(remediation_log, str)
             else json.dumps(list(remediation_log), ensure_ascii=False)
         )
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             row = db.execute(
                 "SELECT id FROM ai_inspections WHERE day=? ORDER BY id DESC LIMIT 1",
                 (day,),
@@ -793,7 +786,7 @@ class SystemStore:
 
     def suppress_site(self, name: str, reason: str = "ai:suppressed") -> None:
         now = self.now()
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             site = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
             if not site:
                 return
@@ -817,7 +810,7 @@ class SystemStore:
     def add_run_item(self, run_id: int, result: Any) -> None:
         item = build_run_item_payload(result)
         name = item["site_name"]
-        with self.connect() as db:
+        with self.connect(immediate=True) as db:
             site = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
             db.execute(
                 """INSERT INTO run_items(run_id,site_id,site_name,status,stage,reason,provider,
@@ -1683,7 +1676,7 @@ class SystemStore:
     def _ensure_site_in_tx(
         self, db: sqlite3.Connection, name: str, now: str,
         *, url: str = "", provider: str = "legacy_browser", node: str = "",
-        checkin_mode: str = "", tags: str = "", enabled: int | None = None,
+        checkin_mode: str = "", tags: str | None = None, enabled: int | None = None,
         allow_tombstoned: bool = False,
     ) -> int | None:
         if not name:
@@ -1696,6 +1689,8 @@ class SystemStore:
         clean_node = str(node or "").strip()
         mode_val = str(checkin_mode or "").strip().lower()
         en_val = 1 if enabled is None else (1 if enabled else 0)
+        has_tags = tags is not None
+        tags_val = str(tags or "") if has_tags else ""
         db.execute(
             """INSERT INTO sites(name,url,provider,checkin_mode,tags,enabled,node,created_at,updated_at)
                VALUES(?,?,?,?,?,?,?,?,?)
@@ -1703,13 +1698,13 @@ class SystemStore:
                  url=CASE WHEN excluded.url<>'' THEN excluded.url ELSE sites.url END,
                  provider=CASE WHEN excluded.provider<>'' THEN excluded.provider ELSE sites.provider END,
                  checkin_mode=CASE WHEN ?<>'' THEN excluded.checkin_mode ELSE sites.checkin_mode END,
-                 tags=CASE WHEN ?<>'' THEN excluded.tags ELSE sites.tags END,
+                 tags=CASE WHEN ? THEN excluded.tags ELSE sites.tags END,
                  enabled=CASE WHEN ? THEN excluded.enabled ELSE sites.enabled END,
                  node=CASE WHEN excluded.node<>'' THEN excluded.node ELSE sites.node END,
                  updated_at=excluded.updated_at""",
             (
-                name, url, provider or "legacy_browser", mode_val or "auto", str(tags or ""),
-                en_val, clean_node, now, now, mode_val, str(tags or ""), 1 if enabled is not None else 0,
+                name, url, provider or "legacy_browser", mode_val or "auto", tags_val,
+                en_val, clean_node, now, now, mode_val, 1 if has_tags else 0, 1 if enabled is not None else 0,
             ),
         )
         row = db.execute("SELECT id FROM sites WHERE name=?", (name,)).fetchone()
@@ -1721,6 +1716,7 @@ class SystemStore:
         now = self.now()
         applied = 0
         skipped_duplicate = 0
+        skipped_unknown = 0
         acked: list[str] = []
 
         with self.connect(immediate=True) as db:
@@ -1731,6 +1727,7 @@ class SystemStore:
                 kind = str(ev.get("kind") or "").strip()
                 payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
                 ev_ts = str(ev.get("created_at") or payload.get("ts") or now).strip() or now
+                panel_ts = max(ev_ts, now)
                 if not event_id or not kind:
                     continue
 
@@ -1739,17 +1736,18 @@ class SystemStore:
                     acked.append(event_id)
                     continue
 
+                handled = True
                 if kind == "site_upserted":
                     site_name = str(payload.get("site") or payload.get("name") or "").strip()
                     site_id = self._ensure_site_in_tx(
                         db,
                         site_name,
-                        ev_ts,
+                        panel_ts,
                         url=str(payload.get("url") or ""),
                         provider=str(payload.get("provider") or "legacy_browser"),
                         node=str(payload.get("node") or clean_node),
                         checkin_mode=str(payload.get("checkin_mode") or ""),
-                        tags=str(payload.get("tags") or ""),
+                        tags=str(payload["tags"]) if "tags" in payload and payload["tags"] is not None else None,
                         enabled=payload.get("enabled"),
                         allow_tombstoned=bool(payload.get("force_clear_tombstone", False)),
                     )
@@ -1773,12 +1771,12 @@ class SystemStore:
                         site_id = self._ensure_site_in_tx(
                             db,
                             s_name,
-                            ev_ts,
+                            panel_ts,
                             url=str(item.get("url") or ""),
                             provider=str(item.get("provider") or "legacy_browser"),
                             node=str(item.get("node") or clean_node),
                             checkin_mode=str(item.get("checkin_mode") or ""),
-                            tags=str(item.get("tags") or ""),
+                            tags=str(item["tags"]) if "tags" in item and item["tags"] is not None else None,
                             enabled=item.get("enabled"),
                         )
                         if site_id is not None and day and item.get("enabled", 1):
@@ -1798,14 +1796,14 @@ class SystemStore:
                         site_id = self._ensure_site_in_tx(
                             db,
                             site_name,
-                            ev_ts,
+                            panel_ts,
                             url=str(payload.get("url") or ""),
                             provider=str(payload.get("provider") or "legacy_browser"),
                             node=str(payload.get("node") or clean_node),
                         )
                         if site_id is not None:
                             cur = db.execute(
-                                "SELECT status, updated_at FROM daily_tasks WHERE day=? AND site_id=?",
+                                "SELECT status, source, updated_at FROM daily_tasks WHERE day=? AND site_id=?",
                                 (day, site_id),
                             ).fetchone()
                             if cur is None:
@@ -1816,15 +1814,17 @@ class SystemStore:
                                 )
                             else:
                                 cur_status = str(cur["status"] or "")
+                                cur_source = str(cur["source"] or "")
                                 cur_ts = str(cur["updated_at"] or "")
+                                is_system_pending = cur_status == "pending" and cur_source == "system"
                                 if only_if_not_done and cur_status == "done":
                                     pass
-                                elif cur_ts and ev_ts and ev_ts < cur_ts:
+                                elif not is_system_pending and cur_ts and ev_ts and ev_ts < cur_ts:
                                     pass  # Never overwrite newer authoritative state
                                 else:
                                     db.execute(
                                         """UPDATE daily_tasks
-                                           SET status=?, last_reason=?, updated_at=?
+                                           SET status=?, source='sync', last_reason=?, updated_at=?
                                            WHERE day=? AND site_id=?""",
                                         (status, reason, ev_ts, day, site_id),
                                     )
@@ -1852,18 +1852,21 @@ class SystemStore:
                     source = str(bal.get("source") or "api").strip()
                     reward_text = str(bal.get("reward_text") or "").strip()
                     if site_name and day and (amount is not None or raw_text or reward_amount is not None or reward_text):
-                        site_id = self._ensure_site_in_tx(db, site_name, ev_ts, node=clean_node)
+                        site_id = self._ensure_site_in_tx(db, site_name, panel_ts, node=clean_node)
                         if site_id is not None:
-                            db.execute(
-                                """UPDATE sites SET
-                                     last_balance=CASE WHEN ? IS NOT NULL THEN ? ELSE last_balance END,
-                                     last_balance_text=CASE WHEN ?<>'' THEN ? ELSE last_balance_text END,
-                                     last_balance_currency=CASE WHEN ?<>'' THEN ? ELSE last_balance_currency END,
-                                     last_reward_text=CASE WHEN ?<>'' THEN ? ELSE last_reward_text END,
-                                     balance_updated_at=?
-                                   WHERE id=?""",
-                                (amount, amount, raw_text, raw_text, currency, currency, reward_text, reward_text, ev_ts, site_id),
-                            )
+                            cur_b = db.execute("SELECT COALESCE(balance_updated_at,'') FROM sites WHERE id=?", (site_id,)).fetchone()
+                            cur_bal_ts = str(cur_b[0] or "") if cur_b else ""
+                            if not (cur_bal_ts and ev_ts and ev_ts < cur_bal_ts):
+                                db.execute(
+                                    """UPDATE sites SET
+                                         last_balance=CASE WHEN ? IS NOT NULL THEN ? ELSE last_balance END,
+                                         last_balance_text=CASE WHEN ?<>'' THEN ? ELSE last_balance_text END,
+                                         last_balance_currency=CASE WHEN ?<>'' THEN ? ELSE last_balance_currency END,
+                                         last_reward_text=CASE WHEN ?<>'' THEN ? ELSE last_reward_text END,
+                                         balance_updated_at=?
+                                       WHERE id=?""",
+                                    (amount, amount, raw_text, raw_text, currency, currency, reward_text, reward_text, ev_ts, site_id),
+                                )
                             if reward_text:
                                 db.execute(
                                     "UPDATE daily_tasks SET last_reward_text=? WHERE day=? AND site_id=?",
@@ -1880,7 +1883,8 @@ class SystemStore:
                                      source=excluded.source,
                                      reward_amount=COALESCE(excluded.reward_amount, account_balances.reward_amount),
                                      reward_text=CASE WHEN excluded.reward_text<>'' THEN excluded.reward_text ELSE account_balances.reward_text END,
-                                     created_at=excluded.created_at""",
+                                     created_at=excluded.created_at
+                                   WHERE excluded.created_at >= account_balances.created_at""",
                                 (site_id, day, amount, raw_text, currency, source, reward_amount, reward_text, ev_ts),
                             )
 
@@ -1889,7 +1893,7 @@ class SystemStore:
                     status = str(payload.get("status") or "").strip()
                     reason = str(payload.get("reason") or "").strip()
                     if site_name:
-                        site_id = self._ensure_site_in_tx(db, site_name, ev_ts, node=clean_node)
+                        site_id = self._ensure_site_in_tx(db, site_name, panel_ts, node=clean_node)
                         if site_id is not None:
                             deterministic = {"dead_url", "blocked", "business_ineligible", "feature_unavailable"}
                             curr = db.execute("SELECT failures,last_reason FROM site_health WHERE site_id=?", (site_id,)).fetchone()
@@ -1907,8 +1911,38 @@ class SystemStore:
                                 """INSERT INTO site_health(site_id,status,failures,last_reason,updated_at) VALUES(?,?,?,?,?)
                                    ON CONFLICT(site_id) DO UPDATE SET
                                      status=excluded.status,failures=excluded.failures,last_reason=excluded.last_reason,updated_at=excluded.updated_at""",
-                                (site_id, next_status, failures, next_reason, ev_ts),
+                                (site_id, next_status, failures, next_reason, panel_ts),
                             )
+
+                elif kind == "credential_ref_upserted":
+                    site_name = str(payload.get("site") or payload.get("name") or "").strip()
+                    ref = str(payload.get("ref") or "").strip()
+                    cred_kind = str(payload.get("kind") or "token").strip().lower() or "token"
+                    label = str(payload.get("label") or "").strip()
+                    if site_name and ref:
+                        site_id = self._ensure_site_in_tx(db, site_name, panel_ts, node=clean_node)
+                        if site_id is not None:
+                            db.execute(
+                                """INSERT INTO credentials(ref, site_id, kind, label, updated_at)
+                                   VALUES(?,?,?,?,?)
+                                   ON CONFLICT(ref) DO UPDATE SET
+                                     site_id=excluded.site_id, kind=excluded.kind,
+                                     label=excluded.label, updated_at=excluded.updated_at""",
+                                (ref, site_id, cred_kind, label, panel_ts),
+                            )
+                            db.execute(
+                                "UPDATE sites SET credential_ref=?, updated_at=? WHERE id=?",
+                                (ref, panel_ts, site_id),
+                            )
+
+                elif kind == "credential_ref_deleted":
+                    ref = str(payload.get("ref") or "").strip()
+                    if ref:
+                        db.execute(
+                            "UPDATE sites SET credential_ref=NULL, updated_at=? WHERE credential_ref=?",
+                            (panel_ts, ref),
+                        )
+                        db.execute("DELETE FROM credentials WHERE ref=?", (ref,))
 
                 elif kind == "run_recorded":
                     day = str(payload.get("day") or "").strip()
@@ -1940,7 +1974,7 @@ class SystemStore:
                                     run_id, site_row[0] if site_row else None, s_name,
                                     str(it.get("status") or "FAIL"), str(it.get("stage") or ""),
                                     str(it.get("reason") or ""), str(it.get("provider") or ""),
-                                    int(it.get("latency_ms") or 0), ev_json, ev_ts,
+                                    int(it.get("latency_ms") or 0), ev_json, panel_ts,
                                 ),
                             )
 
@@ -1960,7 +1994,7 @@ class SystemStore:
                             """INSERT INTO deleted_sites(name, deleted_at, reason)
                                VALUES(?, ?, 'sync_delete')
                                ON CONFLICT(name) DO UPDATE SET deleted_at=excluded.deleted_at""",
-                            (site_name, ev_ts),
+                            (site_name, panel_ts),
                         )
 
                 elif kind == "day_materialized":
@@ -1969,7 +2003,7 @@ class SystemStore:
                         db.execute(
                             """INSERT OR IGNORE INTO daily_tasks(day,site_id,status,source,obsidian_name,updated_at)
                                SELECT ?,id,'pending','system',name,? FROM sites
-                               WHERE enabled=1 AND (node=? OR node='')""",
+                               WHERE enabled=1 AND node=?""",
                             (day, ev_ts, clean_node),
                         )
 
@@ -1984,9 +2018,16 @@ class SystemStore:
                             int(payload.get("completion_tokens") or 0), int(payload.get("latency_ms") or 0),
                             str(payload.get("status") or "ok"), str(payload.get("summary") or ""),
                             str(payload.get("structured_json") or "{}"),
-                            str(payload.get("remediation_log") or "[]"), ev_ts,
+                            str(payload.get("remediation_log") or "[]"), panel_ts,
                         ),
                     )
+                else:
+                    handled = False
+
+                if not handled:
+                    skipped_unknown += 1
+                    logger.warning("skipping unknown sync event kind=%s event_id=%s", kind, event_id)
+                    continue
 
                 db.execute(
                     "INSERT INTO sync_ingest_log(event_id, node, kind, applied_at) VALUES(?,?,?,?)",
@@ -1999,6 +2040,7 @@ class SystemStore:
             "ok": True,
             "applied": applied,
             "skipped_duplicate": skipped_duplicate,
+            "skipped_unknown": skipped_unknown,
             "acked_event_ids": acked,
         }
 
@@ -2009,17 +2051,20 @@ class SystemStore:
         day_str = str(day or "").strip() or datetime.now().strftime("%Y-%m-%d")
         server_time = self.now()
         with self.connect() as db:
+            node_filter = "node=?" if clean_node else "1=1"
+            node_params = (clean_node,) if clean_node else ()
+            task_node_filter = "s.node=?" if clean_node else "1=1"
             if since_ts:
                 site_rows = db.execute(
-                    """SELECT name, url, provider, enabled, checkin_mode, tags, COALESCE(node,'') node, updated_at
-                       FROM sites WHERE (node=? OR node='') AND updated_at >= ?""",
-                    (clean_node, since_ts),
+                    f"""SELECT name, url, provider, enabled, checkin_mode, tags, COALESCE(node,'') node, updated_at
+                        FROM sites WHERE {node_filter} AND updated_at >= ?""",
+                    (*node_params, since_ts),
                 ).fetchall()
                 task_rows = db.execute(
-                    """SELECT s.name, dt.day, dt.status, dt.source, dt.last_reason, dt.updated_at
-                       FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id
-                       WHERE dt.day=? AND (s.node=? OR s.node='') AND dt.updated_at >= ?""",
-                    (day_str, clean_node, since_ts),
+                    f"""SELECT s.name, dt.day, dt.status, dt.source, dt.last_reason, dt.updated_at
+                        FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id
+                        WHERE dt.day=? AND {task_node_filter} AND dt.updated_at >= ?""",
+                    (day_str, *node_params, since_ts),
                 ).fetchall()
                 del_rows = db.execute(
                     "SELECT name, deleted_at, reason FROM deleted_sites WHERE deleted_at >= ?",
@@ -2031,15 +2076,15 @@ class SystemStore:
                 ).fetchall()
             else:
                 site_rows = db.execute(
-                    """SELECT name, url, provider, enabled, checkin_mode, tags, COALESCE(node,'') node, updated_at
-                       FROM sites WHERE node=? OR node=''""",
-                    (clean_node,),
+                    f"""SELECT name, url, provider, enabled, checkin_mode, tags, COALESCE(node,'') node, updated_at
+                        FROM sites WHERE {node_filter}""",
+                    node_params,
                 ).fetchall()
                 task_rows = db.execute(
-                    """SELECT s.name, dt.day, dt.status, dt.source, dt.last_reason, dt.updated_at
-                       FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id
-                       WHERE dt.day=? AND (s.node=? OR s.node='')""",
-                    (day_str, clean_node),
+                    f"""SELECT s.name, dt.day, dt.status, dt.source, dt.last_reason, dt.updated_at
+                        FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id
+                        WHERE dt.day=? AND {task_node_filter}""",
+                    (day_str, *node_params),
                 ).fetchall()
                 del_rows = db.execute("SELECT name, deleted_at, reason FROM deleted_sites").fetchall()
                 cfg_rows = db.execute("SELECT key, value, updated_at FROM system_config").fetchall()
@@ -2087,16 +2132,24 @@ class SystemStore:
                 s_name = str(s_item.get("name") or "").strip()
                 if not s_name:
                     continue
+                s_upd = str(s_item.get("updated_at") or now)
+                tomb = db.execute("SELECT deleted_at FROM deleted_sites WHERE name=?", (s_name,)).fetchone()
+                allow_resurrect = bool(
+                    tomb is not None
+                    and int(s_item.get("enabled") if s_item.get("enabled") is not None else 1) == 1
+                    and s_upd > str(tomb[0] or "")
+                )
                 sid = self._ensure_site_in_tx(
                     db,
                     s_name,
-                    str(s_item.get("updated_at") or now),
+                    s_upd,
                     url=str(s_item.get("url") or ""),
                     provider=str(s_item.get("provider") or "legacy_browser"),
                     node=str(s_item.get("node") or ""),
                     checkin_mode=str(s_item.get("checkin_mode") or ""),
-                    tags=str(s_item.get("tags") or ""),
+                    tags=str(s_item["tags"]) if "tags" in s_item and s_item["tags"] is not None else None,
                     enabled=s_item.get("enabled"),
+                    allow_tombstoned=allow_resurrect,
                 )
                 if sid is not None:
                     counts["sites"] += 1
@@ -2136,7 +2189,8 @@ class SystemStore:
                 if k:
                     db.execute(
                         """INSERT INTO system_config(key,value,updated_at) VALUES(?,?,?)
-                           ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at""",
+                           ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at
+                           WHERE excluded.updated_at >= system_config.updated_at""",
                         (k, str(c_item.get("value") or ""), str(c_item.get("updated_at") or now)),
                     )
                     counts["configs"] += 1

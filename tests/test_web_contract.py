@@ -18,6 +18,22 @@ from checkin_core.store import SystemStore
 from checkin_core.web import CheckinWebApp
 
 
+def _send_json_req(conn: http.client.HTTPConnection, auth_token: str, method: str, path: str, body=None, csrf: str | None = None):
+    headers = {"Authorization": f"Bearer {auth_token}"}
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if csrf:
+        headers["X-CSRF-Token"] = csrf
+    conn.request(
+        method,
+        path,
+        json.dumps(body).encode() if body is not None else None,
+        headers,
+    )
+    resp = conn.getresponse()
+    return resp.status, json.loads(resp.read())
+
+
 class _MemCreds:
     def __init__(self):
         self.values = {}
@@ -45,6 +61,8 @@ class WebBackendFrontendContractTests(unittest.TestCase):
         self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
 
     def tearDown(self):
+        if getattr(self.app, "delivery", None) is not None:
+            self.app.delivery.stop()
         self.conn.close()
         self.server.shutdown()
         self.server.server_close()
@@ -101,19 +119,7 @@ class WebBackendFrontendContractTests(unittest.TestCase):
         store.finish_run(run_id, 0, "ok")
 
     def _req(self, method: str, path: str, body=None, csrf: str | None = None):
-        headers = {"Authorization": f"Bearer {self.app.auth_token}"}
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-        if csrf:
-            headers["X-CSRF-Token"] = csrf
-        self.conn.request(
-            method,
-            path,
-            json.dumps(body).encode() if body is not None else None,
-            headers,
-        )
-        resp = self.conn.getresponse()
-        return resp.status, json.loads(resp.read())
+        return _send_json_req(self.conn, self.app.auth_token, method, path, body=body, csrf=csrf)
 
     def test_state_and_evidence_schema_matches_frontend_types(self):
         status, state = self._req("GET", "/api/state")
@@ -166,6 +172,105 @@ class WebBackendFrontendContractTests(unittest.TestCase):
         self.assertEqual(st_bal, 200)
         self.assertEqual(len(bal_res["history"]), 1)
         self.assertEqual(bal_res["history"][0]["raw_text"], "$18.50")
+
+
+class WebRemoteSingleDbContractTests(unittest.TestCase):
+    def setUp(self):
+        self._env_backup = {
+            k: os.environ.get(k)
+            for k in (
+                "DAILY_CHECKIN_WEB_PASSWORD",
+                "DAILY_CHECKIN_DISPATCH_MODE",
+                "DAILY_CHECKIN_PANEL_AUTHORITY",
+                "DAILY_CHECKIN_DATA_DIR",
+                "DAILY_CHECKIN_DISPATCH_DB",
+            )
+        }
+        self.td = TemporaryDirectory()
+        self.day = datetime.now().strftime("%Y-%m-%d")
+        os.environ.pop("DAILY_CHECKIN_WEB_PASSWORD", None)
+        os.environ["DAILY_CHECKIN_DISPATCH_MODE"] = "remote"
+        os.environ["DAILY_CHECKIN_PANEL_AUTHORITY"] = "single_db"
+        os.environ["DAILY_CHECKIN_DATA_DIR"] = self.td.name
+        os.environ["DAILY_CHECKIN_DISPATCH_DB"] = str(Path(self.td.name) / "dispatch.db")
+
+        self.store = SystemStore(Path(self.td.name) / "system.db")
+        self.store.upsert_site("mac_site", url="https://mac.example.com", provider="newapi", node="mac")
+        self.store.upsert_site("win_site", url="https://win.example.com", provider="browser", node="win")
+        self.store.materialize_day(self.day)
+        self.store.set_credential_ref("win_site", "win-cred-ref", "token", "win-key")
+
+        self.creds = _MemCreds()
+        self.app = CheckinWebApp(self.store, self.creds)
+        self.app.dispatch.add_node("mac", "http://127.0.0.1:18766")
+        self.app.dispatch.add_node("win", "http://127.0.0.1:18767")
+
+        self.server = ThreadingHTTPServer(("127.0.0.1", 0), self.app.handler())
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.conn = http.client.HTTPConnection("127.0.0.1", self.server.server_port, timeout=5)
+
+    def tearDown(self):
+        if getattr(self.app, "delivery", None) is not None:
+            self.app.delivery.stop()
+        self.conn.close()
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(3)
+        self.td.cleanup()
+        for k, v in self._env_backup.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+
+    def _req(self, method: str, path: str, body=None, csrf: str | None = None):
+        return _send_json_req(self.conn, self.app.auth_token, method, path, body=body, csrf=csrf)
+
+    def test_remote_single_db_state_and_owner_routed_mutations(self):
+        st, state = self._req("GET", "/api/state")
+        self.assertEqual(st, 200)
+        self.assertEqual(state["dispatch"]["mode"], "remote")
+        self.assertEqual(state["dispatch"]["authority"], "single_db")
+        csrf = state["csrf"]
+
+        st_upd, upd_res = self._req(
+            "POST",
+            "/api/sites/update",
+            {"name": "win_site", "tags": "win_only"},
+            csrf=csrf,
+        )
+        self.assertEqual(st_upd, 202)
+        self.assertEqual(upd_res["node"], "win")
+        with self.store.connect() as db:
+            win_row = db.execute("SELECT tags FROM sites WHERE name='win_site'").fetchone()
+        self.assertEqual(win_row["tags"], "win_only")
+
+        st_cdel, cdel_res = self._req(
+            "POST",
+            "/api/credentials/delete",
+            {"ref": "win-cred-ref"},
+            csrf=csrf,
+        )
+        self.assertEqual(st_cdel, 202)
+        self.assertEqual(cdel_res["node"], "win")
+        self.assertFalse(any(c["ref"] == "win-cred-ref" for c in self.store.credential_refs()))
+
+        st_sdel, sdel_res = self._req(
+            "POST",
+            "/api/sites/delete",
+            {"name": "win_site"},
+            csrf=csrf,
+        )
+        self.assertEqual(st_sdel, 200)
+        self.assertTrue(sdel_res["ok"])
+        with self.store.connect() as db:
+            gone = db.execute("SELECT 1 FROM sites WHERE name='win_site'").fetchone()
+        self.assertIsNone(gone)
+        self.assertIn("win_site", self.store.get_deleted_site_names())
+        delete_jobs = [j for j in self.app.dispatch.jobs() if j["kind"] == "delete_site"]
+        self.assertEqual(len(delete_jobs), 1)
+        self.assertEqual(delete_jobs[0]["node"], "win")
 
 
 if __name__ == "__main__":

@@ -381,12 +381,18 @@ class CheckinWebApp:
                     self.send_json({"error": "auth"}, HTTPStatus.UNAUTHORIZED)
                     return
                 if path == "/api/sync/pull":
-                    parsed = urlparse(self.path)
-                    params = parse_qs(parsed.query)
-                    since = (params.get("since") or [""])[0]
-                    day = (params.get("day") or [""])[0] or datetime.now().strftime("%Y-%m-%d")
-                    delta = app.store.export_node_delta(node, since=since, day=day)
-                    self.send_json(delta)
+                    try:
+                        parsed = urlparse(self.path)
+                        params = parse_qs(parsed.query)
+                        since = (params.get("since") or [""])[0]
+                        day = (params.get("day") or [""])[0] or datetime.now().strftime("%Y-%m-%d")
+                        delta = app.store.export_node_delta(node, since=since, day=day)
+                        self.send_json(delta)
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    except Exception:
+                        logging.exception("sync pull failed for node %s", node)
+                        self.send_json({"error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -402,14 +408,25 @@ class CheckinWebApp:
                     except ValueError as exc:
                         self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
                         return
+                    if not isinstance(body, dict):
+                        self.send_json({"error": "body must be a JSON object"}, HTTPStatus.BAD_REQUEST)
+                        return
                     events = body.get("events")
                     if not isinstance(events, list):
                         self.send_json({"error": "events must be a list"}, HTTPStatus.BAD_REQUEST)
                         return
-                    res = app.store.apply_sync_events(node, events)
-                    if app.dispatch is not None:
-                        getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
-                    self.send_json({"ok": True, "node": node, **res})
+                    try:
+                        res = app.store.apply_sync_events(node, events)
+                        if panel_authority() != "single_db":
+                            self._checkpoint_replica_wal()
+                        if app.dispatch is not None:
+                            getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
+                        self.send_json({"ok": True, "node": node, **res})
+                    except ValueError as exc:
+                        self.send_json({"error": str(exc)}, HTTPStatus.BAD_REQUEST)
+                    except Exception:
+                        logging.exception("sync events ingest failed for node %s", node)
+                        self.send_json({"error": "internal server error"}, HTTPStatus.INTERNAL_SERVER_ERROR)
                     return
                 self.send_error(HTTPStatus.NOT_FOUND)
 
@@ -744,6 +761,7 @@ class CheckinWebApp:
                                     checkin_mode=checkin_mode, tags=tags,
                                     status="pending", source="system", node=owner_node,
                                 )
+                                getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
                             # Also dispatch to the executor node so its local DB/catalog converges.
                             self.send_json(
                                 app._dispatch_write(
@@ -877,6 +895,7 @@ class CheckinWebApp:
                             if panel_authority() == "single_db":
                                 try:
                                     app.store.update_site_config(name, **updates)
+                                    getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
                                 except KeyError:
                                     pass
                             self.send_json(
@@ -950,9 +969,20 @@ class CheckinWebApp:
                         if not name:
                             raise ValueError("name required")
                         ignore_missing = bool(body.get("ignore_missing", True))
+                        resolved_node = None
+                        if app.dispatch_mode == "remote":
+                            try:
+                                resolved_node = (
+                                    app.dispatch.node_for_site_with_evidence(name)
+                                    or app.dispatch.default_node()
+                                )
+                            except Exception:
+                                resolved_node = None
                         res = app.store.delete_site(name, ignore_missing=ignore_missing)
-                        if app.dispatch_mode == "remote" and panel_authority() != "single_db":
-                            self._checkpoint_replica_wal()
+                        if app.dispatch_mode == "remote":
+                            getattr(app.dispatch.node_sites_provider, "invalidate", lambda: None)()
+                            if panel_authority() != "single_db":
+                                self._checkpoint_replica_wal()
                         res["propagated"] = True
                         cred_refs = res.get("credential_refs") or ([res.get("credential_ref")] if res.get("credential_ref") else [])
                         for c_ref in cred_refs:
@@ -963,10 +993,7 @@ class CheckinWebApp:
                                     logging.warning("failed to delete keychain ref %s for site %s: %s", c_ref, name, exc)
                         if app.dispatch_mode == "remote":
                             try:
-                                node = (
-                                    app.dispatch.node_for_site_with_evidence(name)
-                                    or app.dispatch.default_node()
-                                )
+                                node = resolved_node or app.dispatch.default_node()
                                 if panel_authority() != "single_db" and node != app.dispatch.default_node():
                                     app.dispatch.set_panel_override(name, "", node, "delete_site")
                                 job_id = app.dispatch.enqueue(
@@ -993,12 +1020,19 @@ class CheckinWebApp:
                         if kind not in ALLOWED_CRED_KINDS:
                             raise ValueError(f"invalid credential kind: {kind}")
                         if app.dispatch_mode == "remote":
+                            node_hint = app.dispatch.node_for_site_with_evidence(site)
+                            if panel_authority() == "single_db":
+                                try:
+                                    ref = make_ref(site, kind)
+                                    app.store.set_credential_ref(site, ref, kind, label)
+                                except Exception:
+                                    logging.warning("single_db credential ref update skipped for %s", site, exc_info=True)
                             # Secrets live in the executor node's keychain.
                             self.send_json(
                                 app._dispatch_write(
                                     "set_credential",
                                     {"site": site, "kind": kind, "secret": secret, "label": label},
-                                    node_hint=app.dispatch.node_for_site_with_evidence(site),
+                                    node_hint=node_hint,
                                 ),
                                 HTTPStatus.ACCEPTED,
                             )
@@ -1013,8 +1047,36 @@ class CheckinWebApp:
                         if not ref:
                             raise ValueError("ref required")
                         if app.dispatch_mode == "remote":
+                            node_hint = None
+                            try:
+                                with app.store.connect() as db:
+                                    row = db.execute(
+                                        """SELECT s.name, COALESCE(s.node,'') AS snode
+                                           FROM credentials c
+                                           LEFT JOIN sites s ON s.id = c.site_id
+                                           WHERE c.ref=?""",
+                                        (ref,),
+                                    ).fetchone()
+                                if row:
+                                    owner_name = str(row["name"] or "").strip()
+                                    owner_node = str(row["snode"] or "").strip()
+                                    node_hint = owner_node or (
+                                        app.dispatch.node_for_site_with_evidence(owner_name)
+                                        if owner_name else None
+                                    )
+                            except Exception:
+                                node_hint = None
+                            if panel_authority() == "single_db":
+                                try:
+                                    app.store.delete_credential_ref(ref)
+                                except Exception:
+                                    logging.warning("single_db credential ref delete skipped for %s", ref, exc_info=True)
                             self.send_json(
-                                app._dispatch_write("delete_credential", {"ref": ref}),
+                                app._dispatch_write(
+                                    "delete_credential",
+                                    {"ref": ref},
+                                    node_hint=node_hint,
+                                ),
                                 HTTPStatus.ACCEPTED,
                             )
                             return

@@ -855,7 +855,243 @@ def test_resolve_sync_callback_url_sync_once_and_script_guards(
     root = Path(__file__).resolve().parents[1]
     mac_sync = (root / "scripts" / "sync-db-to-panel-mac.sh").read_text(encoding="utf-8")
     win_sync = (root / "scripts" / "sync-db-to-panel.ps1").read_text(encoding="utf-8")
-    assert 'DAILY_CHECKIN_SYNC_MODE:-legacy_scp}" == "events"' in mac_sync
+    assert "SYNC_MODE_NORM" in mac_sync
     assert "checkin_core.sync_protocol" in mac_sync
-    assert "$env:DAILY_CHECKIN_SYNC_MODE -eq \"events\"" in win_sync
+    assert 'PANEL_AUTH_NORM" == "single_db"' in mac_sync
+    assert "exit 2" in mac_sync
+    assert "|| cp " not in mac_sync
+    assert "$SyncModeNorm" in win_sync
     assert "checkin_core.sync_protocol" in win_sync
+    assert '$PanelAuthNorm -eq "single_db"' in win_sync
+    assert "Copy-Item -Force" not in win_sync
+
+
+def test_import_obsidian_backfills_node_and_preserves_daily_task_ts(tmp_path: Path) -> None:
+    store = SystemStore(tmp_path / "obs.db")
+    day = "2026-12-08"
+    obs_file = tmp_path / "daily.md"
+    obs_file.write_text("- [ ] [alpha](https://alpha.example.com)\n", encoding="utf-8")
+
+    # Pre-existing site with empty node gets backfilled cleanly
+    store.upsert_site("alpha", url="https://alpha.example.com", node="")
+    store.import_obsidian_tasks(
+        day,
+        [("alpha", "https://alpha.example.com", False)],
+        str(obs_file),
+        node="mac",
+    )
+    with store.connect() as db:
+        site_row = db.execute("SELECT node FROM sites WHERE name='alpha'").fetchone()
+        dt1 = db.execute(
+            "SELECT dt.updated_at FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id WHERE dt.day=? AND s.name='alpha'",
+            (day,),
+        ).fetchone()
+    assert site_row["node"] == "mac"
+
+    time.sleep(0.02)
+    store.import_obsidian_tasks(
+        day,
+        [("alpha", "https://alpha.example.com", False)],
+        str(obs_file),
+        node="mac",
+    )
+    with store.connect() as db:
+        dt2 = db.execute(
+            "SELECT dt.updated_at FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id WHERE dt.day=? AND s.name='alpha'",
+            (day,),
+        ).fetchone()
+    assert dt2["updated_at"] == dt1["updated_at"]
+
+
+def test_apply_panel_delta_resurrects_newer_site_and_clears_tags(tmp_path: Path) -> None:
+    exec_store = SystemStore(tmp_path / "exec.db")
+    exec_store.upsert_site("zombie", url="https://z.example.com", node="mac")
+    exec_store.update_site_config("zombie", tags="vip")
+    exec_store.delete_site("zombie")
+
+    exec_store.apply_panel_delta(
+        {
+            "deleted_sites": [],
+            "sites": [
+                {
+                    "name": "zombie",
+                    "url": "https://z2.example.com",
+                    "provider": "newapi",
+                    "enabled": 1,
+                    "checkin_mode": "auto",
+                    "tags": "fresh",
+                    "node": "mac",
+                    "updated_at": "2099-01-01T00:00:00",
+                }
+            ],
+            "tasks": [],
+            "configs": [],
+        }
+    )
+    with exec_store.connect() as db:
+        zombie_row = db.execute("SELECT url, tags FROM sites WHERE name='zombie'").fetchone()
+    assert zombie_row is not None
+    assert "zombie" not in exec_store.get_deleted_site_names()
+
+    panel = SystemStore(tmp_path / "panel.db")
+    panel.upsert_site("tag_site", url="https://t.example.com", node="mac")
+    panel.update_site_config("tag_site", tags="vip,manual")
+    panel.apply_sync_events(
+        "mac",
+        [
+            {
+                "event_id": "ev-clear-tags",
+                "kind": "site_upserted",
+                "created_at": "2099-01-01T00:00:00",
+                "payload": {"site": "tag_site", "url": "https://t.example.com", "tags": ""},
+            }
+        ],
+    )
+    with panel.connect() as db:
+        tag_row = db.execute("SELECT tags FROM sites WHERE name='tag_site'").fetchone()
+    assert tag_row["tags"] == ""
+
+
+def test_apply_sync_events_delayed_outbox_unknown_kind_and_prune_acked(tmp_path: Path) -> None:
+    panel = SystemStore(tmp_path / "panel.db")
+    day = "2026-12-08"
+    panel.upsert_site("delay_site", url="https://d.example.com", node="mac")
+    panel.materialize_day(day)
+
+    # Delayed task_result earlier than materialize_day(now) still updates system pending scaffolding
+    res_delay = panel.apply_sync_events(
+        "mac",
+        [
+            {
+                "event_id": "ev-delay-1",
+                "kind": "task_result",
+                "created_at": "2020-01-01T08:00:00",
+                "payload": {"day": day, "site": "delay_site", "status": "done", "reason": "delayed_ok"},
+            },
+            {
+                "event_id": "ev-bal-new",
+                "kind": "balance_recorded",
+                "created_at": "2026-12-08T08:05:00",
+                "payload": {
+                    "day": day,
+                    "site": "delay_site",
+                    "balance": {"amount": 20.0, "currency": "USD", "raw_text": "$20.00"},
+                },
+            },
+            {
+                "event_id": "ev-bal-stale",
+                "kind": "balance_recorded",
+                "created_at": "2026-12-08T08:02:00",
+                "payload": {
+                    "day": day,
+                    "site": "delay_site",
+                    "balance": {"amount": 10.0, "currency": "USD", "raw_text": "$10.00"},
+                },
+            },
+            {
+                "event_id": "ev-unknown-v99",
+                "kind": "future_unknown_kind",
+                "created_at": "2026-12-08T08:06:00",
+                "payload": {},
+            },
+        ],
+    )
+    assert res_delay["applied"] == 3
+    assert res_delay["skipped_unknown"] == 1
+    assert "ev-unknown-v99" not in res_delay["acked_event_ids"]
+    tasks_by_name = {t["name"]: t for t in panel.tasks(day)}
+    assert tasks_by_name["delay_site"]["status"] == "done"
+    with panel.connect() as db:
+        bal_row = db.execute("SELECT last_balance FROM sites WHERE name='delay_site'").fetchone()
+    assert bal_row["last_balance"] == pytest.approx(20.0)
+
+    # Manual revert sets source='manual', updated_at=now; stale task_result must NOT overwrite it
+    panel.complete_task_manually(day, "delay_site", project_obsidian=False)
+    panel.apply_sync_events(
+        "mac",
+        [
+            {
+                "event_id": "ev-stale-after-manual",
+                "kind": "task_result",
+                "created_at": "2020-01-01T08:01:00",
+                "payload": {"day": day, "site": "delay_site", "status": "done", "reason": "stale"},
+            }
+        ],
+    )
+    tasks_after = {t["name"]: t for t in panel.tasks(day)}
+    assert tasks_after["delay_site"]["status"] == "pending"
+
+    outbox = EventOutbox(panel, node="mac")
+    ev_old = outbox.enqueue("day_materialized", {"day": day})
+    ev_recent = outbox.enqueue("day_materialized", {"day": day})
+    ev_pending = outbox.enqueue("day_materialized", {"day": day})
+    outbox.ack([ev_old, ev_recent])
+    with panel.connect() as db:
+        db.execute("UPDATE outbox_events SET acked_at='2020-01-01T00:00:00' WHERE event_id=?", (ev_old,))
+        rows_before = db.execute("SELECT event_id FROM outbox_events").fetchall()
+    assert len(rows_before) == 3
+    pruned = outbox.prune_acked(keep_days=7)
+    assert pruned == 1
+    with panel.connect() as db:
+        remaining = {r["event_id"] for r in db.execute("SELECT event_id FROM outbox_events").fetchall()}
+    assert remaining == {ev_recent, ev_pending}
+
+
+def test_credential_ref_sync_events_and_sso_lock_serialization(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel = SystemStore(tmp_path / "cred_sync.db")
+    panel.upsert_site("c_site", url="https://c.example.com", node="mac")
+
+    up_res = panel.apply_sync_events(
+        "mac",
+        [
+            {
+                "event_id": "ev-cred-up",
+                "kind": "credential_ref_upserted",
+                "created_at": "2026-12-08T09:00:00",
+                "payload": {"site": "c_site", "ref": "cred-ref-1", "kind": "token", "label": "main"},
+            }
+        ],
+    )
+    assert up_res["applied"] == 1
+    assert any(c["ref"] == "cred-ref-1" for c in panel.credential_refs())
+
+    del_res = panel.apply_sync_events(
+        "mac",
+        [
+            {
+                "event_id": "ev-cred-del",
+                "kind": "credential_ref_deleted",
+                "created_at": "2026-12-08T09:01:00",
+                "payload": {"ref": "cred-ref-1"},
+            }
+        ],
+    )
+    assert del_res["applied"] == 1
+    assert panel.credential_refs() == []
+
+    from checkin_runner import sso
+
+    active = 0
+    max_active = 0
+
+    async def fake_locked(page, origin_host: str = "", browser=None) -> str:
+        nonlocal active, max_active
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0.03)
+        active -= 1
+        return f"OK:{origin_host}"
+
+    monkeypatch.setattr(sso, "_try_linuxdo_sso_locked", fake_locked)
+
+    async def _run_both():
+        return await asyncio.gather(
+            sso.try_linuxdo_sso(None, origin_host="a.test"),
+            sso.try_linuxdo_sso(None, origin_host="b.test"),
+        )
+
+    out = asyncio.run(_run_both())
+    assert out == ["OK:a.test", "OK:b.test"]
+    assert max_active == 1

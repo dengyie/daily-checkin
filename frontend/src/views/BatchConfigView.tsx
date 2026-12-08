@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   fetchConfig,
   testAiChannel,
@@ -53,7 +53,15 @@ const DEFAULT_CONFIGS: SystemConfigs = {
 };
 
 export const BatchConfigView: React.FC = () => {
-  const { refreshState, pushToast } = useApp();
+  const { refreshState, pushToast, isSessionLocked } = useApp();
+  const unmountedRef = useRef(false);
+
+  useEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+    };
+  }, []);
 
   const [activeTab, setActiveTab] = useState("schedule");
   const [configs, setConfigs] = useState<SystemConfigs>(DEFAULT_CONFIGS);
@@ -168,7 +176,9 @@ export const BatchConfigView: React.FC = () => {
             res.job_id,
             () => refreshState(true, true),
             20000,
+            { shouldStop: () => unmountedRef.current || isSessionLocked() },
           );
+          if (unmountedRef.current) return;
           if (settled?.status === "done") {
             pushToast("批次调度与全局配置已在节点生效！", "success");
             await loadConfigs();
@@ -184,17 +194,21 @@ export const BatchConfigView: React.FC = () => {
             );
           }
         } else {
+          if (unmountedRef.current) return;
           pushToast("批次调度与全局配置已成功保存！", "success");
           await loadConfigs();
         }
       }
     } catch (err) {
+      if (unmountedRef.current) return;
       pushToast(
         `保存配置失败: ${err instanceof Error ? err.message : "未知错误"}`,
         "error",
       );
     } finally {
-      setSaving(false);
+      if (!unmountedRef.current) {
+        setSaving(false);
+      }
     }
   };
 

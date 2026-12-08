@@ -756,6 +756,8 @@ class DispatchAgent:
                     {
                         "site": name, "url": url_str, "provider": prov_str,
                         "checkin_mode": cm_str, "tags": tags_str, "day": day_str,
+                        "node": current_node_name(),
+                        "force_clear_tombstone": True,
                     },
                 )
             return "done", 0, json.dumps({"ok": True, "name": name, "action": "add_site"}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
@@ -786,7 +788,14 @@ class DispatchAgent:
             from checkin_core.keychain import make_ref as _make_ref
             ref = _make_ref(site, kind_cred)
             credential_store_from_env().put(ref, secret)
-            store.set_credential_ref(site, ref, kind_cred, str(payload.get("label") or ""))
+            label_str = str(payload.get("label") or "")
+            store.set_credential_ref(site, ref, kind_cred, label_str)
+            if sync_mode() in ("events", "dual"):
+                enqueue_best_effort(
+                    store,
+                    "credential_ref_upserted",
+                    {"site": site, "ref": ref, "kind": kind_cred, "label": label_str},
+                )
             return "done", 0, json.dumps({"ok": True, "ref": ref, "action": "set_credential"}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         if kind == "delete_credential":
@@ -795,6 +804,8 @@ class DispatchAgent:
                 return "failed", 2, "kind=delete_credential requires payload.ref"
             credential_store_from_env().delete(ref)
             store.delete_credential_ref(ref)
+            if sync_mode() in ("events", "dual"):
+                enqueue_best_effort(store, "credential_ref_deleted", {"ref": ref})
             return "done", 0, json.dumps({"ok": True, "ref": ref, "action": "delete_credential"}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         if kind == "update_config":
@@ -947,6 +958,11 @@ class DispatchAgent:
                                 f"outbox sync ok pushed={push_res.get('pushed', 0)} "
                                 f"acked={push_res.get('acked', 0)}"
                             )
+                            if push_res.get("acked", 0) > 0:
+                                try:
+                                    EventOutbox(store, node=node).prune_acked(keep_days=7)
+                                except Exception:
+                                    pass
                         if mode == "events" or panel_authority() == "single_db":
                             pull_res = pull_panel_delta(self.callback, self.token, node, store)
                             if not pull_res.get("ok"):

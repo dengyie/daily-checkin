@@ -2433,8 +2433,8 @@ class DispatchUiContractTests(unittest.TestCase):
         self.assertNotIn("dispatch.node_for_site(", web_src,
                          "plain node_for_site must not be called from web.py; "
                          "use node_for_site_with_evidence")
-        self.assertEqual(web_src.count("node_for_site_with_evidence("), 7,
-                         "all 7 site-scoped dispatch call sites must use evidence routing")
+        self.assertEqual(web_src.count("node_for_site_with_evidence("), 8,
+                         "all 8 site-scoped dispatch call sites must use evidence routing")
 
     def test_trigger_run_renders_remote_push_toast_without_hardcoded_cdp(self):
         app_ctx = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "context" / "AppContext.tsx").read_text(encoding="utf-8")

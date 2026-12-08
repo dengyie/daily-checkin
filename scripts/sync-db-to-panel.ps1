@@ -20,27 +20,48 @@ if (-not $Db -or -not (Test-Path $Db)) {
     exit 0
 }
 
+# Hydrate unset User-scope v2 env vars for manual / interactive PowerShell invocations.
+foreach ($k in @("DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_PANEL_AUTHORITY", "DAILY_CHECKIN_DISPATCH_TOKEN", "DAILY_CHECKIN_NODE_NAME")) {
+    if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
+        $v = [Environment]::GetEnvironmentVariable($k, "User")
+        if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }
+    }
+}
+
+$SyncModeNorm = if ($env:DAILY_CHECKIN_SYNC_MODE) { $env:DAILY_CHECKIN_SYNC_MODE.Trim().ToLowerInvariant() } else { "legacy_scp" }
+$PanelAuthNorm = if ($env:DAILY_CHECKIN_PANEL_AUTHORITY) { $env:DAILY_CHECKIN_PANEL_AUTHORITY.Trim().ToLowerInvariant() } else { "replica" }
+$SyncPy = if (Test-Path "E:\code\conda\python.exe") { "E:\code\conda\python.exe" } else { "python" }
+$RepoRoot = Split-Path $PSScriptRoot -Parent
+
 # In v2 events mode, sync incrementally via HTTP outbox + delta pull and never
 # overwrite the single authoritative panel DB with scp.
-if ($env:DAILY_CHECKIN_SYNC_MODE -eq "events") {
-    $SyncPy = if (Test-Path "E:\code\conda\python.exe") { "E:\code\conda\python.exe" } else { "python" }
-    & $SyncPy -m checkin_core.sync_protocol
-    exit $LASTEXITCODE
+if ($SyncModeNorm -eq "events") {
+    Push-Location $RepoRoot
+    try {
+        & $SyncPy -m checkin_core.sync_protocol
+        exit $LASTEXITCODE
+    }
+    finally {
+        Pop-Location
+    }
+}
+
+if ($PanelAuthNorm -eq "single_db") {
+    Write-Host "sync-db-to-panel: refusing legacy scp overwrite when DAILY_CHECKIN_PANEL_AUTHORITY=single_db"
+    exit 2
 }
 
 $LocalSnap = Join-Path ([System.IO.Path]::GetTempPath()) ("sync-panel-snap-$PID-" + [System.Guid]::NewGuid().ToString("N") + ".db")
 try {
     # Flush WAL and take a consistent SQLite online backup snapshot before scp.
-    $py = Get-Command python -ErrorAction SilentlyContinue
     $snapReady = $false
-    if ($py) {
-        $env:SYNC_SRC = $Db
-        $env:SYNC_DST = $LocalSnap
-        & python -c "import os, sqlite3; s=sqlite3.connect(os.environ['SYNC_SRC'], timeout=10); s.execute('PRAGMA wal_checkpoint(TRUNCATE)'); d=sqlite3.connect(os.environ['SYNC_DST']); s.backup(d); d.close(); s.close()" 2>$null
-        if ($LASTEXITCODE -eq 0 -and (Test-Path $LocalSnap)) { $snapReady = $true }
-    }
+    $env:SYNC_SRC = $Db
+    $env:SYNC_DST = $LocalSnap
+    & $SyncPy -c "import os, sqlite3; s=sqlite3.connect(os.environ['SYNC_SRC'], timeout=10); s.execute('PRAGMA wal_checkpoint(TRUNCATE)'); d=sqlite3.connect(os.environ['SYNC_DST']); s.backup(d); d.close(); s.close()" 2>$null
+    if ($LASTEXITCODE -eq 0 -and (Test-Path $LocalSnap)) { $snapReady = $true }
     if (-not $snapReady) {
-        Copy-Item -Path $Db -Destination $LocalSnap -Force
+        Write-Host "sync-db-to-panel: sqlite online backup failed, refusing raw WAL copy"
+        exit 1
     }
 
     scp -q -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=no $LocalSnap "${SshAlias}:${RemoteTmp}"

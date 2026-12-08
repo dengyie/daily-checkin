@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
+import weakref
 from typing import Any
 from urllib.parse import urljoin
 from urllib.parse import urlparse
@@ -60,6 +61,20 @@ from checkin_runner.confirm import (
 from checkin_runner.dom_helpers import (
     wait_turnstile_token,
 )
+
+_SSO_LOCKS: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _get_sso_lock() -> asyncio.Lock:
+    """Return a loop-scoped lock so concurrent browser tasks share OAuth flows safely."""
+    loop = asyncio.get_running_loop()
+    lock = _SSO_LOCKS.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _SSO_LOCKS[loop] = lock
+    return lock
 
 async def bypass_chrome_interstitial_if_needed(page) -> bool:
     """Bypass Chrome's 'Dangerous site' / SSL interstitial warning screen.
@@ -596,6 +611,14 @@ def _sso_origin_matches(origin_host: str, url: str) -> bool:
 
 
 async def try_linuxdo_sso(page, origin_host: str = "", browser=None) -> str:
+    """Serialize LinuxDO SSO so parallel workers never clobber shared OAuth popups."""
+    async with _get_sso_lock():
+        return await _try_linuxdo_sso_locked(
+            page, origin_host=origin_host, browser=browser
+        )
+
+
+async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> str:
     """
     Full SSO:
       1) overlay off
@@ -892,6 +915,14 @@ async def maybe_sso_if_needed(
 
 
 async def try_github_oauth(page, timeout: float = SSO_TIMEOUT_S, browser=None, return_host: str = "agentrouter.org") -> str:
+    """Serialize GitHub OAuth so parallel workers never clobber shared OAuth popups."""
+    async with _get_sso_lock():
+        return await _try_github_oauth_locked(
+            page, timeout=timeout, browser=browser, return_host=return_host
+        )
+
+
+async def _try_github_oauth_locked(page, timeout: float = SSO_TIMEOUT_S, browser=None, return_host: str = "agentrouter.org") -> str:
     """GitHub OAuth authorization handoff (仿 try_linuxdo_sso 模式).
 
     Called AFTER the site CTA pointed us at github.com/oauth/authorize. The

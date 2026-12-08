@@ -21,6 +21,7 @@ export const GlobalCommandPalette: React.FC = () => {
     state,
     commandOpen,
     setCommandOpen,
+    confirmOpen,
     setActiveView,
     openSiteDrawer,
     runSites,
@@ -107,6 +108,7 @@ export const GlobalCommandPalette: React.FC = () => {
   return (
     <CommandPalette
       isOpen={commandOpen}
+      escapeEnabled={!confirmOpen}
       onClose={() => setCommandOpen(false)}
       items={items}
       onSelect={(item) => {

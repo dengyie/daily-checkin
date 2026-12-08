@@ -26,7 +26,7 @@ function summarizeField(val: unknown): string {
 }
 
 export const EvidenceDrawer: React.FC = () => {
-  const { evidenceDrawer, closeEvidenceDrawer } = useApp();
+  const { evidenceDrawer, closeEvidenceDrawer, confirmOpen, commandOpen } = useApp();
   const [tab, setTab] = useState("actions");
 
   useEffect(() => {
@@ -118,6 +118,7 @@ export const EvidenceDrawer: React.FC = () => {
   return (
     <SideDrawer
       isOpen={Boolean(evidenceDrawer)}
+      escapeEnabled={!confirmOpen && !commandOpen}
       onClose={closeEvidenceDrawer}
       title={evidenceDrawer?.title || "执行证据详情"}
       description={evidenceDrawer?.subtitle || "自动化执行上下文与断言验证快照"}

@@ -67,6 +67,7 @@ export function getStoredPassword(): string {
 }
 
 export function setStoredPassword(password: string): void {
+  authEpoch += 1;
   try {
     if (password) {
       localStorage.setItem(SESSION_KEY, password);
@@ -79,8 +80,14 @@ export function setStoredPassword(password: string): void {
 }
 
 let currentCsrf = "";
+let authEpoch = 0;
 let onAuthLockedHandler: (() => void) | null = null;
 let onRefreshCsrfHandler: (() => Promise<string>) | null = null;
+
+export function bumpAuthEpoch(): number {
+  authEpoch += 1;
+  return authEpoch;
+}
 
 export function setClientCsrf(token: string | undefined): void {
   if (typeof token === "string") currentCsrf = token;
@@ -126,6 +133,7 @@ export async function apiRequest<T = unknown>(
     headers["X-CSRF-Token"] = currentCsrf;
   }
 
+  const reqAuthEpoch = authEpoch;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   let resp: Response;
@@ -150,7 +158,9 @@ export async function apiRequest<T = unknown>(
   }
 
   if (resp.status === 401) {
-    onAuthLockedHandler?.();
+    if (reqAuthEpoch === authEpoch && !passwordOverride) {
+      onAuthLockedHandler?.();
+    }
     throw new ApiError(401, "请提供有效的控制台访问密码");
   }
 
@@ -159,17 +169,21 @@ export async function apiRequest<T = unknown>(
   }
 
   if (resp.status === 403 && !isRetry && method !== "GET") {
+    let shouldRetryCsrf = false;
     try {
       const errJson = (await resp.clone().json()) as { error?: string };
       if (errJson?.error === "csrf" && onRefreshCsrfHandler) {
         const freshCsrf = await onRefreshCsrfHandler();
         if (freshCsrf) {
           currentCsrf = freshCsrf;
-          return await apiRequest<T>(path, { ...options, isRetry: true });
+          shouldRetryCsrf = true;
         }
       }
     } catch {
       // Fall through to standard error handling
+    }
+    if (shouldRetryCsrf) {
+      return await apiRequest<T>(path, { ...options, isRetry: true });
     }
   }
 
@@ -376,15 +390,19 @@ export async function trackDispatchJob(
   jobId: number | undefined,
   refresh: () => Promise<SystemState | null>,
   timeoutMs = 20000,
+  options?: { shouldStop?: () => boolean },
 ): Promise<DispatchJob | null> {
   if (typeof jobId !== "number") return null;
   const deadline = Date.now() + timeoutMs;
   let delayMs = 400;
   while (Date.now() < deadline) {
+    if (options?.shouldStop?.()) return null;
     await new Promise((r) => setTimeout(r, delayMs));
+    if (options?.shouldStop?.()) return null;
     delayMs = Math.min(delayMs * 2, 2000);
     try {
       const fresh = await refresh();
+      if (options?.shouldStop?.()) return null;
       const job = fresh?.jobs?.find((j) => j.id === jobId);
       if (
         job &&

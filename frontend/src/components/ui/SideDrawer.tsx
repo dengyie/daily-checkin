@@ -8,6 +8,7 @@ export interface SideDrawerProps {
   /** Which edge the panel slides in from. */
   side?: "left" | "right";
   size?: "sm" | "md" | "lg";
+  escapeEnabled?: boolean;
   onClose?: () => void;
   /** Optional sticky footer row. */
   footer?: React.ReactNode;
@@ -27,6 +28,7 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   description,
   side = "right",
   size = "md",
+  escapeEnabled = true,
   onClose,
   footer,
   children,
@@ -35,14 +37,14 @@ export const SideDrawer: React.FC<SideDrawerProps> = ({
   useEffect(() => {
     if (!isOpen) return undefined;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") {
+      if (event.key === "Escape" && escapeEnabled) {
         event.preventDefault();
         onClose?.();
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [isOpen, onClose]);
+  }, [isOpen, escapeEnabled, onClose]);
 
   if (!isOpen) return null;
 

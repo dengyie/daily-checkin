@@ -1232,8 +1232,9 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIsNone(get_account_credential("91token"))
 
     def test_yaml_registers_birdman_entry(self):
-        """birdman(birdman.ipv64.de / 社会你鸟人) 2026-11-27 接入:
-        标准 New API v1.0.0-rc.51 / LinuxDO OAuth,通用 newapi_profile 通道。
+        """birdman(birdman.us.ci / 社会你鸟人) 2026-11-27 接入,2026-12-07 迁移
+        birdman.ipv64.de → birdman.us.ci(同站 rc.51,入口仍 /profile):
+        标准 New API / LinuxDO OAuth,通用 newapi_profile 通道。
         """
         import yaml
         yaml_path = ROOT / "sites.yaml"
@@ -1248,14 +1249,14 @@ class TestSitesYaml(unittest.TestCase):
         )
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "newapi_profile")
-        self.assertEqual(a.url, "https://birdman.ipv64.de/profile")
+        self.assertEqual(a.url, "https://birdman.us.ci/profile")
         self.assertTrue(a.prefer_catalog_url)
-        resolved = resolve_site("birdman", "https://birdman.ipv64.de/profile")
-        self.assertEqual(resolved.url, "https://birdman.ipv64.de/profile")
+        resolved = resolve_site("birdman", "https://birdman.us.ci/profile")
+        self.assertEqual(resolved.url, "https://birdman.us.ci/profile")
         self.assertEqual(resolved.kind, "newapi_profile")
         builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "birdman"), None)
         self.assertIsNotNone(builtin, "内置 adapter 应包含 birdman")
-        self.assertEqual(builtin.url, "https://birdman.ipv64.de/profile")
+        self.assertEqual(builtin.url, "https://birdman.us.ci/profile")
         # LinuxDO OAuth 站:依赖共享 9222 会话,不登记账密
         self.assertIsNone(get_account_credential("birdman"))
 

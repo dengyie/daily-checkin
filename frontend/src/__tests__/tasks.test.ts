@@ -271,4 +271,27 @@ describe("domain task rules", () => {
       }).map((t) => t.name),
     ).toEqual(["z-site", "a-site", "m-site"]);
   });
+
+  it("keeps manual pending badge count in parity with filterManualTasks", () => {
+    const tasks: TaskRow[] = [
+      { name: "m-pending", checkin_mode: "manual", status: "pending" },
+      {
+        name: "m-suppressed",
+        checkin_mode: "manual",
+        status: "pending",
+        site_health_status: "suppressed",
+      },
+      { name: "m-done", checkin_mode: "manual", status: "done" },
+      { name: "auto-1", checkin_mode: "auto", status: "pending" },
+    ];
+    const stats = computeTaskStats(tasks);
+    const pendingList = filterManualTasks(tasks, {
+      statusFilter: "pending",
+      search: "",
+    });
+    expect(stats.manualCounts.all).toBe(3);
+    expect(stats.manualCounts.done).toBe(1);
+    expect(stats.manualCounts.pending).toBe(pendingList.length);
+    expect(stats.manualCounts.pending).toBe(2);
+  });
 });
