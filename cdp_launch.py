@@ -82,12 +82,18 @@ def chrome_processes() -> list[str]:
             "Get-Process -Name chrome -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Id",
         ]
         try:
-            raw = subprocess.check_output(
-                cmd, text=True, errors="replace", stderr=subprocess.DEVNULL,
-                timeout=10, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
+            raw = subprocess.run(
+                cmd, stdout=subprocess.PIPE, text=True, errors="replace",
+                stderr=subprocess.DEVNULL, timeout=10,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            ).stdout
         except Exception:
             return ["<probe-error>"]
+        # 2026-12-09：Windows PowerShell 5.1 在 Get-Process 无匹配时退出码 1
+        # （-ErrorAction SilentlyContinue 只压错误流不压退出码，真机实证），
+        # check_output 视 rc!=0 为探针失败 → fail-closed 哨兵 → 真空态被误判
+        # 「Chrome 在跑」拒绝代启。改为读 stdout：有数字行=有 Chrome，空=真空态；
+        # 只有子进程本身起不来（超时/找不到 powershell）才算探针失败。
         lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
         return [f"chrome.exe(pid={ln})" for ln in lines if ln.isdigit()]
     cmd = ["ps", "-axo", "command="]

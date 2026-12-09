@@ -1325,6 +1325,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ready_rounds=20,
         kind="browser",
     ),
+    # ximupowers(ximu公益站 / ai.ximupowers.tech)—— 2026-12-09 接入,mac 节点。
+    # 标准 New API(checkin_enabled=true, linuxdo_oauth=true, quota_per_unit=500000),
+    # 签到入口 /profile「立即签到」。通用 newapi_profile(同 birdman/gy 先例)。
+    _N("ximupowers", "https://ai.ximupowers.tech/profile", prefer_catalog_url=True),
 ]
 
 

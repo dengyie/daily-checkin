@@ -797,6 +797,35 @@ class ResultReportingTests(AgentTestBase):
         self.assertEqual(len(materialized), 1)
         self.assertEqual(len(self.panel.received), 2)  # two heartbeats sent
 
+    def test_post_result_stops_immediately_on_409_retry(self):
+        # First attempt fails (500) -> panel actually committed before response arrived;
+        # second attempt gets 409 (already settled) -> stop immediately instead of 5 retries.
+        self.panel.fail_first["/api/dispatch/result"] = 1
+        self.panel.status_map["/api/dispatch/result"] = 409
+        self.agent.result_retries = 5
+        with mock.patch("checkin_core.dispatch_agent.time.sleep"):
+            self.agent._post_result(23, "done", 0, "ok")
+        attempts = [r for r in self.panel.received if r["path"] == "/api/dispatch/result"]
+        self.assertEqual(len(attempts), 2)
+
+    def test_wait_for_callback_tunnel_open_and_stopped(self):
+        import socket
+
+        # Open port returns True immediately
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.bind(("127.0.0.1", 0))
+        srv.listen(1)
+        try:
+            self.agent.callback_tunnel_alias = "tencent-lh"
+            self.agent.callback_tunnel_port = srv.getsockname()[1]
+            self.assertTrue(self.agent._wait_for_callback_tunnel(timeout_s=2.0))
+        finally:
+            srv.close()
+
+        # Closed port returns False cleanly when agent stops
+        self.agent._stop.set()
+        self.assertFalse(self.agent._wait_for_callback_tunnel(timeout_s=2.0))
+
 
 class RunnerLockProbeTests(unittest.TestCase):
     def setUp(self):

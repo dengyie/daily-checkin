@@ -2967,6 +2967,38 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO OAuth 站(9222 共享 profile):不登记账密
         self.assertIsNone(get_account_credential("xingchi"))
 
+    def test_yaml_registers_ximupowers_entry(self):
+        """ximupowers(ximu公益站 / ai.ximupowers.tech) 2026-12-09 接入:
+        标准 New API(/api/status 实证 checkin_enabled=true、
+        linuxdo_oauth=true、quota_per_unit=500000),签到入口 /profile
+        「立即签到」。通用 newapi_profile 通道(同 birdman/gy 先例),
+        LinuxDO OAuth 站不登记账密,依赖共享 9222 会话。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "ximupowers"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 ximupowers 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://ai.ximupowers.tech/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("ximupowers", "https://ai.ximupowers.tech/profile")
+        self.assertEqual(resolved.url, "https://ai.ximupowers.tech/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "ximupowers"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 ximupowers")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # LinuxDO OAuth 站(9222 共享 profile):不登记账密
+        self.assertIsNone(get_account_credential("ximupowers"))
+
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:
         Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile

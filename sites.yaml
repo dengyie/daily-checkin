@@ -2195,3 +2195,11 @@ sites:
   # 不新增 Mac Obsidian 每日任务行。选择器经 inherit 克隆,主条目改版自动跟随。
   - name: 'gogo_win'
     inherit: gogo
+  # ximupowers(ximu公益站 / ai.ximupowers.tech)—— 2026-12-09 接入,mac 节点
+  # (9222 已登录 @mangoqwq)。标准 New API:/api/status 实证 system_name=ximu公益站,
+  # checkin_enabled=true、linuxdo_oauth=true、quota_per_unit=500000,签到入口
+  # /profile「立即签到」。通用 newapi_profile 通道(同 birdman/gy 先例)。
+  - name: 'ximupowers'
+    url: https://ai.ximupowers.tech/profile
+    kind: newapi_profile
+    prefer_catalog_url: true

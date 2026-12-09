@@ -20,6 +20,7 @@ import math
 import os
 import re
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -875,7 +876,14 @@ class DispatchAgent:
         return datetime.date.today().isoformat()
 
     # -------------------------------------------------------------- callback
-    def _post_json(self, path: str, payload: dict, timeout_s: float = 10.0) -> bool:
+    def _post_json(
+        self,
+        path: str,
+        payload: dict,
+        timeout_s: float = 10.0,
+        *,
+        ok_statuses: tuple[int, ...] = (200, 202),
+    ) -> bool:
         req = urllib.request.Request(
             f"{self.callback}{path}",
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -889,12 +897,15 @@ class DispatchAgent:
         try:
             with urllib.request.urlopen(req, timeout=timeout_s) as resp:
                 resp.read()
-                return resp.status in (200, 202)
+                return resp.status in ok_statuses
         except urllib.error.HTTPError as exc:
             try:
                 exc.read()
             except Exception:
                 pass
+            if exc.code in ok_statuses:
+                _log(f"callback {path} -> HTTP {exc.code} (already settled)")
+                return True
             _log(f"callback {path} -> HTTP {exc.code}")
             return False
         except Exception as exc:
@@ -910,7 +921,8 @@ class DispatchAgent:
         }
         attempts = max(1, self.result_retries)
         for i in range(attempts):
-            if self._post_json("/api/dispatch/result", payload):
+            ok_codes = (200, 202) if i == 0 else (200, 202, 409)
+            if self._post_json("/api/dispatch/result", payload, ok_statuses=ok_codes):
                 _log(f"result reported for job #{job_id} (attempt {i + 1})")
                 return
             if i + 1 < attempts:
@@ -1035,7 +1047,25 @@ class DispatchAgent:
 
     # ------------------------------------------------------------- heartbeat
 
+    def _wait_for_callback_tunnel(self, timeout_s: float = 8.0) -> bool:
+        """Wait briefly on startup for the ssh -L callback port before first heartbeat."""
+        if not self.callback_tunnel_alias:
+            return True
+        deadline = time.monotonic() + max(0.0, float(timeout_s))
+        while not self._stop.is_set():
+            try:
+                with socket.create_connection(("127.0.0.1", self.callback_tunnel_port), timeout=0.5):
+                    return True
+            except OSError:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                if self._stop.wait(min(0.5, remaining)):
+                    return False
+        return False
+
     def _heartbeat_loop(self) -> None:
+        self._wait_for_callback_tunnel()
         last_materialized_day = ""
         delay = 0.0
         while not self._stop.wait(delay):

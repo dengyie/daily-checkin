@@ -323,7 +323,11 @@ class WebAgentNotifyStoreHardeningTests(unittest.TestCase):
         self.assertIn("bot[REDACTED]", buf.getvalue())
 
     def test_cdp_launch_fail_closed_and_store_nan_guard(self):
-        with mock.patch.object(cdp_launch.subprocess, "check_output", side_effect=subprocess.TimeoutExpired("probe", 10)):
+        # 2026-12-09: probe switched from check_output to subprocess.run — a
+        # non-zero rc with empty stdout (Windows PowerShell 5.1 Get-Process
+        # "no matches" exits 1 even with -ErrorAction SilentlyContinue) is a
+        # vacant state, NOT a probe error; only a dead subprocess is.
+        with mock.patch.object(cdp_launch.subprocess, "run", side_effect=subprocess.TimeoutExpired("probe", 10)):
             procs = cdp_launch.chrome_processes()
         self.assertEqual(procs, ["<probe-error>"])
 

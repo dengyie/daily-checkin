@@ -597,11 +597,16 @@ async def xiebanle_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     await wait_text_ready(page, 30, adapter.ready_rounds)
 
     # 未登录 → LinuxDO SSO（本站 OAuth 落地邮箱形如 linuxdo_<uid>@id.xiebanle.xyz）
+    # 2026-12-09 修复：SPA 水合两拍——wait_text_ready 侧栏 ~1s 即返，body_probe
+    # 采样过早时「登录」在、登出态「积分」水合后才消失（登录态 t+2s 才渲染
+    # 「积分 102」），即时判定误把已登录页当登出页走 SSO（12-09 实弹复现：
+    # probe600 含「登录」不含「积分」→ SSO NO_BUTTON）。settle 2s 后复采样判定。
+    await asyncio.sleep(2.0)
+    body_probe = await page_text(page, 1200)
     login_btn = page.locator(
         'button:has-text("LinuxDO"), a:has-text("LinuxDO"), '
         'button:has-text("登录"), a:has-text("登录")'
     ).first
-    body_probe = await page_text(page, 600)
     if await login_btn.count() > 0 and await login_btn.is_visible(timeout=1000) and "积分" not in body_probe:
         print("  xiebanle: unauthenticated, attempting LinuxDO SSO...", flush=True)
         try:
@@ -617,18 +622,44 @@ async def xiebanle_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
         except Exception:
             pass
         await wait_text_ready(page, 30, adapter.ready_rounds)
+        # 2026-12-09 修复：12-08/12-09 连日实证 SSO 返回 OK/TIMEOUT 后会话仍可能
+        # 未建立（页面残留「登录」）。回站后复查登录态，未建立如实报 auth_failed，
+        # 防止滑向 no_button 掩盖真实根因。
+        post_sso_body = await page_text(page, 800)
+        if "积分" not in post_sso_body and "登录" in post_sso_body:
+            return fail_result(
+                "auth_failed",
+                detail=f"SSO returned {status} but session not established: {post_sso_body[:120]}",
+                adapter=kind, stage="auth",
+            )
 
     # 第一步：点顶栏「积分 N」按钮打开每日签到弹层
+    # 2026-12-09 修复：SPA 水合后「积分」按钮 ~2s 才渲染（逐秒采样实证 t+1s 无、
+    # t+2s 在位），即时 count()==0 判定在晨批水合慢时误报 no_button。
+    # 改 wait_for_any_visible 等待窗口，等不到再复采样文本判 modal 已开/未登录。
     points_btn = page.locator(
         'button.nav-pill:has-text("积分"), button:has-text("积分")'
     ).first
-    if await points_btn.count() == 0 or not await points_btn.is_visible(timeout=4000):
+    points_visible = await points_btn.count() > 0 and await points_btn.is_visible(timeout=1000)
+    if not points_visible:
+        _, points_found = await wait_for_any_visible(
+            page,
+            ['button.nav-pill:has-text("积分"), button:has-text("积分")'],
+            8.0,
+        )
+        points_visible = points_found is not None
+    if not points_visible:
         body = await page_text(page, 800)
         if "每日签到" in body:
             print("  xiebanle: modal already open, skip points click", flush=True)
+        elif "登录" in body and "积分" not in body:
+            return fail_result(
+                "auth_required", detail=f"points entry absent, page logged out: {body[:120]}",
+                adapter=kind, stage="action",
+            )
         else:
             return fail_result(
-                "no_button", detail=f"积分 entry not found: {body[:120]}",
+                "no_button", detail=f"积分 entry not found after 8s wait: {body[:120]}",
                 adapter=kind, stage="action",
             )
     else:
@@ -1082,6 +1113,68 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
 
     if "未开放" in badge_text:
         return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
+
+    # 3.5 disabled 兜底 (2026-12-09 chatflowsai_win 晨批取证): 已领轮次里按钮可能
+    # 保持 disabled 但文本仍是默认「签到领取」(badge 滞后/组件水合残留),旧逻辑会
+    # 直接 click disabled 按钮 → Playwright 等 actionability 30s 超时 click_failed。
+    # 处置: 先等 enable 窗口 (SPA/iframe 水合后按钮才 enable,真机实测 ~5-8s,
+    # 2026-12-09 20:26 二次实弹: 2s+reload 重读仍 disabled,8s 窗口探测同刻可点);
+    # 窗口内变 enabled → 直接掉出分支去 click; 仍 disabled 且文案含已领/已签 →
+    # confirmed_done; 仍 disabled 且无状态 → reload 父页取新 iframe 重读一次;
+    # 依旧 disabled → 明确 button_disabled 失败, 绝不带 disabled 按钮进 click。
+    try:
+        if not await btn.is_enabled():
+            enable_deadline = time.monotonic() + 10.0
+            while time.monotonic() < enable_deadline:
+                await asyncio.sleep(1.0)
+                if await btn.count() == 0 or await btn.is_enabled():
+                    break
+                btn_text = (await btn.inner_text(timeout=1000) or "").strip()
+                if "今日已签" in btn_text or "已领取" in btn_text:
+                    return confirmed_done_result(f"sub2api 已签到 (btn disabled wait: {btn_text})", adapter=kind)
+                badge_text = (await badge.inner_text(timeout=500) or "").strip() if await badge.count() > 0 else ""
+                if "今日已签" in badge_text or "已领取" in badge_text:
+                    return confirmed_done_result(f"sub2api 已签到 (badge during wait: {badge_text})", adapter=kind)
+            if not await btn.is_enabled():
+                btn_text = (await btn.inner_text(timeout=2000) or "").strip()
+                badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
+                if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
+                    return confirmed_done_result(f"sub2api 已签到 (btn disabled late-read: {btn_text})", adapter=kind)
+                if "未开放" in badge_text:
+                    return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
+                try:
+                    await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+                except Exception:
+                    pass
+                await wait_text_ready(page, 30, adapter.ready_rounds)
+                reloaded = None
+                reload_deadline = time.monotonic() + 20.0
+                while time.monotonic() < reload_deadline:
+                    for f in page.frames:
+                        if iframe_hint in (f.url or "").lower():
+                            reloaded = f
+                            break
+                    if reloaded is not None:
+                        break
+                    await asyncio.sleep(0.5)
+                if reloaded is None:
+                    return fail_result("no_frame", detail=f"iframe ({iframe_hint}) lost after disabled-reload", adapter=kind, stage="action")
+                target_frame = reloaded
+                btn = target_frame.locator(f"#{btn_id}").first
+                badge = target_frame.locator(f"#{btn_id}-badge").first
+                await btn.wait_for(state="attached", timeout=10000)
+                btn_text = (await btn.inner_text(timeout=2000) or "").strip()
+                badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
+                if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
+                    return confirmed_done_result(f"sub2api 已签到 (disabled+reload re-read: {btn_text})", adapter=kind)
+                if not await btn.is_enabled():
+                    return fail_result(
+                        "button_disabled",
+                        detail=f"#{btn_id} still disabled after reload (btn='{btn_text}', badge='{badge_text}')",
+                        adapter=kind, stage="action",
+                    )
+    except Exception as e:
+        return fail_result("button_disabled", detail=f"disabled-state handling failed: {e}", adapter=kind, stage="action")
 
     # 4. 点击「立即签到」
     action = ActionEvidence(
