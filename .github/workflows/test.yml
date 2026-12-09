@@ -103,6 +103,8 @@ jobs:
           cache: pip
       - name: Install Python dependencies
         run: python -m pip install -r requirements.txt -r requirements-dev.txt
+      - name: Install zsh for POSIX sync-script guard tests
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends zsh
       - name: Run Linux portability smoke
         run: bash scripts/linux-smoke.sh
       - name: Run full non-runner backend test suite on Linux

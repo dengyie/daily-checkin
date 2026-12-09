@@ -34,6 +34,8 @@ data/
 # Secrets
 *.pem
 credentials*
+# 前端凭据保险箱视图是源码而非密钥，避免 credentials* 在大小写不敏感文件系统上误吞
+!frontend/src/views/CredentialsView.tsx
 probe_live.py
 probe_deep.py
 live_verify_wh_ab.py
