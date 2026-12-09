@@ -1617,7 +1617,9 @@ class FrontendStaticAssetIntegrityTests(unittest.TestCase):
                 [node, "--check", str(self.web_dir / "app.js")],
                 capture_output=True,
                 text=True,
-                timeout=15,
+                # Windows runners cold-start node.exe slowly (AV scan);
+                # 15s was observed timing out in CI (run 48315893760).
+                timeout=60,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
         self.assertGreater(len(self.style_css), 5000)
