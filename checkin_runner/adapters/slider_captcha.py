@@ -770,22 +770,30 @@ async def _91token_ensure_ui(page, site_url: str, adapter: SiteAdapter) -> bool:
 
 
 async def _91token_open_slider(page) -> str:
-    """点「立即签到」铺出安全验证弹窗. 返回 ok / already / error."""
-    clicked = await page.evaluate("""() => {
-      const b = Array.from(document.querySelectorAll('button'))
-        .filter((e) => e.getBoundingClientRect().width > 0 && !e.disabled)
-        .find((e) => (e.innerText || '').includes('立即签到'));
-      if (b) { b.click(); return true; }
-      return false;
-    }""")
-    if not clicked:
-        # 页面上没有可点的「立即签到」——多半已签到
+    """点「立即签到」铺出安全验证弹窗. 返回 ok / already / error.
+
+    goto(wait_until=commit)+wait_text_ready 只保证外壳文本,SPA 水合期间
+    「立即签到」可能未挂载或短暂 disabled,故轮询等按钮可点而非一击即判。
+    """
+    clicked = False
+    for _ in range(30):
+        clicked = await page.evaluate("""() => {
+          const b = Array.from(document.querySelectorAll('button'))
+            .filter((e) => e.getBoundingClientRect().width > 0 && !e.disabled)
+            .find((e) => (e.innerText || '').includes('立即签到'));
+          if (b) { b.click(); return true; }
+          return false;
+        }""")
+        if clicked:
+            break
         txt = await page_text(page, 500) or ""
         if "已签到" in txt or "已领取" in txt:
             return "already"
+        await page.wait_for_timeout(400)
+    if not clicked:
         return "error"
-    # 前端有最长 2 秒网络检测,再渲染 React Aria 滑块
-    for _ in range(12):
+    # 前端有最长 2 秒网络检测,再渲染 React Aria 滑块(弹窗先「加载中...」)
+    for _ in range(20):
         await page.wait_for_timeout(400)
         if await page.locator(".slider__thumb").count():
             return "ok"
@@ -1129,13 +1137,21 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         return fail_result("no_wallet_frame", detail=text[:120], adapter=kind, stage="action")
 
     # 已领态预判:「今日已领取/今日已领」(旧措辞)、「今日已打卡/今天已打卡」
-    # (2026-09-13 新措辞)。注意未签页脚注只有「本月已领」,不含「今日已领」。
+    # (2026-09-13 措辞)、「今日已签到/今天已签到」(2026-12-12 实测最新措辞:
+    # 点击成功后额度池副标题与 CTA 位均变「今日已签到」×3, 日历当日翻 ✓)。
+    # 注意未签页脚注只有「本月已领」,不含「今日已领」。
     wtext = await wf.evaluate("document.body ? document.body.innerText : ''")
     if (
         "今日已领取" in wtext or "今日已领" in wtext
         or "今日已打卡" in wtext or "今天已打卡" in wtext
+        or "今日已签到" in wtext or "今天已签到" in wtext
     ):
-        detail = "text=今日已打卡" if "已打卡" in wtext else "text=今日已领取"
+        if "已打卡" in wtext:
+            detail = "text=今日已打卡"
+        elif "已签到" in wtext:
+            detail = "text=今日已签到"
+        else:
+            detail = "text=今日已领取"
         return confirmed_done_result(detail, adapter=kind)
 
     # 找额度池「领取」按钮
@@ -1180,9 +1196,16 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     if (
         "今日已领取" in wtext2 or "今日已领" in wtext2 or "今天 +" in wtext2
         or "今日已打卡" in wtext2 or "今天已打卡" in wtext2
+        or "今日已签到" in wtext2 or "今天已签到" in wtext2
     ):
+        if "已打卡" in wtext2:
+            done_detail = "打卡成功"
+        elif "已签到" in wtext2:
+            done_detail = "签到成功"
+        else:
+            done_detail = "领取成功"
         return confirmed_done_result(
-            "打卡成功" if "已打卡" in wtext2 else "领取成功", adapter=kind,
+            done_detail, adapter=kind,
             action=ActionEvidence(
                 kind="dom_click", target="claim",
                 attempted_at=datetime.now().isoformat(timespec="seconds"),

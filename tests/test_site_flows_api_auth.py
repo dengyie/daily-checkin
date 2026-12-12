@@ -1637,6 +1637,51 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("gogo_win"), "win")
 
+    def test_yaml_registers_anytoken_entry(self):
+        """anytoken(Anytoken / anytoken.us.ci) 2026-12-10 接入:标准 New API
+        (rc.52, checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true
+        仅登录侧),签到入口 /profile「立即签到」。通用 newapi_profile 通道,
+        LinuxDO OAuth 站不登记账密,依赖共享 9222 会话。"""
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "anytoken"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 anytoken 条目")
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://anytoken.us.ci/profile")
+        self.assertTrue(a.prefer_catalog_url)
+        resolved = resolve_site("anytoken", "https://anytoken.us.ci/profile")
+        self.assertEqual(resolved.url, "https://anytoken.us.ci/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "anytoken"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 anytoken")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # LinuxDO OAuth 站(9222 共享 profile):不登记账密
+        self.assertIsNone(get_account_credential("anytoken"))
+
+    def test_anytoken_win_inherits_anytoken_catalog_entry(self):
+        """anytoken_win(台式机账号)经 inherit: anytoken 克隆 newapi_profile
+        通道,同 luminaai_win/azurekiln_win 先例;dispatch 按命名约定 pin win。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "anytoken"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "anytoken_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 anytoken 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 anytoken_win 条目(inherit: anytoken)")
+        self.assertEqual(win.kind, "newapi_profile")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("anytoken_win"), "win")
+
     def test_yaml_registers_gogo_entry(self):
         """gogo(轻享AI,Sub2API 系 /api/v1 端点族)纯 UI 通道:API 要 Bearer,
         禁用 signin_api;补签按钮分离,already 断言不含宽词「签到」。"""

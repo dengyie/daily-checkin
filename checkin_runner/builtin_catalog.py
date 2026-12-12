@@ -1329,6 +1329,16 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # 标准 New API(checkin_enabled=true, linuxdo_oauth=true, quota_per_unit=500000),
     # 签到入口 /profile「立即签到」。通用 newapi_profile(同 birdman/gy 先例)。
     _N("ximupowers", "https://ai.ximupowers.tech/profile", prefer_catalog_url=True),
+    # anytoken(Anytoken / anytoken.us.ci)—— 2026-12-10 接入,mac 节点。
+    # 标准 New API(rc.52, checkin_enabled=true, linuxdo_oauth=true,
+    # turnstile_check=true 仅登录侧, quota_per_unit=500000),签到入口
+    # /profile「立即签到」。通用 newapi_profile(同 birdman/ximupowers 先例)。
+    _N("anytoken", "https://anytoken.us.ci/profile", prefer_catalog_url=True),
+    # opsuse(七月公益 / opsuse.me)—— 2026-12-11 接入,mac 节点。
+    # 标准 New API(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=false,
+    # quota_per_unit=500000),签到入口 /profile「立即签到」。
+    # 通用 newapi_profile(同 birdman/ximupowers/anytoken 先例)。
+    _N("opsuse", "https://opsuse.me/profile", prefer_catalog_url=True),
 ]
 
 

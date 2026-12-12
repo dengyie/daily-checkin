@@ -74,6 +74,22 @@ class TestMulinkClaimSelector(unittest.TestCase):
         self.assertIn('"今日已打卡" in wtext2', src)
         self.assertIn('"今天已打卡" in wtext2', src)
 
+    def test_mulink_accepts_yiqiandao_done_cues(self):
+        """2026-12-12 措辞改版回归:成功态文案变为「今日已签到」。
+
+        实证(生产 run #1870, 2026-12-12T15:09):点击「签到」成功后页面显示
+        「今日已签到」×3、本周期领取次数 103→104、已领 28.61→30.38、日历当日
+        翻 ✓ —— 签到实际成功,但旧确认门只认 已领取/已打卡 措辞,误判
+        FAIL:no_confirm。预判(wtext)与确认门(wtext2)都必须收录 已签到 措辞。
+        """
+        src = runner_source()
+        self.assertIn('"今日已签到" in wtext', src)
+        self.assertIn('"今天已签到" in wtext', src)
+        self.assertIn('"今日已签到" in wtext2', src)
+        self.assertIn('"今天已签到" in wtext2', src)
+        # 确认门 detail 分支也要有 已签到 措辞(签到成功)
+        self.assertIn('done_detail = "签到成功"', src)
+
     def test_mulink_supports_no_iframe_in_page_modal_and_next_url(self):
         """2026-10-08 前端 SPA 架构改版回归:
         支持 /next?app=wallet 直达与 No-IFrame 内嵌模态卡片 (顶级 document)。

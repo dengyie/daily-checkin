@@ -928,7 +928,9 @@ async def _yunzhi_api(page, method: str, api_path: str, token: str, device_no: s
     再对最终体计算头签名 —— 与前端「调用方先加 sign、拦截器后算头签名」时序一致。
     """
     body = None
-    if body_params:
+    # 注意 `is not None`: lobster/pool/byUser 等新接口无体 POST 会「系统异常」,
+    # 空参也必须带 timestamp+体签名(与前端一致, 2026-12-12)
+    if body_params is not None:
         body = dict(body_params)
         body["timestamp"] = int(time.time() * 1000)
         body["sign"] = _yunzhi_md5_sign(body)
@@ -991,10 +993,28 @@ def _yunzhi_check_business(resp: dict, what: str) -> tuple[dict, str]:
     if status != 200:
         return {}, f"{what}: HTTP {status}"
     code = data.get("code")
-    if code not in (0, 200):
+    # 新接口族(如 member/vendor/user/list)业务码是字符串形态 "0"/"200"
+    code_norm = code.strip() if isinstance(code, str) else code
+    try:
+        code_ok = code_norm in (0, 200) or int(code_norm) in (0, 200)
+    except (TypeError, ValueError):
+        code_ok = False
+    if not code_ok:
         msg = str(data.get("message") or f"code={code}")
         return data, f"{what}: {msg}"
-    return data.get("data") or {}, ""
+    inner = data.get("data")
+    # 双层包裹: data 仍是 {code,message,data} 时剥一层(2026-12-12 vendor/user/list 实测)
+    if isinstance(inner, dict) and "code" in inner and "data" in inner and "message" in inner:
+        inner_code = inner.get("code")
+        inner_norm = inner_code.strip() if isinstance(inner_code, str) else inner_code
+        try:
+            inner_ok = inner_norm in (0, 200) or int(inner_norm) in (0, 200)
+        except (TypeError, ValueError):
+            inner_ok = False
+        if inner_ok:
+            return inner.get("data") or {}, ""
+        return data, f"{what}: {inner.get('message') or f'code={inner_code}'}"
+    return inner or {}, ""
 
 
 def _yunzhi_device_balance_evidence(bd: dict) -> BalanceEvidence | None:
@@ -1017,6 +1037,38 @@ def _yunzhi_device_balance_evidence(bd: dict) -> BalanceEvidence | None:
         source="api",
         captured_at=datetime.now().isoformat(timespec="seconds"),
     )
+
+
+def _yunzhi_vendor_balance_evidence(ven: dict | list) -> BalanceEvidence | None:
+    """从 member/vendor/user/list 响应提取云机会员有效期 (2026-12-12 接口退役降级).
+
+    benefit/user/benefit 已于 2026-12-12 退役(全参数一律「权益不存在或已过期」码 1017),
+    前端改查 member/vendor/user/list: data[] 各维度会员, vendorName=cloud-device 行
+    即「云机会员」, memberId=云机编号, expireTime 为真实云机有效期。
+    注意: lobster/pool/byUser 的 expireTime 是「龙虾会员」维度, 与云机无关, 勿用。
+    _yunzhi_check_business 剥层后传入的是 data 数组(list), 兼容 dict 包裹两种形态。
+    raw_text 格式与 _yunzhi_device_balance_evidence 一致, 面板卡片展示不变。
+    """
+    if isinstance(ven, dict):
+        rows = ven.get("data") if isinstance(ven.get("data"), list) else ven.get("dataList") or []
+    elif isinstance(ven, list):
+        rows = ven
+    else:
+        return None
+    for row in rows:
+        if not isinstance(row, dict) or row.get("vendorName") != "cloud-device":
+            continue
+        if row.get("status") != 1:
+            continue
+        exp = str(row.get("expireTime") or "").strip()
+        if not exp:
+            continue
+        return BalanceEvidence(
+            raw_text=f"有效期至 {exp}",
+            source="api",
+            captured_at=datetime.now().isoformat(timespec="seconds"),
+        )
+    return None
 
 
 def _yunzhi_load_external_token(site_name: str) -> tuple[str, str, Path | None]:
@@ -1230,6 +1282,43 @@ async def yunzhi_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
             break
 
     if det_err:
+        # 2026-12-12 站方接口退役: benefit/user/benefit 全参数(含空参)一律
+        # 「权益不存在或已过期」(业务码 1017), 前端 SPA 已改调新接口族。
+        # 弹窗领取(签到本体)仍走旧链路且正常 → 降级: 从 member/vendor/user/list
+        # 取 vendorName=cloud-device(云机会员)的 expireTime 作真实有效期证据。
+        # 注意勿用 lobster/pool/byUser 的 expireTime——那是「龙虾会员」(cloud-lobster)
+        # 的维度, 与云机有效期无关(实测双端差 3 天/相差悬殊, 2026-12-12 踩坑)。
+        if "权益不存在或已过期" in det_err:
+            ven = await _yunzhi_api(
+                page, "POST", "/api/benefit/member/vendor/user/list", token, device_no,
+                body_params={},
+            )
+            _update_token(ven.get("_authorization"))
+            ven_data, ven_err = _yunzhi_check_business(ven, "benefit/member/vendor/user/list")
+            if _yunzhi_is_auth_err(ven_err) or ven.get("_http_status") in (401, 403):
+                return fail_result("auth_required", detail=ven_err or det_err, adapter=kind, stage="auth")
+            balance = None if ven_err else _yunzhi_vendor_balance_evidence(ven_data)
+            if balance is None:
+                # 新接口也拿不到在保证据 → 才是真失败(服务端异常/云机掉保)
+                return fail_result(
+                    "error",
+                    detail=f"{popup_note}; {det_err}; 降级查询云机会员也失败: {ven_err or '响应无 cloud-device expireTime'}",
+                    adapter=kind,
+                )
+            # 新接口确认云机在保: 弹窗已领 → OK; 弹窗无可领 → ALREADY(带在保证据)
+            detail = f"{popup_note}; 旧权益接口已退役, 云机会员在保({balance.raw_text})"
+            if is_fresh_claimed:
+                return ok_result(
+                    "OK", adapter=kind, detail=detail, balance=balance,
+                    confirmation=dom_confirmation(detail, done_state=True),
+                    pre_state="PENDING", post_state="DONE", transition="PENDING_TO_DONE",
+                    attribution="runner",
+                )
+            return ok_result(
+                "ALREADY", adapter=kind, detail=detail, balance=balance,
+                confirmation=dom_confirmation(detail, done_state=True),
+                pre_state="DONE", post_state="DONE", transition="NONE", attribution="precheck",
+            )
         fail_detail = f"{popup_note}; {det_err}" if popup_note else det_err
         return fail_result("error", detail=fail_detail, adapter=kind)
 

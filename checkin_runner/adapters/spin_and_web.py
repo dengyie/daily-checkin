@@ -137,6 +137,9 @@ async def bohe_click_spin(page) -> CheckinResult:
 
 
 _MENGMA_DRAW_SELECTORS = [
+    # 2026-12-11 站方改版：按钮文案「开启幸运盲盒」→「开启盲盒」，补精确词
+    # （宽词「盲盒」会命中奖池说明等非按钮元素，用 has-text 整词锚定）。
+    'button:has-text("开启盲盒")',
     'button:has-text("开启幸运盲盒")',
     'button:has-text("幸运盲盒")',
 ]
@@ -159,7 +162,15 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     print(f"  mengmaai flow: {adapter.name}", flush=True)
 
     def _sign_done(text: str) -> bool:
-        return "今日盲盒已开启" in text or bool(confirm_signal(text))
+        # 2026-12-11 站方改版：已签态从「今日盲盒已开启」翻成「已签到」+
+        # 独立卡片「今日已开启 / 每日开盒次数 N」——旧判定只认「今日盲盒已
+        # 开启」/confirm_signal，已签页两处都判 False → no_button/no_confirm
+        # 误报（当日实签成功、盲盒步被跳过）。认齐已签态文案族：「已签到」
+        # 是按钮翻态词（未签页无），「今日已开启」是卡片 done 词；均以
+        # mengmaai 站文本为域，无跨站假阳性风险（mengmaai 专属 flow）。
+        if "今日盲盒已开启" in text or bool(confirm_signal(text)):
+            return True
+        return bool(re.search(r"已签到|今日已开启", text))
 
     # --- 导航（整流程 dispatch 在 goto 之前被调用,同 arkengine）---
     try:
