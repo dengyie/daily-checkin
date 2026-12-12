@@ -1339,6 +1339,26 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # quota_per_unit=500000),签到入口 /profile「立即签到」。
     # 通用 newapi_profile(同 birdman/ximupowers/anytoken 先例)。
     _N("opsuse", "https://opsuse.me/profile", prefer_catalog_url=True),
+    # novalyte(Huan api / api.novalyte.cn)—— 2026-12-12 接入,mac 节点。
+    # Sub2API 系自研网关变体(/api/status 404 非 New API,无 operations-ui
+    # iframe,与 sub2api.0api.me 不同构):/custom/checkin.js 右下角浮窗
+    # .s2c-check,未签「每日签到 ¥0.5–¥2」→ 已签「今日已签到」(disabled)。
+    # 底层 GET /api/checkin/status + POST /api/checkin(409 ALREADY 幂等)要
+    # Bearer(localStorage.auth_token)→ 禁 signin_api,纯 UI 通道页面自取
+    # token(同 apifuli/apikey.casa 先例)。
+    _B(
+        "novalyte",
+        "https://api.novalyte.cn/dashboard",
+        signs=[
+            'button:has-text("每日签到")',
+            '.s2c-check:not([disabled])',
+        ],
+        already=[
+            'button:has-text("今日已签到")',
+            'text=今日已签到',
+        ],
+        prefer_catalog_url=True,
+    ),
 ]
 
 

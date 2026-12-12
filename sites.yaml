@@ -2229,3 +2229,23 @@ sites:
     url: https://opsuse.me/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # novalyte(Huan api / api.novalyte.cn)—— 2026-12-12 接入,mac 节点(9222 已登录,
+  # 用户手点首签实证 reward ¥1.11 / balance ¥11.11 / cap ¥20)。Sub2API 系自研
+  # 网关变体:/api/status 404 非 New API(同 apifuli 判据),且**无 operations-ui
+  # iframe**(与 sub2api.0api.me 不同构,不能复用 sub2api flow)。签到入口是站方
+  # /custom/checkin.js 注入的右下角浮窗按钮 .s2c-check:未签「每日签到 ¥0.5–¥2」
+  # (enabled)→ 已签「今日已签到」(disabled);底层 GET /api/checkin/status +
+  # POST /api/checkin(重复 409 ALREADY_CHECKED_IN 幂等),API 要 Bearer
+  # (localStorage.auth_token)→ 禁走 signin_api,纯 UI 通道让页面自取 token
+  # (同 apifuli/apikey.casa 先例)。prefer_catalog_url: 防 SPA 内部
+  # /dashboard→/keys 重定向后任务/DB 旧 URL 回写覆盖。
+  - name: 'novalyte'
+    url: https://api.novalyte.cn/dashboard
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("每日签到")'
+      - '.s2c-check:not([disabled])'
+    already:
+      - 'button:has-text("今日已签到")'
+      - 'text=今日已签到'

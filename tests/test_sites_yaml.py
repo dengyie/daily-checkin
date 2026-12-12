@@ -3031,6 +3031,45 @@ class TestSitesYaml(unittest.TestCase):
         # LinuxDO OAuth 站(9222 共享 profile):不登记账密
         self.assertIsNone(get_account_credential("opsuse"))
 
+    def test_yaml_registers_novalyte_entry(self):
+        """novalyte(Huan api / api.novalyte.cn) 2026-12-12 接入:Sub2API 系
+        自研网关变体(/api/status 404 非 New API),无 operations-ui iframe
+        (与 sub2api.0api.me 不同构),签到入口是 /custom/checkin.js 注入的
+        右下角浮窗 .s2c-check:未签「每日签到 ¥0.5–¥2」/ 已签「今日已签到」
+        (disabled)。底层 GET /api/checkin/status + POST /api/checkin
+        (409 ALREADY_CHECKED_IN 幂等)要 Bearer(localStorage.auth_token)
+        → 禁走 signin_api,纯 UI 通道让页面自取 token(同 apifuli/apikey.casa
+        先例),不登记账密。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "novalyte"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 novalyte 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://api.novalyte.cn/dashboard")
+        self.assertEqual(a.signin_api, "", "API 要页面自取 Bearer,不得硬编码 signin_api")
+        self.assertTrue(a.prefer_catalog_url, "钉 yaml URL,防 SPA 重定向后旧地址回灌")
+        # signs 锚定未签文案「每日签到」;宽词「签到」会命中已签按钮,禁用。
+        self.assertIn('button:has-text("每日签到")', a.sign_selectors)
+        self.assertIn("今日已签到", " ".join(a.already_selectors))
+        resolved = resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+        self.assertEqual(resolved.kind, "browser")
+        self.assertEqual(resolved.url, "https://api.novalyte.cn/dashboard")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "novalyte"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 novalyte")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # Bearer 在页面 localStorage:不登记账密
+        self.assertIsNone(get_account_credential("novalyte"))
+
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:
         Filament/Laravel 面板(英文 UI),session 登录复用 9222 共享 profile
