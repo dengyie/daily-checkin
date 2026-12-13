@@ -363,6 +363,9 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # 已签「今日已签到 +N」aria-disabled=true(is_disabled 覆盖 aria-disabled,
     # 实测 True);已签卡 hint「今天已签到，获得 N 鱼币，明天再来」。手机号登录,
     # 共享 9222 已登录。奖励 10 鱼币/天,连续 7 天 +20;同网络名额有限。
+    # 2026-12-13 补 login_prep_selectors: 账密兜底(12-05 登记账密)从未真正
+    # 触发——登录页默认停在「验证码登录」tab,密码框不可见,探测必 NO_BUTTON
+    # (12-01/02/04/13 auth_required 全是这个根因)。先点「密码登录」tab 再探测。
     _B(
         "minekuai",
         "https://minekuai.cn/membership",
@@ -377,6 +380,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         prefer_catalog_url=True,
         ready_rounds=20,
         kind="browser",
+        login_prep_selectors=['button:text-is("密码登录")'],
     ),
     # gemai(api.gemai.cc, 哈基米API站):New API 系账密登录站,登录卡在 /sign-in
     # (/login 直接 404,2026-08-26 CDP 实测),账号 input[name=username] +
@@ -1359,6 +1363,12 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
     ),
+    # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(9222 已登录,
+    # 页面实证今日已签「今天 +$90.33」)。标准 New API rc.52(checkin_enabled=
+    # true, quota_per_unit=500000):全 OAuth 关闭仅账密登录(linuxdo_oauth=
+    # false),共享 profile 会话已由用户手动建立,通用 newapi_profile 零新代码
+    # (同 opsuse/ximupowers/anytoken 先例),签到入口 /profile「立即签到」。
+    _N("lblb", "https://api1.lblb.eu/profile", prefer_catalog_url=True),
 ]
 
 

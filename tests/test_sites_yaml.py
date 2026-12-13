@@ -1808,7 +1808,10 @@ class TestSitesYaml(unittest.TestCase):
         """minekuai(麦块云 / minekuai.cn) 2026-11-19 接入:自研 SPA,签到在
         /membership 会员中心「每日签到」卡;未签 button.ck-go「签到 +N 鱼币」,
         已签变「今日已签到 +N」且 aria-disabled=true;已签卡 hint「今天已签到」。
-        共享 9222 手机号会话已登录,不登记账密。"""
+        共享 9222 手机号会话已登录。2026-12-13 补 login_prep_selectors:登录页
+        默认停在「验证码登录」tab,密码框不可见,账密兜底(12-05 登记账密)探测
+        必 NO_BUTTON 从未真正触发(12-01/02/04/13 auth_required 根因);先点
+        「密码登录」tab 切出密码框。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -1824,6 +1827,8 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(a.kind, "browser")
         self.assertEqual(a.url, "https://minekuai.cn/membership")
         self.assertTrue(a.prefer_catalog_url)
+        # 2026-12-13: 账密兜底前置 tab 切换——没有它密码框不可见,兜底形同虚设
+        self.assertIn('button:text-is("密码登录")', " ".join(a.login_prep_selectors))
         # 未签态按钮:ck-go「签到 +N 鱼币」;排除已签态文案防复点
         self.assertIn('button.ck-go:has-text("签到")', " ".join(a.sign_selectors))
         # 已签态:「今日已签到 +N」aria-disabled=true + hint「今天已签到」
@@ -1838,7 +1843,10 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(builtin_entry.url, "https://minekuai.cn/membership")
         self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
         self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
-        # 手机号登录态在共享 9222 浏览器:不登记账密
+        # 账密兜底字段与 yaml 条目等价
+        self.assertEqual(builtin_entry.login_prep_selectors, a.login_prep_selectors)
+        # 账密登记与否属 vault doc(私密),测试与真实凭据文档解耦:fixture 无
+        # minekuai → None。生产侧已登记 签到公益站账密.md(2026-12-05)。
         self.assertIsNone(get_account_credential("minekuai"))
 
     def test_yaml_registers_yeelo_v2_entry(self):
@@ -3069,6 +3077,40 @@ class TestSitesYaml(unittest.TestCase):
             self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
         # Bearer 在页面 localStorage:不登记账密
         self.assertIsNone(get_account_credential("novalyte"))
+
+    def test_yaml_registers_lblb_entry(self):
+        """lblb(天使API / api1.lblb.eu) 2026-12-13 接入:标准 New API
+        (/api/status 实证 system_name=天使API、version v1.0.0-rc.52、
+        checkin_enabled=true、quota_per_unit=500000)。**全 OAuth 关闭仅账密
+        登录**(linuxdo_oauth=false,与 opsuse 系不同),9222 共享 profile
+        会话已由用户手动建立,签到入口 /profile「立即签到」→ 通用
+        newapi_profile 零新代码(同 opsuse/ximupowers/anytoken 先例),
+        不登记账密。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "lblb"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 lblb 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "newapi_profile")
+        self.assertEqual(a.url, "https://api1.lblb.eu/profile")
+        self.assertTrue(a.prefer_catalog_url, "钉 yaml URL,防 SPA 重定向后旧地址回灌")
+        resolved = resolve_site("lblb", "https://api1.lblb.eu/profile")
+        self.assertEqual(resolved.kind, "newapi_profile")
+        self.assertEqual(resolved.url, "https://api1.lblb.eu/profile")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "lblb"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 lblb")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        # 账密登录已由用户手动建立会话:不登记账密
+        self.assertIsNone(get_account_credential("lblb"))
 
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:

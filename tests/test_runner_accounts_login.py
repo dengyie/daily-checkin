@@ -125,6 +125,92 @@ class TestAccountLoginFlow(unittest.TestCase):
         )
         self.assertEqual(res, "NO_BUTTON")
 
+    def test_login_prep_clicks_tab_before_password_probe(self):
+        """login_prep_selectors: 密码框藏在非默认 tab 时先点切换再探测。
+
+        minekuai 2026-12-13: 登录页默认停在「验证码登录」tab,密码框不可见 →
+        探测必 NO_BUTTON,账密兜底从未真正触发(12-01/02/04/13 auth_required
+        根因)。配置 prep 后应先点击 tab 按钮再探测到密码框。
+        """
+        clicks = []
+
+        class PrepPage:
+            def locator(self, sel):
+                class Loc:
+                    @property
+                    def first(self):
+                        return self
+
+                    async def is_visible(self, timeout=None):
+                        return True
+
+                    async def click(self, timeout=None, force=False):
+                        clicks.append(sel)
+
+                    async def fill(self, value, timeout=None):
+                        return None
+                return Loc()
+
+        def fake_get(name):
+            return ("18625866682", "pw-not-real")
+
+        async def fake_fill(page, selectors, value, timeout_each=800):
+            return selectors[0]
+
+        adapter = self.m.SiteAdapter(
+            name="minekuai", url="https://minekuai.cn/membership",
+            login_prep_selectors=['button:text-is("密码登录")'],
+        )
+
+        async def fake_url(page):
+            return "https://minekuai.cn/login"  # 提交后仍停在登录页 → 校验 FAIL
+
+        async def fake_text(page, n=600):
+            return "验证码登录 密码登录 登录"
+
+        with mock.patch.object(self.m, "page_url", fake_url), \
+             mock.patch.object(self.m, "page_text", fake_text), \
+             mock.patch.object(self.m, "LOGIN_VERIFY_POLL_S", 0.01):
+            res = self.m.asyncio.run(
+                self.m.try_account_login_if_needed(
+                    PrepPage(), adapter, _get_credential=fake_get, _fill_first_visible=fake_fill
+                )
+            )
+        # prep tab 点击先于探测;之后走完填表+submit 点击(→ FAIL 是 submit 后
+        # 校验失败,而非 NO_BUTTON 早期放弃)
+        self.assertEqual(clicks[0], 'button:text-is("密码登录")')
+        self.assertEqual(res, "FAIL")
+
+    def test_login_prep_empty_is_zero_behavior_change(self):
+        """未配置 prep 的既有站:不点击任何 tab,行为与改动前完全一致。"""
+        clicks = []
+
+        class NoPrepPage:
+            def locator(self, sel):
+                class Loc:
+                    @property
+                    def first(self):
+                        return self
+
+                    async def is_visible(self, timeout=None):
+                        return False  # 密码框不可见 → NO_BUTTON
+
+                    async def click(self, timeout=None, force=False):
+                        clicks.append(sel)
+                return Loc()
+
+        def fake_get(name):
+            return ("user", "pw")
+
+        adapter = self.m.SiteAdapter(name="百倍", url="https://sub.100xlabs.space/login")
+        res = self.m.asyncio.run(
+            self.m.try_account_login_if_needed(
+                NoPrepPage(), adapter, _get_credential=fake_get
+            )
+        )
+        self.assertEqual(clicks, [], "未配置 prep 不得点击任何东西")
+        self.assertEqual(res, "NO_BUTTON")
+
     def test_password_type_text_name_pw_fallback_proceeds_to_fill(self):
         # columbina 2026-08-26: 密码框 input[name=password] type=text(非 type=password)。
         # 只认 type=password 会漏掉 → NO_BUTTON; add name=password 兜底后应继续到 fill。

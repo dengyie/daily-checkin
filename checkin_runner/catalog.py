@@ -90,6 +90,7 @@ def _adapter_from_yaml_entry(
             login_url = entry.get("login_url", base.login_url)
             iframe_url_hint = entry.get("iframe_url_hint", base.iframe_url_hint)
             iframe_btn_id = entry.get("iframe_btn_id", base.iframe_btn_id)
+            login_prep = entry.get("login_prep_selectors", base.login_prep_selectors)
             return replace(
                 base,
                 name=name,
@@ -103,6 +104,7 @@ def _adapter_from_yaml_entry(
                 login_url=login_url,
                 iframe_url_hint=str(iframe_url_hint or ""),
                 iframe_btn_id=str(iframe_btn_id or ""),
+                login_prep_selectors=list(login_prep or []),
             )
         # inherit was declared but the base could not be resolved: never fall
         # through to the url branch below (it would raise a bare KeyError for
@@ -548,6 +550,7 @@ def _adapter_from_yaml_entry(
         trust_cta_has_text=bool(entry.get("trust_cta_has_text", False)),
         login_url=entry.get("login_url", ""),
         site_timeout_s=site_timeout,
+        login_prep_selectors=list(entry.get("login_prep_selectors") or []),
     )
 
 

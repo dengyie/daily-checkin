@@ -89,6 +89,11 @@ class SiteAdapter:
     # /login→/sign-in 重定向所以不需要。_ensure_account_logged_in 用该值
     # override 派生 URL(缺省回退到 /login 派生)。
     login_url: str = ""
+    # 账密兜底前置动作:密码框藏在非默认 tab 时(minekuai 登录页默认停在
+    # 「验证码登录」,密码框不可见 → 探测 NO_BUTTON 静默放弃,12-01/02/04/13
+    # auth_required 全是这个根因),探测 input[type=password] 前先逐个点击这些
+    # 选择器切出密码 tab。空列表 = 无前置动作(全部既有站零行为变化)。
+    login_prep_selectors: list[str] = field(default_factory=list)
     # Per-site wall clock override; 0 means "use the batch default (SITE_TIMEOUT_S)".
     # 需要每次都强制重登录的站(xmiaom)必须留出两轮 SSO 的预算, 否则第一次
     # 超时后的重试会被站点级计时器直接砍断。
@@ -167,6 +172,7 @@ def _B(
     site_timeout_s: float = 0.0,
     iframe_url_hint: str = "",
     iframe_btn_id: str = "",
+    login_prep_selectors: list[str] | None = None,
     ) -> SiteAdapter:
     return SiteAdapter(
         name=name,
@@ -198,6 +204,7 @@ def _B(
         site_timeout_s=site_timeout_s,
         iframe_url_hint=iframe_url_hint,
         iframe_btn_id=iframe_btn_id,
+        login_prep_selectors=list(login_prep_selectors or []),
     )
 
 

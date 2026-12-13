@@ -2023,11 +2023,17 @@ sites:
   # 登录 API 实证: POST /app/auth/login {grantType:password, phone, password,
   # clientId:428a…} (auth:!1 公开端点);登录表单手机号 input 由
   # ACCOUNT_FIELD_SELECTORS 的 placeholder*='手机号' 命中。
+  # 2026-12-13 补 login_prep_selectors: 登录页默认停在「验证码登录」tab,
+  # 密码框不可见 → 探测必 NO_BUTTON,上述兜底从未真正触发(12-01/02/04/13
+  # auth_required 全是这个根因)。先点「密码登录」tab 切出密码框再探测;
+  # 登录表单 #phone/#pwd,无验证码(验证码登录 tab 才有算术 captcha)。
   - name: 'minekuai'
     url: https://minekuai.cn/membership
     kind: browser
     prefer_catalog_url: true
     ready_rounds: 20
+    login_prep_selectors:
+      - 'button:text-is("密码登录")'
     signs:
       - 'button.ck-go:has-text("签到")'
       - 'button:has-text("今日签到"):not(:disabled)'
@@ -2257,3 +2263,15 @@ sites:
     already:
       - 'button:has-text("今日已签到")'
       - 'text=今日已签到'
+  # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(9222 已登录,
+  # 页面实证今日已签「今天 +$90.33」)。标准 New API:/api/status 实证
+  # system_name=天使API、version v1.0.0-rc.52、checkin_enabled=true、
+  # quota_per_unit=500000;**全 OAuth 关闭仅账密登录**(linuxdo_oauth=false,
+  # 与 opsuse 系不同),共享 profile 会话已由用户手动建立,通用 newapi_profile
+  # 零新代码(同 opsuse/ximupowers/anytoken 先例),签到入口 /profile
+  # 「立即签到」。prefer_catalog_url: 防 SPA 内部重定向后任务/DB 旧 URL
+  # 回写覆盖。
+  - name: 'lblb'
+    url: https://api1.lblb.eu/profile
+    kind: newapi_profile
+    prefer_catalog_url: true

@@ -1128,6 +1128,20 @@ async def try_account_login_if_needed(
     # 注意: 有的 New API 系把密码框渲染成 type=text(name=password)(columbina
     # 2026-08-26 inspect: input[name=password] type=text)。若只认 type=password
     # 会漏掉该站 → 用 input[name='password'] 兜底(type=text 也命中)。
+    # 前置 tab 切换(login_prep_selectors):有的登录页默认停在验证码/扫码 tab,
+    # 密码框不可见 → 探测必 NO_BUTTON,账密兜底形同虚设(minekuai 12-01/02/04/13
+    # auth_required 的根因)。配置了 prep 选择器就先逐个点击,切出密码 tab 再探测。
+    prep = list(getattr(adapter, "login_prep_selectors", []) or [])
+    if prep:
+        for sel in prep:
+            try:
+                loc = page.locator(sel).first
+                if await loc.is_visible(timeout=1000):
+                    await loc.click(timeout=2000)
+                    await asyncio.sleep(0.8)
+                    break  # 一次成功切换即够,不必全点
+            except Exception:
+                continue
     try:
         pw_loc = page.locator("input[type='password']").first
         pw_visible = await pw_loc.is_visible(timeout=1000)
