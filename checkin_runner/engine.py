@@ -243,6 +243,61 @@ from checkin_runner.adapters.direct_api import (
     yunzhi_checkin,
 )
 
+
+async def _postclick_blocked(page, adapter: SiteAdapter) -> bool:
+    """点击业务按钮后是否需要进入人机等待。
+
+    ``captcha_blocking`` 之外再认一种：New API 系签到先发不带 token 的请求、被拒后才弹
+    「安全验证」，控件这时才懒加载——不挡签到按钮，文案里也没有「人机验证」，既有判定
+    认不出来，打码站就永远接不到。只认这次点击之后才渲染的控件 / 还在加载的 api.js，
+    页面自带的常驻 widget 不算；且只在配了同出口 ``CF_SOLVER_PROXY`` 时启用——这类
+    弹窗的站点校验 token 的出口 IP，不配代理买了一定被拒（``cf_solver.lazy_modal_enabled``）。
+    """
+    if await captcha_blocking(page):
+        return True
+    if not cf_solver.lazy_modal_enabled():
+        return False
+    try:
+        if not await cf_solver.awaiting_token(page, after_click=True):
+            return False
+        # 「页面在等一枚 token」只说明有这个控件：签到其实已经成功的页面不能进来买 token
+        # （成功后还留着控件的站点会被白买一枚、还把成功改判成 interactive）。
+        if is_valid_checkin_confirm(await page_text(page, 900)):
+            return False
+        return not await already_done(
+            page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+        )
+    except Exception:
+        return False
+
+
+async def _run_site_with_timeout(coro, timeout: float, page) -> CheckinResult:
+    """``asyncio.wait_for`` 的站点版：打码站花掉的时间（等控件渲染 + 求解）不占站点 wall clock。
+
+    慢 Cloudflare 的日子，点击后弹窗里的控件十几秒才渲染、再交给打码站求解十几秒，
+    固定的站点预算会把一次就要成功的签到掐断（求解还在跑，额度照扣）。顺延的只有
+    ``cf_solver.charged_seconds`` 记下的那部分——等控件加载有上限、每页最多解 2 次、
+    每次求解有超时——其余路径的预算与 ``wait_for`` 一字不差。
+    """
+    task = asyncio.ensure_future(coro)
+    deadline = time.monotonic() + timeout
+    try:
+        while True:
+            left = deadline + cf_solver.charged_seconds(page) - time.monotonic()
+            if left <= 0:
+                raise asyncio.TimeoutError
+            done, _pending = await asyncio.wait({task}, timeout=left)
+            if done:
+                return task.result()
+    except BaseException:
+        if not task.done():
+            task.cancel()
+            try:
+                await task
+            except BaseException:
+                pass
+        raise
+
 async def _click_cta_and_confirm(
     page, btn, used, adapter: SiteAdapter, action: ActionEvidence,
     attempt: int = 0,
@@ -262,6 +317,11 @@ async def _click_cta_and_confirm(
             adapter=kind,
             stage="protection",
         )
+    # 记下这一刻的 widget 序号基线：点击之后才渲染的 Turnstile 才是这次点击触发的验证
+    try:
+        await cf_solver.note_cta_click(page)
+    except Exception as exc:
+        print(f"  cf-solver: click note failed ({type(exc).__name__})", flush=True)
     # Announcement dialogs (cngov 系统公告) open over the page and swallow the
     # CTA click, so the check-in POST never fires. Close them before clicking.
     await dismiss_obstructing_dialogs(page, stage="pre_click")
@@ -313,10 +373,10 @@ async def _click_cta_and_confirm(
     # over to wait_out_captcha instead of misreporting FAIL:no_confirm.
     captcha_recovery_attempted = False
     for _ in range(10):
-        if not captcha_recovery_attempted and await captcha_blocking(page):
+        if not captcha_recovery_attempted and await _postclick_blocked(page, adapter):
             captcha_recovery_attempted = True
             print("  captcha appeared after click → wait for human/auto clear", flush=True)
-            cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0))
+            cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0), after_click=True)
             if cap == "INTERACTIVE":
                 return fail_result(
                     "interactive",
@@ -1950,9 +2010,9 @@ async def run(argv: list[str] | None = None) -> int:
                         )
                     else:
                         try:
-                            result = await asyncio.wait_for(
+                            result = await _run_site_with_timeout(
                                 checkin_on_page(page, adapter, browser=browser),
-                                timeout=effective_site_timeout,
+                                effective_site_timeout, page,
                             )
                         except asyncio.TimeoutError:
                             print(

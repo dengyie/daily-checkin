@@ -114,6 +114,9 @@ def _cf_solver_knobs() -> dict[str, object]:
         "CF_SOLVER_TIMEOUT_S": float(os.environ.get("CF_SOLVER_TIMEOUT_S", "60")),
         # 被动优先：先给本机 widget 一个自愈窗口，仍被挡才调白鸽（成功即计费）。
         "CF_SOLVER_PASSIVE_WAIT_S": float(os.environ.get("CF_SOLVER_PASSIVE_WAIT_S", "6")),
+        # 点击后弹窗里的 Turnstile 控件等多久算「加载完」：api.js 已插入但没加载完时，
+        # 最多等到这个时刻才把控件交给打码站（从进入人机等待算起；这段时间不占站点超时）。
+        "CF_SOLVER_RENDER_WAIT_S": float(os.environ.get("CF_SOLVER_RENDER_WAIT_S", "60")),
         # 配额保护：每轮（进程）最多调用次数；连续 N 次 token 被站点拒收即熔断本轮。
         "CF_SOLVER_MAX_CALLS": int(os.environ.get("CF_SOLVER_MAX_CALLS", "40")),
         "CF_SOLVER_REJECT_BREAKER": int(os.environ.get("CF_SOLVER_REJECT_BREAKER", "3")),

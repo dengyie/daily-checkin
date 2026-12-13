@@ -279,8 +279,12 @@ class TestRobustnessAdditions(_CleanEnvMixin, unittest.TestCase):
         self.assertIn("for attempt in range(max(1, CONNECT_RETRIES))", src)
         self.assertIn("async def ensure_connected", src)
         self.assertIn("async def browser_alive", src)
-        # per-site timeout wraps the whole check-in call and maps to reason=timeout
-        self.assertIn("asyncio.wait_for(\n                                checkin_on_page", src)
+        # per-site timeout wraps the whole check-in call and maps to reason=timeout.
+        # 2026-12-14 起 wait_for 换成 _run_site_with_timeout：语义不变，只有记在
+        # cf_solver.charged_seconds 上的打码站耗时（等控件渲染 + 求解）会让预算顺延。
+        self.assertIn("_run_site_with_timeout(\n                                checkin_on_page", src)
+        self.assertIn("async def _run_site_with_timeout", src)
+        self.assertIn("cf_solver.charged_seconds(page)", src)
         self.assertIn("--site-timeout", src)
         self.assertIn('fail_result(\n                                "timeout"', src)
 

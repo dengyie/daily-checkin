@@ -354,7 +354,9 @@ async def _cf_gate_cleared(page) -> bool:
     return False
 
 
-async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
+async def wait_out_captcha(
+    page, max_s: float = CAPTCHA_WAIT_S, *, after_click: bool = False,
+) -> str | None:
     """
     Wait for human (or auto-pass) captcha on the selected headed Chrome CDP.
     Poll until captcha no longer blocks OR success text appears.
@@ -363,8 +365,21 @@ async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
     白鸽通道（Turnstile）：先给本机 widget ``CF_SOLVER_PASSIVE_WAIT_S`` 的自愈窗口，
     仍被挡才经打码站求 token 并回调喂入应用（成功即计费，故不放弃被动路径）。
     求解耗时不算进人工等待预算；站点拒收 token 的特征是前端重挂 widget。
+
+    ``after_click``：点击业务按钮之后的等待。New API 系签到的验证弹窗既不挡按钮、
+    文案也没有「人机验证」，``captcha_blocking`` 认不出来，这里另认「页面在等一枚
+    Turnstile token」。控件是点击后才懒加载的：没渲染出来不算「试过」，等它加载完
+    （上限 ``CF_SOLVER_RENDER_WAIT_S``）再交给打码站；等加载的时间不占站点超时。
+    这条路只在配了同出口 ``CF_SOLVER_PROXY`` 时启用（``cf_solver.lazy_modal_enabled``）。
     """
-    if not await captcha_blocking(page):
+    awaiting = ""
+
+    async def _blocked() -> bool:
+        return bool(awaiting) or await captcha_blocking(page)
+
+    if after_click and cf_solver.lazy_modal_enabled():
+        awaiting = await cf_solver.awaiting_token(page, after_click=True)
+    if not await _blocked():
         return None
     started = time.monotonic()
     print(
@@ -372,54 +387,91 @@ async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
         flush=True,
     )
     deadline = started + max_s
+    render_deadline = started + max(max_s, _cfg.CF_SOLVER_RENDER_WAIT_S)
     last_click = 0.0
     last_log = -10.0
     solver_tried = False
     solved_seq = None
-    while time.monotonic() < deadline:
-        elapsed = time.monotonic() - started
-        if elapsed - last_click >= 6.0:
-            if await try_click_challenge_widgets(page):
-                print(f"  captcha widget click @{elapsed:.0f}s", flush=True)
-            last_click = elapsed
-        if not await captcha_blocking(page) or await _cf_gate_cleared(page):
-            print(f"  captcha cleared after {elapsed:.0f}s", flush=True)
-            # 喂过 token 时「验证码不再挡路」不等于站点接受（后端拒收时前端可能直接关
-            # 弹窗报错）：裁决留给业务确认——拿到成功文本才算接受，流程以失败收场算拒收
-            # （checkin_on_page 收尾统一按最终结果定）。
-            if solved_seq is None:
-                await cf_solver.settle_if_pending(page, ok=True)
-            return None
-        try:
-            text = await page_text(page, 900)
-            # same strict gate as mark path — never bare 已领取/额度
-            if is_valid_checkin_confirm(text):
-                print("  captcha wait: success/already text", flush=True)
-                await cf_solver.settle_if_pending(page, ok=True)
+    render_wait = False
+
+    def _set_render_wait(on: bool) -> None:
+        """等 api.js 加载的这段时间记到打码站账上（charged_seconds），站点超时按它顺延。"""
+        nonlocal render_wait
+        if on == render_wait:
+            return
+        (cf_solver._charge_begin if on else cf_solver._charge_end)(page)
+        render_wait = on
+
+    try:
+        while time.monotonic() < deadline:
+            elapsed = time.monotonic() - started
+            if elapsed - last_click >= 6.0:
+                # 等 Turnstile token 的弹窗且打码站可用：不点验证控件——被动窗口一到就交给
+                # 打码站，不排在点击尝试后面（挑战 iframe 跳转时那些 locator 调用会拖好几秒）。
+                if awaiting and cf_solver.enabled():
+                    last_click = elapsed
+                else:
+                    if await try_click_challenge_widgets(page):
+                        print(f"  captcha widget click @{elapsed:.0f}s", flush=True)
+                    last_click = elapsed
+            if after_click and cf_solver.lazy_modal_enabled():
+                awaiting = await cf_solver.awaiting_token(page, after_click=True)
+            if not await _blocked() or await _cf_gate_cleared(page):
+                print(f"  captcha cleared after {elapsed:.0f}s", flush=True)
+                # 喂过 token 时「验证码不再挡路」不等于站点接受（后端拒收时前端可能直接关
+                # 弹窗报错）：裁决留给业务确认——拿到成功文本才算接受，流程以失败收场算拒收
+                # （checkin_on_page 收尾统一按最终结果定）。
+                if solved_seq is None:
+                    await cf_solver.settle_if_pending(page, ok=True)
                 return None
-        except Exception:
-            pass
-        if (
-            not solver_tried
-            and cf_solver.enabled()
-            and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S
-        ):
-            solver_tried = True
-            outcome = await cf_solver.solve_page_turnstile(page, stage="post_click")
-            if outcome.ok:
-                solved_seq = outcome.seq
-                # 喂入后再给应用 15s 发带 token 的请求并渲染业务确认。
-                deadline = max(deadline, time.monotonic() + 15.0)
-                await asyncio.sleep(1.0)
-                continue
-        if solved_seq is not None and await cf_solver.turnstile_re_rendered_after(page, solved_seq):
-            print("  cf-solver: site rejected the solved token (widget re-rendered)", flush=True)
-            await cf_solver.settle_if_pending(page, ok=False)
-            return "INTERACTIVE"
-        if elapsed - last_log >= 10.0:
-            print(f"  waiting captcha… {elapsed:.0f}s", flush=True)
-            last_log = elapsed
-        await asyncio.sleep(1.2)
+            try:
+                text = await page_text(page, 900)
+                # same strict gate as mark path — never bare 已领取/额度
+                if is_valid_checkin_confirm(text):
+                    print("  captcha wait: success/already text", flush=True)
+                    await cf_solver.settle_if_pending(page, ok=True)
+                    return None
+            except Exception:
+                pass
+            if awaiting == "loading":
+                # 弹窗出来了、api.js 还在加载：等控件渲染完再交给打码站。这段等待不算进
+                # 人工等待预算（记在打码站账上，站点超时按它顺延）。
+                if deadline < render_deadline:
+                    print(
+                        f"  cf-solver: turnstile api.js still loading — waiting for the widget "
+                        f"to render (until {render_deadline - started:.0f}s)",
+                        flush=True,
+                    )
+                deadline = max(deadline, render_deadline)
+            if (
+                not solver_tried
+                and cf_solver.enabled()
+                and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S
+            ):
+                outcome = await cf_solver.solve_page_turnstile(page, stage="post_click")
+                # 控件没渲染出来就没发起购买：不算试过，下一轮接着看（Cloudflare 慢时
+                # api.js 要好几秒才加载完）。其余结果（已解 / 失败 / 被闸挡）都只来一次。
+                if not (
+                    isinstance(outcome, cf_solver.SolverOutcome) and outcome.widget_missing
+                ):
+                    solver_tried = True
+                if outcome.ok:
+                    solved_seq = outcome.seq
+                    # 喂入后再给应用 15s 发带 token 的请求并渲染业务确认。
+                    deadline = max(deadline, time.monotonic() + 15.0)
+                    await asyncio.sleep(1.0)
+                    continue
+            if solved_seq is not None and await cf_solver.turnstile_re_rendered_after(page, solved_seq):
+                print("  cf-solver: site rejected the solved token (widget re-rendered)", flush=True)
+                await cf_solver.settle_if_pending(page, ok=False)
+                return "INTERACTIVE"
+            if elapsed - last_log >= 10.0:
+                print(f"  waiting captcha… {elapsed:.0f}s", flush=True)
+                last_log = elapsed
+            _set_render_wait(awaiting == "loading")
+            await asyncio.sleep(1.2)
+    finally:
+        _set_render_wait(False)
     if await captcha_blocking(page):
         await cf_solver.settle_if_pending(page, ok=False)
         return "INTERACTIVE"

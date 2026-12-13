@@ -86,7 +86,7 @@ class _HookPage:
     """Page double：evaluate 按 JS 常量身份分发，记录 init script / 回填参数。"""
 
     def __init__(self, *, widgets=None, dom=None, status_sitekey="", deliver=None, url=_URL,
-                 receiver=None):
+                 receiver=None, loading=None):
         self.url = url
         self.state = {"hooked": bool(widgets), "widgets": widgets or []}
         self.dom = dom or {"sitekey": "", "action": "", "cdata": "", "traces": 0}
@@ -96,6 +96,9 @@ class _HookPage:
         self.delivered: list = []
         self.delivered_args: list = []
         self.init_scripts: list = []
+        # api.js 加载状态（TURNSTILE_LOADING_JS）与挂钩已记录的 render 次数
+        self.loading = loading if loading is not None else {"api": False, "hasApi": False}
+        self.hook_seq = len(self.state["widgets"])
         self.context = self
 
     async def evaluate(self, js, arg=None):
@@ -107,6 +110,10 @@ class _HookPage:
             return self.status_sitekey
         if js is cf_solver.TURNSTILE_RECEIVER_JS:
             return self.receiver
+        if js is cf_solver.TURNSTILE_LOADING_JS:
+            return self.loading
+        if js is cf_solver._HOOK_SEQ_JS:
+            return self.hook_seq
         if js is cf_solver.TURNSTILE_DELIVER_JS:
             # 参数是 [token, seq]（只喂求解时选定的 widget）或裸 token
             self.delivered_args.append(arg)
@@ -1225,6 +1232,252 @@ def stepping_clock(step=0.2):
     ticks = itertools.count(0.0, step)
     with mock.patch("time.monotonic", lambda: next(ticks)):
         yield
+
+
+class _LateWidgetPage(_HookPage):
+    """点击后弹「安全验证」的页面 double：api.js 已插入，到 ``render_at``（假时钟）控件才渲染。
+
+    与 anytoken 实测一致（2026-12-14）：点击 → 不带 token 的请求被拒 → 弹窗 → 此时才
+    插 api.js → 渲染控件；``captcha_blocking`` 全程为 False。
+    """
+
+    def __init__(self, clock, render_at):
+        super().__init__()
+        self.clock = clock
+        self.render_at = render_at
+
+    async def evaluate(self, js, arg=None):
+        if js is cf_solver.TURNSTILE_STATE_JS:
+            self.clock["now"] += 0.5  # 每读一次页面状态，时间往前走
+            self.state = {"hooked": True, "apiSeen": 1,
+                          "widgets": [_widget()] if self.clock["now"] >= self.render_at else []}
+        if js is cf_solver.TURNSTILE_LOADING_JS:
+            return {"api": True, "hasApi": self.clock["now"] >= self.render_at}
+        return await super().evaluate(js, arg)
+
+
+def _modal_not_blocking():
+    """confirm 模块里与页面打交道的桩：``captcha_blocking`` 恒 False（anytoken 形态）。"""
+    stack = contextlib.ExitStack()
+    stack.enter_context(mock.patch.object(
+        confirm, "captcha_blocking", mock.AsyncMock(return_value=False)))
+    stack.enter_context(mock.patch.object(
+        confirm, "_cf_gate_cleared", mock.AsyncMock(return_value=False)))
+    stack.enter_context(mock.patch.object(
+        confirm, "try_click_challenge_widgets", mock.AsyncMock(return_value=False)))
+    return stack
+
+
+class TestPostClickTurnstileModal(unittest.TestCase):
+    """点击后才懒加载的 Turnstile 验证弹窗（New API 系签到）：等控件渲染完再交给打码站。"""
+
+    @contextlib.contextmanager
+    def fast(self, **knobs):
+        async def _sleep(_s):
+            return None
+
+        # 点击后的懒加载弹窗只在配了同出口 CF_SOLVER_PROXY 时才交给打码站（见下方闸门测试）
+        with solver_env(CF_SOLVER_PROXY="http://same-exit:1", **knobs), \
+                mock.patch("asyncio.sleep", _sleep):
+            yield
+
+    def test_lazy_modal_path_requires_same_exit_proxy(self):
+        """New API 的 siteverify 带 remoteip：不同出口解出的 token 必被拒，不配代理就不买。"""
+        page = _HookPage()
+        adapter = engine.SiteAdapter("A", "https://a.example/profile", kind="newapi_profile",
+                                     already_selectors=["done"])
+        solved = cf_solver.SolverOutcome("solved", "turnstile", "ok", seq=1)
+        with solver_env(CF_SOLVER_PROXY=""), _modal_not_blocking(), \
+                mock.patch.object(engine, "page_text", mock.AsyncMock(return_value="")), \
+                mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")), \
+                mock.patch.object(engine, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="")), \
+                mock.patch.object(cf_solver, "solve_page_turnstile",
+                                  mock.AsyncMock(return_value=solved)) as solve:
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))  # 点击触发的验证控件确实在等 token
+            self.assertEqual("widget", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+            self.assertFalse(asyncio.run(engine._postclick_blocked(page, adapter)))
+            self.assertIsNone(asyncio.run(
+                confirm.wait_out_captcha(page, max_s=20.0, after_click=True)))
+        solve.assert_not_awaited()
+
+    def test_awaiting_token_only_counts_widgets_rendered_after_the_click(self):
+        page = _HookPage(widgets=[_widget(seq=1)])  # 页面自带的常驻 widget
+        with self.fast():
+            asyncio.run(cf_solver.note_cta_click(page))  # 点击时的基线 = 1
+            self.assertEqual("", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+            page.state["widgets"].append(_widget(seq=2))  # 这次点击才触发的验证控件
+            self.assertEqual("widget", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+            page.state["widgets"][-1] = _widget(seq=3, hasCallback=False)  # 应用不是在等回调
+            self.assertEqual("", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+
+    def test_awaiting_token_reports_api_js_still_loading(self):
+        page = _HookPage(loading={"api": True, "hasApi": False})
+        with self.fast():
+            self.assertEqual("loading", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+            page.loading = {"api": True, "hasApi": True}  # 加载完了、也没人在等：不算
+            self.assertEqual("", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+
+    def test_post_click_wait_enters_when_only_the_modal_awaits_a_token(self):
+        """anytoken 形态：``captcha_blocking`` 全程 False，靠「点击后才渲染的控件」进入等待并求解。"""
+        page = _HookPage()
+        solved = cf_solver.SolverOutcome("solved", "turnstile", "ok", seq=1)
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=0.0), _modal_not_blocking(), \
+                mock.patch.object(confirm, "page_text",
+                                  mock.AsyncMock(side_effect=["", "签到成功！获得 ¥1"])), \
+                mock.patch.object(cf_solver, "solve_page_turnstile",
+                                  mock.AsyncMock(return_value=solved)) as solve:
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))
+            self.assertIsNone(asyncio.run(
+                confirm.wait_out_captcha(page, max_s=20.0, after_click=True)))
+        solve.assert_awaited_once_with(page, stage="post_click")
+
+        # 同一页面不带 after_click（点击前的语义）：常驻被动 widget 不是人工闸，不进等待
+        page = _HookPage(widgets=[_widget(seq=1)])
+        with self.fast(), _modal_not_blocking(), \
+                mock.patch.object(cf_solver, "solve_page_turnstile", mock.AsyncMock()) as solve:
+            self.assertIsNone(asyncio.run(confirm.wait_out_captcha(page, max_s=20.0)))
+        solve.assert_not_awaited()
+
+    def test_post_click_wait_waits_for_late_widget_then_solves_once(self):
+        """Cloudflare 慢：api.js 第 12s 才加载完。等控件渲染出来再买，且只买这一枚。"""
+        clock = {"now": 0.0}
+        page = _LateWidgetPage(clock, render_at=12.0)
+        bought_at = []
+
+        async def text(*_a, **_k):
+            clock["now"] += 1.0
+            return "签到成功！获得 ¥1" if bought_at else ""
+
+        async def solve(*_a, **_k):
+            bought_at.append(clock["now"])
+            clock["now"] += 2.0  # 求解花了 2s
+            return {"token": "bought-token", "_base": "stub"}
+
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=6.0, CF_SOLVER_RENDER_WAIT_S=30.0), \
+                _modal_not_blocking(), \
+                mock.patch.object(confirm, "page_text", text), \
+                mock.patch.object(cf_solver, "solve", solve), \
+                mock.patch.object(time, "monotonic", lambda: clock["now"]):
+            asyncio.run(cf_solver.note_cta_click(page))
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=5.0, after_click=True))
+        self.assertIsNone(result)
+        self.assertEqual(len(bought_at), 1)
+        self.assertGreaterEqual(bought_at[0], 12.0)  # 控件渲染之前一枚都不买
+        self.assertEqual(page.delivered, ["bought-token"])
+        self.assertGreaterEqual(cf_solver.charged_seconds(page), 10.0)  # 等加载 + 求解
+
+    def test_post_click_wait_gives_up_at_render_budget_without_buying(self):
+        clock = {"now": 0.0}
+        page = _LateWidgetPage(clock, render_at=10 ** 9)
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=0.0, CF_SOLVER_RENDER_WAIT_S=8.0), \
+                _modal_not_blocking(), \
+                mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="")), \
+                mock.patch.object(cf_solver, "solve", mock.AsyncMock()) as solve, \
+                mock.patch.object(time, "monotonic", lambda: clock["now"]):
+            asyncio.run(cf_solver.note_cta_click(page))
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=5.0, after_click=True))
+        self.assertIsNone(result)  # 弹窗不挡签到按钮：按既有语义不算 INTERACTIVE
+        solve.assert_not_awaited()  # 控件没渲染出来，一枚都不买
+        self.assertLess(clock["now"], 10.0)  # 到渲染预算（8s）就收手
+        self.assertGreaterEqual(cf_solver.charged_seconds(page), 1.0)  # 等加载记在打码站账上
+        self.assertEqual(cf_solver._page_state(page).solver_depth, 0)  # 没有挂着没结的账
+
+    def test_postclick_blocked_ignores_standalone_widgets_disabled_solver_and_done_pages(self):
+        page = _HookPage(widgets=[_widget(seq=1)])
+        adapter = engine.SiteAdapter("A", "https://a.example/profile", kind="newapi_profile",
+                                     already_selectors=["done"])
+        with self.fast(), \
+                mock.patch.object(engine, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(engine, "page_text", mock.AsyncMock(return_value="")) as text, \
+                mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")) as done:
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=2))
+            self.assertTrue(asyncio.run(engine._postclick_blocked(page, adapter)))
+            page.state["widgets"].pop()  # 只剩点击前就有的常驻 widget
+            self.assertFalse(asyncio.run(engine._postclick_blocked(page, adapter)))
+            page.state["widgets"].append(_widget(seq=2))
+            with solver_env(CF_SOLVER_ENABLED=False):
+                self.assertFalse(asyncio.run(engine._postclick_blocked(page, adapter)))
+            # 签到其实已经成功（成功文案 / 已签到状态）：页面上留着控件也不进去买 token
+            text.return_value = "签到成功！获得 ¥1"
+            self.assertFalse(asyncio.run(engine._postclick_blocked(page, adapter)))
+            text.return_value = ""
+            done.return_value = "今日已签到"
+            self.assertFalse(asyncio.run(engine._postclick_blocked(page, adapter)))
+
+    def test_click_flow_waits_after_the_click(self):
+        adapter = engine.SiteAdapter("A", "https://a.example/profile", kind="newapi_profile",
+                                     already_selectors=["done"])
+        page = _HookPage()
+
+        class Btn:
+            async def click(self, **_kw):
+                # 点击才触发：不带 token 的请求被拒 → 弹窗 → 控件渲染出来
+                page.state["widgets"].append(_widget(seq=1))
+
+        async def text(*_a, **_k):
+            return "签到成功！获得 ¥1" if page.delivered else ""
+
+        def fed(*_a, **_k):  # 模拟等待：等控件 → 打码站 → 经回调喂入
+            page.delivered.append("bought-token")
+            return None
+
+        with self.fast(), \
+                mock.patch.object(engine, "wait_turnstile_token", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(engine, "dismiss_obstructing_dialogs", mock.AsyncMock()), \
+                mock.patch.object(engine, "maybe_select_fengwind_validity", mock.AsyncMock()), \
+                mock.patch.object(engine, "handle_post_click_dialogs_if_needed", mock.AsyncMock()), \
+                mock.patch.object(engine, "lucky_flip_if_needed", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")), \
+                mock.patch.object(engine, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(engine, "page_text", text), \
+                mock.patch.object(engine, "wait_out_captcha", mock.AsyncMock(side_effect=fed)) as wait:
+            result = asyncio.run(engine._click_cta_and_confirm(
+                page, Btn(), "button", adapter,
+                engine.ActionEvidence(kind="dom_click", target="button"),
+            ))
+        self.assertTrue(result.ok)
+        wait.assert_awaited_once_with(page, min(cfg.CAPTCHA_WAIT_S, 40.0), after_click=True)
+
+    def test_solve_time_is_charged_to_the_page(self):
+        page = _HookPage(widgets=[_widget()])
+
+        async def slow_solve(*_a, **_k):
+            await asyncio.sleep(0.05)
+            return {"token": "t"}
+
+        with solver_env(), mock.patch.object(cf_solver, "solve", slow_solve):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="test"))
+            self.assertTrue(outcome.ok)
+            self.assertGreaterEqual(cf_solver.charged_seconds(page), 0.05)
+
+    def test_site_timeout_does_not_count_solver_time(self):
+        page = _HookPage()
+        with solver_env():
+            async def flow():
+                cf_solver._charge_begin(page)
+                await asyncio.sleep(0.3)  # 远超 0.2s 的站点预算，但这是打码站的时间
+                cf_solver._charge_end(page)
+                return "done"
+
+            self.assertEqual("done", asyncio.run(engine._run_site_with_timeout(flow(), 0.2, page)))
+
+    def test_site_timeout_still_fires_without_solver_time(self):
+        page = _HookPage()
+        state = {"cancelled": False}
+
+        async def flow():
+            try:
+                await asyncio.sleep(5)
+            finally:
+                state["cancelled"] = True
+
+        with solver_env(), self.assertRaises(asyncio.TimeoutError):
+            asyncio.run(engine._run_site_with_timeout(flow(), 0.1, page))
+        self.assertTrue(state["cancelled"])
 
 
 class _FlowLocator:

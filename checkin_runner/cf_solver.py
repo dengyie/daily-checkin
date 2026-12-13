@@ -44,6 +44,15 @@ api.js 建好对象**之后**做——预先定义 ``window.turnstile`` 会让 a
 * 裁决：喂入后只在拿到业务确认时记「站点接受」——「验证码不再挡路」不算（后端拒收时
   前端可能直接关弹窗报错）；站点流程收尾 ``settle_from_result``（``checkin_on_page``）
   按这一站的最终结果定，非成功即拒收。
+
+点击后的验证弹窗（New API 系）：前端先发不带 token 的请求、被拒后才弹「安全验证」，
+**此时才懒加载** api.js 渲染控件——不挡签到按钮，文案里也没有「人机验证」，
+``captcha_blocking`` 认不出来。故点击后另认「页面在等一枚 Turnstile token」
+（``awaiting_token``）：控件没渲染出来不算试过，等它渲染完（上限
+``CF_SOLVER_RENDER_WAIT_S``）再交给打码站；等渲染与求解的时间不占站点超时
+（``charged_seconds``，engine 的站点 wall clock 按它顺延）。**这条路只在配了同出口
+``CF_SOLVER_PROXY`` 时启用**（``lazy_modal_enabled``）：New API 的 siteverify 带
+``remoteip``，token 绑定客户端 IP，节点默认出口解出来的必被拒——不配就不买。
 """
 
 from __future__ import annotations
@@ -65,9 +74,13 @@ __all__ = [
     "CFSolverError",
     "SolverOutcome",
     "arm_turnstile_hook",
+    "awaiting_token",
+    "charged_seconds",
     "detail_suffix",
+    "note_cta_click",
     "enabled",
     "has_pending_verdict",
+    "lazy_modal_enabled",
     "notes_for",
     "release_page_overrides",
     "reset_run_state",
@@ -82,6 +95,9 @@ __all__ = [
 
 # 每页每轮最多求解次数（点击前的被动 widget + 点击后弹窗各算一次）。
 MAX_ATTEMPTS_PER_PAGE = 2
+
+# 控件还没渲染出来时的跳过备注——调用方据此判断「没发起购买，不算试过」。
+NO_WIDGET_DETAIL = "no turnstile widget/sitekey on page"
 
 # 页面 URL 里的 hash / 查询串不参与 siteverify 的 hostname 判定，去掉更稳。
 _STATUS_SITEKEY_JS = r"""async () => {
@@ -304,6 +320,13 @@ TURNSTILE_DELIVER_JS = r"""async (arg) => {
   return { via, seq };
 }""" % _TURNSTILE_VISIBILITY_JS
 
+# api.js 正在加载：脚本标签已插入页面、window.turnstile 还没就位。控件要等脚本加载完
+# 才会 render（New API 系签到弹窗里的写法），Cloudflare 慢时这个状态会持续好几秒。
+TURNSTILE_LOADING_JS = r"""() => ({
+  api: !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]'),
+  hasApi: typeof window.turnstile !== 'undefined',
+})"""
+
 
 class CFSolverError(RuntimeError):
     """求解失败。``kind``：config / network（打码站不可达）/ 打码站返回的失败 kind。"""
@@ -337,6 +360,11 @@ class SolverOutcome:
     def ok(self) -> bool:
         return self.status == "solved"
 
+    @property
+    def widget_missing(self) -> bool:
+        """控件还没渲染出来：没发起购买，不计入每页次数，调用方可以等它渲染后再来。"""
+        return self.status == "skipped" and self.detail == NO_WIDGET_DETAIL
+
 
 @dataclass
 class _PageState:
@@ -344,6 +372,12 @@ class _PageState:
     clearance_attempts: int = 0
     pending_verdict: bool = False
     last_seq: int | None = None
+    # 最近一次点击业务按钮时挂钩已记录的 widget 序号：之后才渲染的是这次点击触发的验证
+    click_seq: int = 0
+    # 花在打码站上的 wall clock（等控件渲染 + 求解），含进行中的一段；见 charged_seconds
+    solver_s: float = 0.0
+    solver_since: float | None = None
+    solver_depth: int = 0
 
 
 @dataclass
@@ -415,6 +449,100 @@ def notes_for(page) -> list[str]:
         return list(_NOTES.get(page, []))
     except TypeError:
         return []
+
+
+# 挂钩已记录的 render 次数：点击业务按钮前记一次，之后才渲染的 widget 才是这次点击触发的。
+_HOOK_SEQ_JS = "() => (window.__cfSolverHook && window.__cfSolverHook.seq) || 0"
+
+
+async def note_cta_click(page) -> None:
+    """记下点击业务按钮这一刻的 widget 序号基线（须在点击之前调用）。"""
+    if not enabled():
+        return
+    seq = await _eval(page, _HOOK_SEQ_JS)
+    try:
+        if isinstance(seq, (int, float)):
+            _page_state(page).click_seq = int(seq)
+    except Exception:
+        pass
+
+
+def lazy_modal_enabled() -> bool:
+    """点击后才懒加载的验证弹窗要不要交给打码站。
+
+    这类弹窗目前只见于 New API 系，而 New API 的 siteverify 带 ``remoteip``——token 绑定
+    客户端 IP，从别的出口解出来必被拒（2026-12-14 anytoken 实弹：链路全通、站点拒收）。
+    所以只在配了同出口 ``CF_SOLVER_PROXY`` 时才走这条路；不配就不买，免得每轮白烧额度。
+    """
+    return enabled() and bool(_cfg.CF_SOLVER_PROXY)
+
+
+async def awaiting_token(page, *, after_click: bool = False) -> str:
+    """页面正在等一枚 Turnstile token 才能继续签到。
+
+    ``widget``：控件已渲染且有回调可投喂（``after_click`` 时只认这次点击之后才渲染的——
+    页面自带的常驻 widget 不算在等验证）；``loading``：api.js 已插入但还没加载完，控件
+    尚未渲染；空串：不是这两种状态。
+    """
+    if not enabled():
+        return ""
+    state = await _eval(page, TURNSTILE_STATE_JS)
+    if isinstance(state, dict):
+        try:
+            floor = _page_state(page).click_seq if after_click else 0
+        except Exception:
+            floor = 0
+        for w in reversed(state.get("widgets") or []):
+            if not isinstance(w, dict) or not w.get("sitekey"):
+                continue
+            if int(w.get("seq") or 0) <= floor:
+                break
+            if w.get("hasCallback"):
+                return "widget"
+    loading = await _eval(page, TURNSTILE_LOADING_JS)
+    if isinstance(loading, dict) and loading.get("api") and not loading.get("hasApi"):
+        return "loading"
+    return ""
+
+
+def _charge_begin(page) -> None:
+    """开始一段打码站时间（等控件渲染 / 求解）。进行中的这段也计入，站点超时实时看得到。"""
+    try:
+        state = _page_state(page)
+    except Exception:
+        return
+    state.solver_depth += 1
+    if state.solver_depth == 1:
+        state.solver_since = time.monotonic()
+
+
+def _charge_end(page) -> None:
+    try:
+        state = _page_state(page)
+    except Exception:
+        return
+    if state.solver_depth <= 0:
+        return
+    state.solver_depth -= 1
+    if state.solver_depth == 0 and state.solver_since is not None:
+        state.solver_s += max(0.0, time.monotonic() - state.solver_since)
+        state.solver_since = None
+
+
+def charged_seconds(page) -> float:
+    """本页花在打码站上的 wall clock（等控件渲染 + 求解，含进行中的一段）。
+
+    engine 的站点超时按它顺延：慢 Cloudflare 的日子控件十几秒后才渲染、再交给打码站
+    求解十几秒，固定的站点预算会把一次就要成功的签到掐断（求解还在跑，额度照扣）。
+    """
+    try:
+        state = _page_state(page)
+    except Exception:
+        return 0.0
+    total = state.solver_s
+    if state.solver_since is not None:
+        total += max(0.0, time.monotonic() - state.solver_since)
+    return total
 
 
 def detail_suffix(page) -> str:
@@ -646,7 +774,7 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
     widget = await _pick_widget(page)
     if not widget:
         # 不记备注：wait_out_captcha 也管别的验证码，非 Turnstile 页面到这里是常态。
-        return SolverOutcome("skipped", kind, "no turnstile widget/sitekey on page")
+        return SolverOutcome("skipped", kind, NO_WIDGET_DETAIL)
     undeliverable = await _undeliverable_reason(page, widget)
     if undeliverable:
         _note(page, undeliverable)
@@ -665,10 +793,14 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         flush=True,
     )
     try:
-        data = await solve(
-            kind, url, sitekey=str(widget["sitekey"]), action=str(widget.get("action") or ""),
-            cdata=str(widget.get("cdata") or ""), proxy=proxy,
-        )
+        _charge_begin(page)
+        try:
+            data = await solve(
+                kind, url, sitekey=str(widget["sitekey"]), action=str(widget.get("action") or ""),
+                cdata=str(widget.get("cdata") or ""), proxy=proxy,
+            )
+        finally:
+            _charge_end(page)
     except (CFSolverError, asyncio.TimeoutError) as exc:
         detail = f"turnstile[{stage}] failed: {getattr(exc, 'kind', 'timeout')} {exc}"
         _note(page, detail)
@@ -787,7 +919,11 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
     started = time.monotonic()
     print(f"  cf-solver: cf_clearance[{stage}] → station ({urlsplit(target).hostname})", flush=True)
     try:
-        data = await solve(kind, target, proxy=_cfg.CF_SOLVER_PROXY)
+        _charge_begin(page)
+        try:
+            data = await solve(kind, target, proxy=_cfg.CF_SOLVER_PROXY)
+        finally:
+            _charge_end(page)
     except (CFSolverError, asyncio.TimeoutError) as exc:
         detail = f"cf_clearance[{stage}] failed: {getattr(exc, 'kind', 'timeout')} {exc}"
         _note(page, detail)
