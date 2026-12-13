@@ -722,6 +722,14 @@ sites:
       - 'button:has-text("领取奖励")'
     already:
       - 'text=已签到'
+  # cloudstudio_win(CloudStudio 账号2: 台式机 gh 登录)—— 2026-12-13 接入。同
+  # anytoken_win/chatflowsai_win 先例:Windows 9222 浏览器自己的 GitHub 登录态跑
+  # 同构 browser 通道(mac 主账号是 cloudstudio-session-team=wx 微信登录,本账号
+  # =gh,登录身份不同即不同 CloudStudio 账号);dispatch site_nodes 指 win,
+  # Mac staging DB 不登记防双跑;win 本地 data/tasks 每日投影行供调度 seed,
+  # 不新增 Mac Obsidian 每日任务行。选择器经 inherit 克隆,主条目改版自动跟随。
+  - name: 'cloudstudio_win'
+    inherit: cloudstudio
   - name: 'CHY'
     url: https://chybenzun.top/profile
     kind: newapi_profile

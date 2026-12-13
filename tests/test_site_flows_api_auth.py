@@ -1637,6 +1637,22 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("gogo_win"), "win")
 
+    def test_cloudstudio_win_inherits_cloudstudio_catalog_entry(self):
+        """cloudstudio_win(台式机 gh 登录第二账号)经 inherit: cloudstudio 克隆
+        browser 通道(同 anytoken_win/gogo_win 先例);dispatch 按命名约定 pin win,
+        Mac staging DB 不登记防双跑,win 本地 data/tasks 每日投影行供调度 seed。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "cloudstudio"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "cloudstudio_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 cloudstudio 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 cloudstudio_win 条目(inherit: cloudstudio)")
+        self.assertEqual(win.kind, "browser")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("cloudstudio_win"), "win")
+
     def test_yaml_registers_anytoken_entry(self):
         """anytoken(Anytoken / anytoken.us.ci) 2026-12-10 接入:标准 New API
         (rc.52, checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true
