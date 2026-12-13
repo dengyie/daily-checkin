@@ -279,6 +279,23 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         kind="xiebanle",
         prefer_catalog_url=True,
     ),
+    # receler (Receler Studio / studio.receler.com): 2026-12-14 接入。自研
+    # Next.js SPA(LinuxDO 登录),非 New API。签到藏在顶栏「积分 N」点击后的
+    # 「积分与账号中心」弹层:未签「立即签到领 +20 积分」→ POST
+    # /api/nova/studio/checkin (+20/天);已签「今日已签到」disabled=True。
+    # 首签实证 2026-12-14 +20 (300→320, streak 1)。专用两步点击流程见
+    # receler_checkin(同 xiebanle 骨架,弹层标题/按钮文案不同)。
+    _B(
+        "receler",
+        "https://studio.receler.com/",
+        signs=['button:has-text("立即签到")'],
+        already=[
+            'button:has-text("今日已签到")',
+            'text=今日已签到',
+        ],
+        kind="receler",
+        prefer_catalog_url=True,
+    ),
     # switched (panel.switched.cloud) — 2026-12-02 接入。Filament/Laravel 面板
     # (英文 UI),session 登录复用 9222 profile。签到 = /tokens「Claim today's
     # Cloud Tokens」整页 form POST;已签态按钮消失 + streak「Day N · claimed」

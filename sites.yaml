@@ -2275,3 +2275,20 @@ sites:
     url: https://api1.lblb.eu/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # receler(Receler Studio / studio.receler.com)—— 2026-12-14 接入,mac 节点
+  # (9222 已登录,LinuxDO 注册账号 mango)。自研 Next.js SPA(非 New API,
+  # /api/status 返回 index.html)。签到入口:顶栏「积分 N」→「积分与账号中心」
+  # 弹层「每日签到」卡——未签「立即签到领 +20 积分」(enabled)→ 已签
+  # 「今日已签到」disabled=True + hint「签到成功！已获得 +20 积分」。
+  # API POST /api/nova/studio/checkin;奖励 +20/天。专属 receler_checkin
+  # 流程(同 xiebanle 骨架:顶栏积分→弹层→签到),kind 必须透传否则落 browser
+  # 默认扫首页 no_button。
+  - name: 'receler'
+    url: https://studio.receler.com/
+    kind: receler
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'button:has-text("今日已签到")'
+      - 'text=今日已签到'

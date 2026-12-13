@@ -324,6 +324,18 @@ def _adapter_from_yaml_entry(
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             kind="xiebanle",
         )
+    if kind == "receler":
+        # studio.receler.com 专用 receler_checkin 流程:签到藏在顶栏「积分 N」
+        # 点击后的「积分与账号中心」弹层内(同 xiebanle 骨架)。kind 必须透传,
+        # 否则落 browser 默认扫首页 no_button。
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            kind="receler",
+        )
     if kind == "switched":
         # panel.switched.cloud 专用 switched_checkin 流程:Filament 面板英文 UI,
         # Claim 按钮 form 整页提交;已签态按钮消失,靠 streak「claimed」文案判定。

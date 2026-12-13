@@ -216,6 +216,7 @@ from checkin_runner.adapters.spin_and_web import (
     mengmaai_checkin,
     nailao_checkin,
     pool_checkin,
+    receler_checkin,
     sub2api_checkin,
     switched_checkin,
     xiebanle_checkin,
@@ -485,6 +486,8 @@ async def legacy_checkin_on_page(
             return await pool_checkin(page, adapter, browser=browser)
         if kind == "xiebanle" or is_xiebanle_site(site_url):
             return await xiebanle_checkin(page, adapter, browser=browser)
+        if kind == "receler":
+            return await receler_checkin(page, adapter, browser=browser)
         if kind == "switched" or is_switched_site(site_url):
             return await switched_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):

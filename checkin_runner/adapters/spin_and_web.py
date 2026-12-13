@@ -900,6 +900,147 @@ async def switched_add_runtime_if_enabled(page, kind: str) -> str:
         return "error"
 
 
+async def receler_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """receler(studio.receler.com, Receler Studio) 专用签到流程 — 2026-12-14 接入.
+
+    自研 Next.js SPA(AI 视频/图像生成器,LinuxDO 登录),非 New API(/api/status
+    返回 index.html)。签到入口不在页面 CTA:顶栏「积分 N」点击弹出「积分与
+    账号中心」弹层,弹层内「每日签到」卡——未签「立即签到领 +20 积分」(enabled)
+    → POST /api/nova/studio/checkin → 按钮翻「今日已签到」disabled=True +
+    hint「签到成功！已获得 +20 积分」(首签实证 2026-12-14:+20,300→320,
+    streak 1)。奖励 +20/天。与 xiebanle 同构(顶栏积分→弹层→签到),差异:
+    弹层标题「积分与账号中心」、按钮含奖励数字(禁 text-is 钉死)。
+    会话由共享 9222 profile 提供(LinuxDO 注册),登出态如实报 auth_required。
+    严格遵守 P0: 复用共享 profile 登录态,禁止全清 Cookie。
+    """
+    kind = adapter.kind or "receler"
+    site_url = adapter.url or "https://studio.receler.com/"
+    print(f"  receler flow: {adapter.name}", flush=True)
+
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 30, adapter.ready_rounds)
+    # Next.js 水合:积分按钮 ~2s 后才渲染(同 xiebanle 12-09 教训,先 settle 再判)
+    await asyncio.sleep(2.0)
+
+    # 登出态判别:页内无「积分」入口且有「登录」
+    body_probe = await page_text(page, 1200)
+    if "积分" not in body_probe and "登录" in body_probe:
+        return fail_result(
+            "auth_required", detail=f"points entry absent, page logged out: {body_probe[:120]}",
+            adapter=kind, stage="auth",
+        )
+
+    # 第一步:点顶栏「积分 N」按钮打开「积分与账号中心」弹层
+    # 「积分」是「积分流水」等词的前缀,button 限定 + has-text 防误命中其它元素
+    points_sel = 'button:has-text("积分")'
+    points_btn = page.locator(points_sel).first
+    points_visible = await points_btn.count() > 0 and await points_btn.is_visible(timeout=1000)
+    if not points_visible:
+        _, points_found = await wait_for_any_visible(page, [points_sel], 8.0)
+        points_visible = points_found is not None
+    if not points_visible:
+        body = await page_text(page, 800)
+        if "积分与账号中心" in body:
+            print("  receler: modal already open, skip points click", flush=True)
+        else:
+            return fail_result(
+                "no_button", detail=f"积分 entry not found after 8s wait: {body[:120]}",
+                adapter=kind, stage="action",
+            )
+    else:
+        print("  receler: clicking 积分 entry...", flush=True)
+        action_open = ActionEvidence(
+            kind="dom_click",
+            target=points_sel,
+            attempted_at=datetime.now().isoformat(timespec="seconds"),
+        )
+        try:
+            await points_btn.click()
+        except Exception as e:
+            return fail_result(
+                "click_failed", detail=f"click 积分 failed: {e}",
+                adapter=kind, action=action_open, stage="action",
+            )
+        await asyncio.sleep(0.8)
+
+    # 第二步:弹层开着 → 已签判定 → 未签则点「立即签到领 +N 积分」
+    modal = page.locator("text=积分与账号中心").first
+    if await modal.count() == 0 or not await modal.is_visible(timeout=4000):
+        body = await page_text(page, 800)
+        return fail_result(
+            "no_button", detail=f"积分与账号中心 modal not open after 积分 click: {body[:120]}",
+            adapter=kind, stage="action",
+        )
+
+    already_btn = page.locator('button:has-text("今日已签到")').first
+    if await already_btn.count() > 0 and await already_btn.is_visible(timeout=1000):
+        return confirmed_done_result("今日已签到 (modal)", adapter=kind)
+
+    # 奖励数字随站点配置浮动,锚「立即签到」词根(禁 text-is 钉死 +20)
+    sign_sel = 'button:has-text("立即签到")'
+    sign_btn = page.locator(sign_sel).first
+    if await sign_btn.count() == 0 or not await sign_btn.is_visible(timeout=3000):
+        modal_text = ""
+        try:
+            modal_text = await page.evaluate(
+                "() => document.body.innerText || ''"
+            )
+        except Exception:
+            pass
+        if "今日已签到" in (modal_text or ""):
+            return confirmed_done_result("今日已签到 (modal text)", adapter=kind)
+        return fail_result(
+            "no_button", detail=f"立即签到 not found in modal: {(modal_text or '')[:120]}",
+            adapter=kind, stage="action",
+        )
+
+    print("  receler: clicking 立即签到...", flush=True)
+    action = ActionEvidence(
+        kind="dom_click",
+        target=sign_sel,
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    try:
+        await sign_btn.click()
+    except Exception as e:
+        return fail_result(
+            "click_failed", detail=f"click 立即签到 failed: {e}",
+            adapter=kind, action=action, stage="action",
+        )
+
+    # 确认轮询:按钮翻「今日已签到」或弹层/页面出现「签到成功」
+    confirm_started = time.monotonic()
+    confirmed = False
+    confirm_detail = ""
+    while time.monotonic() - confirm_started < 12.0:
+        await asyncio.sleep(0.5)
+        try:
+            body_text = await page_text(page, 1200)
+        except Exception:
+            continue
+        if "今日已签到" in body_text or "签到成功" in body_text:
+            confirmed = True
+            confirm_detail = "签到成功" if "签到成功" in body_text else "今日已签到"
+            break
+
+    if not confirmed:
+        after_text = await page_text(page, 500)
+        return fail_result(
+            "no_confirm", detail=f"clicked 立即签到 but no confirm: {after_text[:100]}",
+            adapter=kind, action=action, stage="confirm",
+        )
+
+    return confirmed_done_result(
+        f"receler 签到成功 ({confirm_detail})",
+        adapter=kind,
+        action=action,
+    )
+
+
 async def pool_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """pool.983698.xyz 专用签到流程.
 
