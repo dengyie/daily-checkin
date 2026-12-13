@@ -146,6 +146,7 @@ from checkin_runner.confirm import (
     wait_out_captcha,
     wait_text_ready,
 )
+from checkin_runner import cf_solver
 from checkin_runner.catalog import (
     SITE_ADAPTERS,
     resolve_site,
@@ -332,10 +333,12 @@ async def _click_cta_and_confirm(
             # lucky0625:签到成功后必须再翻第一片四叶草才算完成。
             flip = await lucky_flip_if_needed(page, site_url)
             if flip is not None:
+                await cf_solver.settle_if_pending(page, ok=True)
                 return flip
             summary_line = confirm_signal_line(text2, sig)
+            await cf_solver.settle_if_pending(page, ok=True)
             return ok_result(
-                "OK", adapter=kind, detail=sig, action=action,
+                "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
                 confirmation=dom_confirmation(reward_context_summary(text2, summary_line)),
                 pre_state="PENDING", post_state="DONE",
                 transition="PENDING_TO_DONE", attribution="runner",
@@ -345,6 +348,7 @@ async def _click_cta_and_confirm(
         )
         if already_sig:
             print(f"  confirm(already): {already_sig}", flush=True)
+            await cf_solver.settle_if_pending(page, ok=True)
             return await _postclick_enriched_done_result(
                 page, already_sig, kind=kind, action=action
             )
@@ -382,8 +386,9 @@ async def _click_cta_and_confirm(
                 sig = confirm_signal(text_r)
                 print(f"  confirm(after reload): {sig}", flush=True)
                 summary_line = confirm_signal_line(text_r, sig)
+                await cf_solver.settle_if_pending(page, ok=True)
                 return ok_result(
-                    "OK", adapter=kind, detail=sig, action=action,
+                    "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
                     confirmation=dom_confirmation(reward_context_summary(text_r, summary_line)),
                     pre_state="PENDING", post_state="DONE",
                     transition="PENDING_TO_DONE", attribution="runner",
@@ -428,7 +433,7 @@ async def _click_cta_and_confirm(
             )
 
     return fail_result(
-        "no_confirm", detail=text3[:100], adapter=kind, action=action,
+        "no_confirm", detail=f"{text3[:100]}{cf_solver.detail_suffix(page)}", adapter=kind, action=action,
     )
 
 
@@ -1019,6 +1024,30 @@ async def checkin_on_page(
     browser=None,
 ) -> CheckinResult:
     """Resolve an ordered provider while preserving legacy behavior in Phase A."""
+    # 白鸽通道：首次导航前装好 Turnstile render 挂钩；流程结束解除本标签页的 UA 覆盖
+    # （cf_clearance 对齐 UA 用的 CDP 会话，站点间不得残留）。记账 / 挂钩出任何错都
+    # 不能把一次签到变成异常——它只是可选的增强。
+    try:
+        await cf_solver.arm_turnstile_hook(page)
+    except Exception as exc:
+        print(f"  cf-solver: hook unavailable ({type(exc).__name__})", flush=True)
+    try:
+        result = await _checkin_on_page_inner(page, adapter, browser=browser)
+        # 喂过 token 而站点没给出明确裁决时，按这一站的最终结果定接受 / 拒收
+        try:
+            await cf_solver.settle_from_result(page, result)
+        except Exception as exc:
+            print(f"  cf-solver: verdict bookkeeping failed ({type(exc).__name__})", flush=True)
+        return result
+    finally:
+        await cf_solver.release_page_overrides(page)
+
+
+async def _checkin_on_page_inner(
+    page,
+    adapter: SiteAdapter,
+    browser=None,
+) -> CheckinResult:
 
     async def legacy_performer(ctx: ProviderContext) -> CheckinResult:
         result = await legacy_checkin_on_page(
@@ -1397,6 +1426,14 @@ def print_run_summary(results: list[CheckinResult]) -> None:
         print("  OK: " + ", ".join(r.site for r in ok if r.site), flush=True)
     if already:
         print("  ALREADY: " + ", ".join(r.site for r in already if r.site), flush=True)
+    stats = cf_solver.run_stats()
+    if stats["calls"]:
+        # 白鸽成功即计费：每轮收尾把「调了多少 / 喂进去多少 / 被站点拒了多少」打出来
+        print(
+            f"  cf-solver: calls={stats['calls']} fed={stats['solved']} rejected={stats['rejects']}"
+            + (f"  !! BREAKER OPEN: {stats['breaker_reason']}" if stats["breaker_reason"] else ""),
+            flush=True,
+        )
 
 
 def warn_if_task_file_resurrected(
@@ -1429,6 +1466,9 @@ async def run(argv: list[str] | None = None) -> int:
     if getattr(args, "doctor", False):
         return run_doctor()
     run_started = time.monotonic()
+    # 白鸽通道的计数 / 熔断 / 页面备注按「一轮」计：常驻进程（面板手动重跑）里不重置的话，
+    # 累计调用数和某一天的熔断会一直带进之后的每一轮。
+    cf_solver.reset_run_state()
     source = getattr(args, "source", "cli")
     only = {x.strip() for x in args.only.split(",") if x.strip()}
     run_scope, target_sites = classify_run_scope(args, only)

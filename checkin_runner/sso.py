@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import urljoin
 from urllib.parse import urlparse
 
+from checkin_runner import cf_solver
+from checkin_runner import config as _cfg
 from checkin_runner.config import (
     ACCOUNT_FIELD_SELECTORS,
     AUTHORIZE_SELECTORS,
@@ -119,10 +121,15 @@ async def wait_out_cloudflare(page, max_s: float = CF_WAIT_S) -> str | None:
     Wait for managed CF / Turnstile on real Chrome.
     Best-effort click challenge widgets; do NOT exit immediately.
     Return 'CLOUDFLARE' if still stuck, else None.
+
+    白鸽通道：卡满 ``CF_SOLVER_PASSIVE_WAIT_S`` 仍在质询页时，经打码站换 cf_clearance
+    写回本 host 并对齐 UA，重载后继续由本循环判定是否放行（需 ``CF_SOLVER_PROXY``：
+    clearance 绑定解题出口 IP，不配则打码站解出的 Cookie 本机用不了，直接跳过）。
     """
     started = time.monotonic()
     saw = False
     last_click = 0.0
+    solve_tried = False
     while time.monotonic() - started < max_s:
         url = await page_url(page)
         text = await page_text(page, 500)
@@ -137,12 +144,32 @@ async def wait_out_cloudflare(page, max_s: float = CF_WAIT_S) -> str | None:
             if await try_click_challenge_widgets(page):
                 print("  tried challenge widget click", flush=True)
             last_click = elapsed
+        if not solve_tried and cf_solver.enabled() and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S:
+            solve_tried = True
+            await _sso_cf_clearance(page, url)
         await asyncio.sleep(1.5)
     url = await page_url(page)
     text = await page_text(page, 500)
     if is_cloudflare(url, text):
         return "CLOUDFLARE"
     return None
+
+
+async def _sso_cf_clearance(page, url) -> bool:
+    """卡在 CF 质询页时经白鸽换 cf_clearance 并重载；返回是否已重载（随后由调用方重判）。
+
+    需要 ``CF_SOLVER_PROXY``：clearance 绑定解题出口 IP，不配则打码站解出的 Cookie
+    本机用不了，``solve_page_cf_clearance`` 内部直接跳过。SSO 点击穿越循环（LinuxDO /
+    GitHub）与 ``wait_out_cloudflare`` 共用这一条路径。
+    """
+    outcome = await cf_solver.solve_page_cf_clearance(page, url)
+    if not outcome.ok:
+        return False
+    try:
+        await page.reload(wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        return False
+    return True
 
 
 def terms_kind_is_checkbox(kind: str) -> bool:
@@ -713,6 +740,7 @@ async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> 
         saw_linuxdo = False
         authorize_clicks = 0
         cloudflare_since = None
+        cf_solve_tried = False
         reclicked = False
 
         while time.monotonic() < deadline:
@@ -788,6 +816,14 @@ async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> 
                 if cloudflare_since is None:
                     cloudflare_since = time.monotonic()
                     print("  CF on OAuth path…", flush=True)
+                elif (not cf_solve_tried and cf_solver.enabled()
+                      and time.monotonic() - cloudflare_since >= _cfg.CF_SOLVER_PASSIVE_WAIT_S):
+                    # 白鸽通道：卡满自愈窗口还在质询页 → 换 cf_clearance 并重载，再走一遍判定
+                    cf_solve_tried = True
+                    if await _sso_cf_clearance(active, url):
+                        cloudflare_since = None
+                        await asyncio.sleep(2.0)
+                        continue
                 if time.monotonic() - cloudflare_since > CF_WAIT_S:
                     remain = MIN_DWELL_AFTER_SSO_CLICK_S - (time.monotonic() - click_t0)
                     if remain > 0:
@@ -941,12 +977,13 @@ async def _try_github_oauth_locked(page, timeout: float = SSO_TIMEOUT_S, browser
     saw_authorize = False
     authorize_clicks = 0
     cloudflare_since = None
+    cf_solve_tried = False
     pre_ids = page_ids(browser) if browser is not None else set()
     pre_ids.add(id(page))
     github_root_target_id = await page_cdp_target_id(page) if browser is not None else None
 
     async def _gh_loop() -> str:
-        nonlocal saw_authorize, authorize_clicks, cloudflare_since
+        nonlocal saw_authorize, authorize_clicks, cloudflare_since, cf_solve_tried
         while time.monotonic() < deadline:
             cur = page
             try:
@@ -974,6 +1011,14 @@ async def _try_github_oauth_locked(page, timeout: float = SSO_TIMEOUT_S, browser
                 if cloudflare_since is None:
                     cloudflare_since = time.monotonic()
                     print("  GitHub OAuth: CF …", flush=True)
+                elif (not cf_solve_tried and cf_solver.enabled()
+                      and time.monotonic() - cloudflare_since >= _cfg.CF_SOLVER_PASSIVE_WAIT_S):
+                    # 白鸽通道：卡满自愈窗口还在质询页 → 换 cf_clearance 并重载，再走一遍判定
+                    cf_solve_tried = True
+                    if await _sso_cf_clearance(cur, url):
+                        cloudflare_since = None
+                        await asyncio.sleep(2.0)
+                        continue
                 if time.monotonic() - cloudflare_since > CF_WAIT_S:
                     return "CLOUDFLARE"
                 await asyncio.sleep(SSO_POLL_S)

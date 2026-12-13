@@ -22,6 +22,7 @@ SUBMODULE_NAMES: tuple[str, ...] = (
     "checkin_runner.cdp",
     "checkin_runner.confirm",
     "checkin_runner.catalog",
+    "checkin_runner.cf_solver",
     "checkin_runner.balance",
     "checkin_runner.task_projection",
     "checkin_runner.dom_helpers",

@@ -84,6 +84,45 @@ POLL_TURNSTILE_S = float(os.environ.get("POLL_TURNSTILE_S", "0.6"))
 TURNSTILE_TOKEN_WAIT_S = float(os.environ.get("TURNSTILE_TOKEN_WAIT_S", "12"))
 
 
+# Cloudflare / Turnstile 求解器（经自建打码站转调白鸽，见 checkin_runner.cf_solver）。
+# import 期与 reload_env_knobs() 共用这一份解析，避免两处默认值漂移。
+CF_SOLVER_DEFAULT_BASES = ("http://10.144.144.9:8077", "http://10.144.144.1:8077")
+
+
+def _cf_solver_knobs() -> dict[str, object]:
+    # 默认随打码站 key 启用：配了 CAPTCHA_RUN_KEY 即视为开启；CF_SOLVER_ENABLED=0 显式关闭。
+    def _flag(name: str, default: bool) -> bool:
+        raw = os.environ.get(name, "").strip().lower()
+        if not raw:
+            return default
+        return raw not in {"0", "false", "off", "no", "disabled"}
+
+    # 打码站 base，按序主 → 备：主 mesh-huawei、热备 tencent-lh。CF_SOLVER_BASE 逗号
+    # 分隔覆盖；未配置时沿用 CAPTCHA_RUN_BASE（单站，liuguang 滑块通道同款）。
+    raw_bases = (
+        os.environ.get("CF_SOLVER_BASE", "").strip()
+        or os.environ.get("CAPTCHA_RUN_BASE", "").strip()
+        or ",".join(CF_SOLVER_DEFAULT_BASES)
+    )
+    return {
+        "CF_SOLVER_ENABLED": _flag("CF_SOLVER_ENABLED", True),
+        "CF_SOLVER_BASES": tuple(b.strip().rstrip("/") for b in raw_bases.split(",") if b.strip()),
+        # 与签到浏览器同出口的上游代理串（http://user:pass@host:port / socks5h://…）。
+        # 同出口铁律：token 与 cf_clearance 绑定解题出口 IP + UA——不配则白鸽从其节点
+        # 默认出口解题（对 siteverify 带 remoteip 的站点可能被判无效），cf_clearance 直接跳过。
+        "CF_SOLVER_PROXY": os.environ.get("CF_SOLVER_PROXY", "").strip(),
+        "CF_SOLVER_TIMEOUT_S": float(os.environ.get("CF_SOLVER_TIMEOUT_S", "60")),
+        # 被动优先：先给本机 widget 一个自愈窗口，仍被挡才调白鸽（成功即计费）。
+        "CF_SOLVER_PASSIVE_WAIT_S": float(os.environ.get("CF_SOLVER_PASSIVE_WAIT_S", "6")),
+        # 配额保护：每轮（进程）最多调用次数；连续 N 次 token 被站点拒收即熔断本轮。
+        "CF_SOLVER_MAX_CALLS": int(os.environ.get("CF_SOLVER_MAX_CALLS", "40")),
+        "CF_SOLVER_REJECT_BREAKER": int(os.environ.get("CF_SOLVER_REJECT_BREAKER", "3")),
+    }
+
+
+globals().update(_cf_solver_knobs())
+
+
 # Connect retry — a single CDP handshake hiccup must not kill the whole batch.
 CONNECT_RETRIES = int(os.environ.get("CONNECT_RETRIES", "3"))
 
@@ -599,6 +638,8 @@ def reload_env_knobs() -> dict[str, object]:
     ACCOUNTS_FILE = Path(
         os.environ.get("DAILY_CHECKIN_ACCOUNTS_FILE", str(DEFAULT_ACCOUNTS_FILE))
     ).expanduser()
+    cf_solver_knobs = _cf_solver_knobs()
+    globals().update(cf_solver_knobs)
     return {
         k: globals()[k]
         for k in (
@@ -610,7 +651,7 @@ def reload_env_knobs() -> dict[str, object]:
             "CHECKIN_LOG_DIR", "LAST_RUN_STATUS", "LAST_ATTEMPT_STATUS",
             "RUN_LOCK_PATH", "PROVIDER_ENGINE", "ACCOUNTS_FILE",
         )
-    }
+    } | cf_solver_knobs
 
 
 from checkin_runner import _runtime as _rt

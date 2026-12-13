@@ -9,6 +9,8 @@ from typing import Any
 from urllib.parse import urlparse
 from checkin_core.models import ConfirmationEvidence
 
+from checkin_runner import cf_solver
+from checkin_runner import config as _cfg
 from checkin_runner.config import (
     CAPTCHA_WAIT_S,
     CDP_HTTP,
@@ -357,6 +359,10 @@ async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
     Wait for human (or auto-pass) captcha on the selected headed Chrome CDP.
     Poll until captcha no longer blocks OR success text appears.
     Return 'INTERACTIVE' if still blocked after max_s, else None.
+
+    白鸽通道（Turnstile）：先给本机 widget ``CF_SOLVER_PASSIVE_WAIT_S`` 的自愈窗口，
+    仍被挡才经打码站求 token 并回调喂入应用（成功即计费，故不放弃被动路径）。
+    求解耗时不算进人工等待预算；站点拒收 token 的特征是前端重挂 widget。
     """
     if not await captcha_blocking(page):
         return None
@@ -365,9 +371,12 @@ async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
         f"  captcha/人机 — 请在 Chrome({CDP_HTTP}) 完成验证，最多等 {max_s:.0f}s…",
         flush=True,
     )
+    deadline = started + max_s
     last_click = 0.0
     last_log = -10.0
-    while time.monotonic() - started < max_s:
+    solver_tried = False
+    solved_seq = None
+    while time.monotonic() < deadline:
         elapsed = time.monotonic() - started
         if elapsed - last_click >= 6.0:
             if await try_click_challenge_widgets(page):
@@ -375,21 +384,47 @@ async def wait_out_captcha(page, max_s: float = CAPTCHA_WAIT_S) -> str | None:
             last_click = elapsed
         if not await captcha_blocking(page) or await _cf_gate_cleared(page):
             print(f"  captcha cleared after {elapsed:.0f}s", flush=True)
+            # 喂过 token 时「验证码不再挡路」不等于站点接受（后端拒收时前端可能直接关
+            # 弹窗报错）：裁决留给业务确认——拿到成功文本才算接受，流程以失败收场算拒收
+            # （checkin_on_page 收尾统一按最终结果定）。
+            if solved_seq is None:
+                await cf_solver.settle_if_pending(page, ok=True)
             return None
         try:
             text = await page_text(page, 900)
             # same strict gate as mark path — never bare 已领取/额度
             if is_valid_checkin_confirm(text):
                 print("  captcha wait: success/already text", flush=True)
+                await cf_solver.settle_if_pending(page, ok=True)
                 return None
         except Exception:
             pass
+        if (
+            not solver_tried
+            and cf_solver.enabled()
+            and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S
+        ):
+            solver_tried = True
+            outcome = await cf_solver.solve_page_turnstile(page, stage="post_click")
+            if outcome.ok:
+                solved_seq = outcome.seq
+                # 喂入后再给应用 15s 发带 token 的请求并渲染业务确认。
+                deadline = max(deadline, time.monotonic() + 15.0)
+                await asyncio.sleep(1.0)
+                continue
+        if solved_seq is not None and await cf_solver.turnstile_re_rendered_after(page, solved_seq):
+            print("  cf-solver: site rejected the solved token (widget re-rendered)", flush=True)
+            await cf_solver.settle_if_pending(page, ok=False)
+            return "INTERACTIVE"
         if elapsed - last_log >= 10.0:
             print(f"  waiting captcha… {elapsed:.0f}s", flush=True)
             last_log = elapsed
         await asyncio.sleep(1.2)
     if await captcha_blocking(page):
+        await cf_solver.settle_if_pending(page, ok=False)
         return "INTERACTIVE"
+    if solved_seq is None:
+        await cf_solver.settle_if_pending(page, ok=True)
     return None
 
 

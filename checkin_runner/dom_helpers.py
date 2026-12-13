@@ -4,6 +4,8 @@ from __future__ import annotations
 import asyncio
 import time
 
+from checkin_runner import cf_solver
+from checkin_runner import config as _cfg
 from checkin_runner.config import (
     POLL_TURNSTILE_S,
     TURNSTILE_TOKEN_WAIT_S,
@@ -27,6 +29,20 @@ _TURNSTILE_TOKEN_PROBE = """() => {
 }"""
 
 
+async def _poll_turnstile_ready(page, started: float, until_s: float) -> bool:
+    """Poll the token probe until ready or until ``until_s`` after ``started``."""
+    while time.monotonic() - started < until_s:
+        await asyncio.sleep(POLL_TURNSTILE_S)
+        try:
+            state = await page.evaluate(_TURNSTILE_TOKEN_PROBE)
+        except Exception:
+            state = "pending"
+        if state == "ready":
+            print(f"  turnstile token ready after {time.monotonic()-started:.1f}s", flush=True)
+            return True
+    return False
+
+
 async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> bool:
     """Wait for a Cloudflare Turnstile token to populate before clicking a CTA.
 
@@ -36,7 +52,11 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
     is rejected with 请先完成人机验证 (no_confirm). If the page has a turnstile
     input in a visible box, poll up to ``max_s`` for a non-empty token.
     Returns True when safe to click (token ready, or no turnstile on the page),
-    False if a turnstile exists but no token appeared in time."""
+    False if a turnstile exists but no token appeared in time.
+
+    白鸽通道：启用时被动等待先只给 ``CF_SOLVER_PASSIVE_WAIT_S``（省额度但提速），
+    仍没有 token 就经打码站求一枚并回调喂入应用；求解不成再回到原预算继续被动等。
+    """
     try:
         state = await page.evaluate(_TURNSTILE_TOKEN_PROBE)
     except Exception:
@@ -44,15 +64,15 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
     if state != "pending":
         return True  # 'none' (no widget) and 'ready' are both safe to click
     started = time.monotonic()
-    while time.monotonic() - started < max_s:
-        await asyncio.sleep(POLL_TURNSTILE_S)
-        try:
-            state = await page.evaluate(_TURNSTILE_TOKEN_PROBE)
-        except Exception:
-            state = "pending"
-        if state == "ready":
-            print(f"  turnstile token ready after {time.monotonic()-started:.1f}s", flush=True)
+    if cf_solver.enabled():
+        # 被动优先：先给本机 widget 一个自愈窗口（成功即计费，不轻易调白鸽）。
+        if await _poll_turnstile_ready(page, started, min(max_s, _cfg.CF_SOLVER_PASSIVE_WAIT_S)):
             return True
+        outcome = await cf_solver.solve_page_turnstile(page, stage="pre_click")
+        if outcome.ok:
+            return True
+    if await _poll_turnstile_ready(page, started, max_s):
+        return True
     print(f"  turnstile token still empty after {max_s:.0f}s — clicking anyway", flush=True)
     return False
 

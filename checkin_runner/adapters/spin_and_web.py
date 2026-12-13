@@ -51,6 +51,8 @@ from checkin_runner.sso import (
     try_linuxdo_sso,
     wait_out_cloudflare,
 )
+from checkin_runner import cf_solver
+from checkin_runner import config as _cfg
 
 async def bohe_click_spin(page) -> CheckinResult:
     """
@@ -402,22 +404,71 @@ async def cross_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResu
     if not isinstance(res, dict):
         return fail_result("eval_failed", detail=str(res), adapter="cross")
 
+    # 白鸽通道（Turnstile 卡死时）：脚本自带的 10s getResponse 轮询没拿到 token，请求被拒。
+    # 被动路径失败后才介入——确保 widget 已渲染，求一枚 token 喂进去，再跑一遍脚本：
+    # 它的轮询读得到喂进去的 token，PoW 与提交仍走站点自己的代码。
+    captcha = info.get("captcha") if isinstance(info.get("captcha"), dict) else {}
+    if (captcha.get("enabled") and res.get("error") and cf_solver.enabled()
+            and await _cross_ensure_captcha_widget(page, str(captcha.get("site_key") or ""))):
+        outcome = await cf_solver.solve_page_turnstile(page, stage="cross_precheckin")
+        if outcome.ok:
+            res = await page.evaluate(checkin_script)
+            if not isinstance(res, dict):
+                await cf_solver.settle_if_pending(page, ok=False)
+                return fail_result("eval_failed", detail=str(res) + cf_solver.detail_suffix(page),
+                                   adapter="cross")
+
     if res.get("already"):
-        return confirmed_done_result("今日已签到", adapter="cross")
+        await cf_solver.settle_if_pending(page, ok=True)
+        return confirmed_done_result("今日已签到" + cf_solver.detail_suffix(page), adapter="cross")
 
     if res.get("error"):
-        return fail_result("checkin_failed", detail=str(res.get("error")), adapter="cross")
+        await cf_solver.settle_if_pending(page, ok=False)
+        return fail_result("checkin_failed", detail=str(res.get("error")) + cf_solver.detail_suffix(page),
+                           adapter="cross")
 
     checkin_data = res.get("checkinData") or {}
     if checkin_data.get("error") and "已签到" in str(checkin_data.get("error")):
+        await cf_solver.settle_if_pending(page, ok=True)
         return confirmed_done_result(str(checkin_data.get("error")), adapter="cross")
 
     if checkin_data.get("can_checkin") is False or checkin_data.get("leaderboard"):
-        return confirmed_done_result("签到成功", adapter="cross", action=ActionEvidence(
+        await cf_solver.settle_if_pending(page, ok=True)
+        return confirmed_done_result("签到成功" + cf_solver.detail_suffix(page), adapter="cross", action=ActionEvidence(
             kind="pow_checkin", target="/api/checkin", attempted_at=datetime.now().isoformat(timespec="seconds")
         ))
 
-    return confirmed_done_result("签到完成", adapter="cross")
+    if await cf_solver.has_pending_verdict(page):
+        # 弱兜底（既有的成功判定不动）只用于回报白鸽裁决：拿 /api/info 复核是否真落账，
+        # 没落账就按「站点拒收」计，免得熔断器被假成功骗过去。
+        landed = await page.evaluate("""async () => {
+            try { return !(await (await fetch('/api/info')).json()).can_checkin; } catch (e) { return false; }
+        }""")
+        await cf_solver.settle_if_pending(page, ok=bool(landed))
+    return confirmed_done_result("签到完成" + cf_solver.detail_suffix(page), adapter="cross")
+
+
+async def _cross_ensure_captcha_widget(page, site_key: str) -> bool:
+    """cross：确认码容器与 api.js 都在位且还没有 token，没渲染就按站点前端的写法渲染。
+
+    返回「值不值得求一枚」：widget 上已经有 token，说明刚才的失败不是验证码造成的。
+    """
+    if not site_key:
+        return False
+    try:
+        return bool(await page.evaluate("""(siteKey) => {
+            const widget = document.querySelector('[data-role="captcha-widget"]');
+            if (!widget || !window.turnstile) return false;
+            if (!widget.innerHTML || !widget.querySelector('input')) {
+                widget.innerHTML = '';
+                window.turnstile.render(widget, { sitekey: siteKey, action: 'checkin' });
+            }
+            const input = widget.querySelector('input[name="cf-turnstile-response"]');
+            if (input && input.value) return false;
+            try { return !window.turnstile.getResponse(); } catch (e) { return true; }
+        }""", site_key))
+    except Exception:
+        return False
 
 
 async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
@@ -507,11 +558,12 @@ async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> Checki
     submit_loc = page.locator("dialog.verification-modal .verification-submit, .verification-submit, button:has-text(\"确认签到\")").first
 
     started = time.monotonic()
-    max_wait_s = 45.0
+    deadline = started + 45.0
     ready = False
     probe = {}
+    solve_tried = False
 
-    while time.monotonic() - started < max_wait_s:
+    while time.monotonic() < deadline:
         try:
             probe = await page.evaluate('''() => {
                 const btn = document.querySelector("dialog.verification-modal .verification-submit, .verification-submit");
@@ -528,11 +580,24 @@ async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> Checki
         if probe.get("found") and not probe.get("disabled") and "确认签到" in probe.get("text", ""):
             ready = True
             break
+        # 白鸽通道（Turnstile 卡死时）：先给本机 widget 一个自愈窗口，仍没就绪才求一枚
+        # token 喂进应用；PoW 与提交还是走站点自己的前端代码。喂入后再等 15s。
+        if (not solve_tried and cf_solver.enabled()
+                and time.monotonic() - started >= _cfg.CF_SOLVER_PASSIVE_WAIT_S):
+            solve_tried = True
+            outcome = await cf_solver.solve_page_turnstile(page, stage="darkforger_modal")
+            if outcome.ok:
+                deadline = max(deadline, time.monotonic() + 15.0)
+                await asyncio.sleep(1.0)
+                continue
         await asyncio.sleep(0.5)
 
     if not ready:
+        await cf_solver.settle_if_pending(page, ok=False)
         detail_msg = probe.get("text") if probe.get("found") else "submit button not found in modal"
-        return fail_result("verification_timeout", detail=f"Turnstile/PoW timeout ({detail_msg})", adapter=kind, stage="action")
+        return fail_result("verification_timeout",
+                           detail=f"Turnstile/PoW timeout ({detail_msg}){cf_solver.detail_suffix(page)}",
+                           adapter=kind, stage="action")
 
     print(f"  darkforger: verification ready in {time.monotonic() - started:.1f}s, submitting...", flush=True)
 
@@ -575,11 +640,15 @@ async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> Checki
             break
 
     if not confirmed:
+        await cf_solver.settle_if_pending(page, ok=False)
         after_text = await page_text(page, 500)
-        return fail_result("no_confirm", detail=f"submit clicked but no confirm text: {after_text[:100]}", adapter=kind, action=action, stage="confirm")
+        return fail_result("no_confirm",
+                           detail=f"submit clicked but no confirm text: {after_text[:100]}{cf_solver.detail_suffix(page)}",
+                           adapter=kind, action=action, stage="confirm")
 
+    await cf_solver.settle_if_pending(page, ok=True)
     return confirmed_done_result(
-        f"darkforger 签到成功 ({confirm_detail})",
+        f"darkforger 签到成功 ({confirm_detail}){cf_solver.detail_suffix(page)}",
         adapter=kind,
         action=action,
     )
