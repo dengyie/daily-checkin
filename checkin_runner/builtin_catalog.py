@@ -1195,9 +1195,10 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # SPA「鸟人游乐场」https://birdman.us.ci/quest/ BIRD PLAY:签到 = Turnstile
     # token 解锁 form#checkin(随机 $1~$5,与小游戏共用待领取池),登录走
     # 「用公益站账号登录」复用公益站会话。专属 birdman_quest_checkin 按 kind 分发。
+    # 2026-12-14 对齐 yaml(消 catalog 漂移):yaml 不带 signs → 通用默认扫描器。
+    # 已签日 SPA 直接把 #checkin 卡从 DOM 拿掉,专用 '#checkin button' 必 no_button。
     _B(
         "birdman", "https://birdman.us.ci/quest/",
-        signs=["#checkin button"],
         kind="birdman_quest",
         prefer_catalog_url=True,
     ),
