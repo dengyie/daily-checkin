@@ -14,6 +14,7 @@ from typing import Any
 from urllib.parse import urlparse
 import cdp_launch
 from checkin_core.models import ActionEvidence
+from checkin_core.models import ConfirmationEvidence
 from checkin_core.models import evidence_is_confirming
 from checkin_core.providers import LegacyBrowserProvider
 from checkin_core.providers import ProviderContext
@@ -127,12 +128,15 @@ from checkin_runner.cdp import (
 )
 from checkin_runner.confirm import (
     already_done,
+    arm_checkin_response_watcher,
     captcha_blocking,
+    checkin_response_verdict,
     classify_missing_checkin_feature,
     classify_navigation_error,
     classify_page_block,
     confirm_signal,
     confirm_signal_line,
+    disarm_checkin_response_watcher,
     dom_confirmation,
     first_visible,
     is_auth_gated_empty,
@@ -328,6 +332,10 @@ async def _click_cta_and_confirm(
     await dismiss_obstructing_dialogs(page, stage="pre_click")
     # Fengwind: 签到前先勾选额度有效期(2天)
     await maybe_select_fengwind_validity(page, site_url)
+    # 2026-12-14 no_confirm 服务端核对:点击前挂响应监听,捕获页面 SPA 自己带鉴权
+    # 发出的 /api/user/checkin 响应(会话 token 只在 SPA 内存,页外自补请求 401,
+    # 见 confirm.CheckinResponseWatcher)。定罪 no_confirm 前用它改判真成功。
+    watcher = await arm_checkin_response_watcher(page)
     if adapter.use_native_click:
         # wxiai uses a Semi/React delegated handler. Under CDP,
         # Playwright's forced locator click can move focus without
@@ -492,6 +500,29 @@ async def _click_cta_and_confirm(
             return await _click_cta_and_confirm(
                 page, btn2, used2, adapter, action2, attempt=attempt + 1,
             )
+
+    # 2026-12-14 no_confirm 定罪前最后核对:UI 确认可能被 toast 短暂/覆盖层/滚动
+    # 位置吞掉,但站点自己的签到响应已回来(HTTP 2xx + success/checked_in_today)。
+    # 只认服务端响应体成功 —— 点击本身依旧不单独定罪。改判 OK 时不信 quota 文案,
+    # 走标准 ok_result;余额由 _enrich_result_balance 照常补。
+    verdict = checkin_response_verdict(watcher)
+    disarm_checkin_response_watcher(page, watcher)
+    if verdict:
+        sig = f"network confirm: {verdict['method']} {verdict['status']} {verdict['message']}".strip()
+        print(f"  confirm(network): {sig}", flush=True)
+        await cf_solver.settle_if_pending(page, ok=True)
+        return ok_result(
+            "OK", adapter=kind,
+            detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
+            confirmation=ConfirmationEvidence(
+                kind="network_response", source="spa_api_response",
+                summary=sig[:160],
+                observed_at=datetime.now().isoformat(timespec="seconds"),
+                checked_in_today=True,
+            ),
+            pre_state="PENDING", post_state="DONE",
+            transition="PENDING_TO_DONE", attribution="runner",
+        )
 
     return fail_result(
         "no_confirm", detail=f"{text3[:100]}{cf_solver.detail_suffix(page)}", adapter=kind, action=action,
@@ -1619,6 +1650,15 @@ async def run(argv: list[str] | None = None) -> int:
     else:
         system_rows = store.tasks(today_str, pending_only=True)
         if projection_available:
+            # 2026-12-14 护栏:DB 启用站点若不在笔记行里,列出来再过滤——防止
+            # 笔记行被误删(如 hiyo 12-09 vault backup 删行后 cron 静默跳过 5 天)。
+            _note_dropped = [r["name"] for r in system_rows if r.get("name") not in file_task_names]
+            if _note_dropped:
+                print(
+                    f"Warning: {len(_note_dropped)} DB site(s) missing from daily note rows "
+                    f"(skipped by note filter): " + ", ".join(_note_dropped),
+                    flush=True,
+                )
             system_rows = [r for r in system_rows if r.get("name") in file_task_names]
         # 每日定时/全量自动化批次排除人工签到站点 (checkin_mode='manual' 或在未设定模式时包含 manual 标签)
         manual_rows = [r for r in system_rows if is_manual_row(r)]

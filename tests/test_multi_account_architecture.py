@@ -502,7 +502,7 @@ class TestCatalogDriftIsBounded(unittest.TestCase):
 
     KNOWN_DRIFT = {
         "0api": {"sign_selectors", "already_selectors"},
-        "简直了": {"site_timeout_s"},
+        # 「简直了」site_timeout_s 漂移 2026-12-14 消除(builtin 补 150 对齐 yaml)。
         "pmcat": {"prefer_catalog_url", "login_url"},
         "hiyo": {"already_selectors", "prefer_catalog_url"},
         "sub2api": {"sign_selectors", "already_selectors"},

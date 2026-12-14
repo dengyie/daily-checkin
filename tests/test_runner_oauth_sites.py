@@ -40,6 +40,71 @@ class TestAgentrouterDualOAuth(unittest.TestCase):
         self.assertFalse(f("https://foo.org/"))
         self.assertFalse(f(""))
 
+    def test_slider_wall_delegates_to_slidex_station(self):
+        """滑块墙求解(2026-12-15,用户指令:不自研拖动,接 slidex slider_cdp):
+        墙在 → 委派 slider_station.solve_slider_cdp 并透传其结论;
+        无墙 → 直接 True 不调打码站。探测异常按无墙处理。"""
+
+        m = self.m
+        import asyncio as _a
+
+        class FakeLocator:
+            def __init__(self, page):
+                self.page = page
+
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                return self.page.slider_count
+
+            async def is_visible(self):
+                return True
+
+        class FakePage:
+            def __init__(self, slider_count, wall_text):
+                self.slider_count = slider_count
+                self.wall_text = wall_text
+
+            def locator(self, sel):
+                return FakeLocator(self)
+
+        async def fake_page_text(page):
+            return page.wall_text
+
+        solve_calls: list[str] = []
+
+        async def fake_solve(page, match):
+            solve_calls.append(match)
+            return self.solve_return
+
+        page_wall = FakePage(1, "访问验证 请按住滑块，拖动到最右边")
+        page_wall.locator(m.AGENTROUTER_SLIDER_SEL)  # 确认构造可用
+        # 场景1:墙在 + slidex 解成 → True,且用 agentrouter.org 作附着匹配
+        self.solve_return = True
+        with mock.patch.object(m, "page_text", fake_page_text), \
+             mock.patch.object(m.slider_station, "solve_slider_cdp", fake_solve):
+            ok = _a.run(m._agentrouter_solve_slider_wall(page_wall))
+        self.assertTrue(ok)
+        self.assertEqual(solve_calls, ["agentrouter.org"])
+
+        # 场景2:墙在 + slidex 未解 → False(不吞 station 结论)
+        self.solve_return = False
+        with mock.patch.object(m, "page_text", fake_page_text), \
+             mock.patch.object(m.slider_station, "solve_slider_cdp", fake_solve):
+            ok2 = _a.run(m._agentrouter_solve_slider_wall(page_wall))
+        self.assertFalse(ok2)
+        self.assertEqual(len(solve_calls), 2)
+
+        # 场景3:无墙页面(slider 不在 DOM)→ True 且不调打码站
+        page_clean = FakePage(0, "登录 使用GitHub继续")
+        with mock.patch.object(m, "page_text", fake_page_text), \
+             mock.patch.object(m.slider_station, "solve_slider_cdp", fake_solve):
+            ok3 = _a.run(m._agentrouter_solve_slider_wall(page_clean))
+        self.assertTrue(ok3)
+        self.assertEqual(len(solve_calls), 2, "无墙不得调打码站")
+
     def test_agentrouter_selector_constants_nonempty(self):
         for name in (
             "GITHUB_SELECTORS",
@@ -179,6 +244,176 @@ class TestAgentrouterDualOAuth(unittest.TestCase):
         # 两次登出:初始 + 两账号之间
         self.assertGreaterEqual(calls.count("_agentrouter_logout"), 2)
 
+        self.assertEqual(res.status, "OK")
+        self.assertIn("github=OK", res.detail)
+        self.assertIn("linuxdo=OK", res.detail)
+
+    def test_dual_oauth_single_side_fail_gets_in_place_retry(self):
+        """就地补跑(2026-12-14):恰好一侧失败 → 复跑失败侧一次,成功则双 OK。
+
+        晨批统计 7 天 8 次 FAIL 全为单账号时序态,复跑必 OK;与其等整轮重试,
+        就地补失败侧。成功侧绝不重复登出重走(会搅乱已拿的额度)。
+        """
+
+        m = self.m
+        calls: list[str] = []
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                calls.append("goto")
+                return None
+
+        page = FakePage()
+
+        async def fake_wait_out_cf(*a, **k):
+            return None
+
+        async def fake_wait_text(*a, **k):
+            return True
+
+        async def fake_page_text(*a, **k):
+            return "请先登录 使用Linux.do继续使用GitHub继续"
+
+        async def fake_page_url(*a, **k):
+            return "https://agentrouter.org/"
+
+        async def fake_logout(page):
+            calls.append("_agentrouter_logout")
+            return True
+
+        async def fake_click_first(page, selectors, timeout_each=800):
+            joined = " ".join(selectors or [])
+            if "GitHub" in joined:
+                calls.append("click_github_cta")
+            elif "Linux" in joined:
+                calls.append("click_linuxdo_cta")
+            return "fake-sel"
+
+        async def fake_github_oauth(page, timeout=None, browser=None):
+            calls.append("try_github_oauth")
+            return "OK"
+
+        async def fake_linux_sso(page, origin_host="", browser=None):
+            calls.append("try_linuxdo_sso")
+            # 首跑时序态 TIMEOUT,就地补跑必 OK(晨批 7 天 8 次实证复跑必过)
+            return "OK" if calls.count("try_linuxdo_sso") > 1 else "TIMEOUT"
+
+        async def fake_terms(*a, **k):
+            return 0
+
+        async def fake_current_account(*a, **k):
+            calls.append("current_account_check")
+            n = calls.count("current_account_check")
+            return "github_1" if n == 1 else "linuxdo_1"
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait_text), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_wait_out_cf), \
+             mock.patch.object(m, "page_text", fake_page_text), \
+             mock.patch.object(m, "page_url", fake_page_url), \
+             mock.patch.object(m, "click_first_visible", fake_click_first), \
+             mock.patch.object(m, "_agentrouter_current_account", fake_current_account), \
+             mock.patch.object(m, "try_github_oauth", fake_github_oauth), \
+             mock.patch.object(m, "try_linuxdo_sso", fake_linux_sso), \
+             mock.patch.object(m, "check_terms", fake_terms), \
+             mock.patch.object(m, "_agentrouter_logout", fake_logout):
+
+            adapter = m.SiteAdapter(
+                name="agentrouter",
+                url="https://agentrouter.org/",
+                kind="agentrouter",
+            )
+            res = self.asyncio.run(m.agentrouter_checkin(page, adapter, browser=None))
+
+        # 就地补跑必须发生且只补 linuxdo 侧
+        self.assertIn("try_linuxdo_sso", calls)
+        retry_idx = [i for i, c in enumerate(calls) if c == "try_linuxdo_sso"]
+        self.assertEqual(len(retry_idx), 2, f"linuxdo 应补跑一次: {calls}")
+        self.assertEqual(calls.count("try_github_oauth"), 1, "成功侧 github 不得重走")
+        # 补跑成功 → 最终双 OK
+        self.assertEqual(res.status, "OK")
+        self.assertIn("github=OK", res.detail)
+        self.assertIn("linuxdo=OK", res.detail)
+
+    def test_dual_oauth_both_sides_fail_gets_one_retry_round(self):
+        """双侧同 fail(2026-12-14 实弹 23:20:双侧 NO_GITHUB_CTA+NO_BUTTON,实为
+        /login 挂「访问验证」滑块墙)→ 就地整轮重跑一轮;重跑双 OK 则最终 OK。
+        注:NO_GITHUB_CTA 时 github gate 走不到 try_github_oauth,故该 mock 全程
+        只会在重跑轮被调一次;整轮重跑由 CTA 点击与登出次数作证。"""
+
+        m = self.m
+        calls: list[str] = []
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                calls.append("goto")
+                return None
+
+        page = FakePage()
+
+        async def fake_wait_out_cf(*a, **k):
+            return None
+
+        async def fake_wait_text(*a, **k):
+            return True
+
+        async def fake_page_text(*a, **k):
+            return "访问验证 请按住滑块，拖动到最右边"
+
+        async def fake_page_url(*a, **k):
+            return "https://agentrouter.org/login"
+
+        async def fake_logout(page):
+            calls.append("_agentrouter_logout")
+            return True
+
+        async def fake_click_first(page, selectors, timeout_each=800):
+            # 首轮滑块墙挡住登录卡:GitHub CTA 点不到;重跑轮墙已散,能点上
+            calls.append("click_cta")
+            return None if calls.count("click_cta") == 1 else "fake-sel"
+
+        async def fake_github_oauth(page, timeout=None, browser=None):
+            calls.append("try_github_oauth")
+            return "OK"
+
+        async def fake_linux_sso(page, origin_host="", browser=None):
+            calls.append("try_linuxdo_sso")
+            # 首轮 NO_BUTTON(墙挡住),重跑轮 OK
+            return "NO_BUTTON" if calls.count("try_linuxdo_sso") == 1 else "OK"
+
+        async def fake_terms(*a, **k):
+            return 0
+
+        async def fake_current_account(*a, **k):
+            calls.append("current_account_check")
+            n = calls.count("current_account_check")
+            return "github_1" if n == 1 else "linuxdo_1"
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait_text), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_wait_out_cf), \
+             mock.patch.object(m, "page_text", fake_page_text), \
+             mock.patch.object(m, "page_url", fake_page_url), \
+             mock.patch.object(m, "click_first_visible", fake_click_first), \
+             mock.patch.object(m, "_agentrouter_current_account", fake_current_account), \
+             mock.patch.object(m, "try_github_oauth", fake_github_oauth), \
+             mock.patch.object(m, "try_linuxdo_sso", fake_linux_sso), \
+             mock.patch.object(m, "check_terms", fake_terms), \
+             mock.patch.object(m, "_agentrouter_logout", fake_logout):
+
+            adapter = m.SiteAdapter(
+                name="agentrouter",
+                url="https://agentrouter.org/",
+                kind="agentrouter",
+            )
+            res = self.asyncio.run(m.agentrouter_checkin(page, adapter, browser=None))
+
+        # 双侧失败 → 就地整轮重跑:两侧 gate 各重走一轮
+        # (首轮 NO_GITHUB_CTA/NO_BUTTON 时两 mock 都不会被调,重跑轮才各调一次;
+        #  linuxdo 两轮都走到 try_linuxdo_sso,共 2 次)
+        self.assertEqual(calls.count("click_cta"), 2, f"GitHub CTA 应整轮重跑: {calls}")
+        self.assertEqual(calls.count("try_github_oauth"), 1, f"重跑轮 github OAuth: {calls}")
+        self.assertEqual(calls.count("try_linuxdo_sso"), 2, f"linuxdo 应整轮重跑: {calls}")
+        self.assertGreaterEqual(calls.count("_agentrouter_logout"), 4, "每轮每侧前都要登出")
+        # 重跑两账号均成功 → 最终 OK
         self.assertEqual(res.status, "OK")
         self.assertIn("github=OK", res.detail)
         self.assertIn("linuxdo=OK", res.detail)

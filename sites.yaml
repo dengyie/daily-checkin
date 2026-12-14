@@ -630,6 +630,10 @@ sites:
     kind: agentrouter
     enabled: true
     provider: agentrouter
+    # 2026-12-15:挂「访问验证」滑块墙时交 slidex slider_cdp 解(客户端封顶
+    # 180s/次,必须 > 站端 170s 硬预算,否则站端还在拖客户端先掐 socket)。
+    # 最坏两轮求解 190+190s → 墙钟 480s;无墙日常 ~35s 不受影响。
+    site_timeout_s: 480
     signs:
       - 'button:has-text("签到")'
       - 'button:has-text("今日签到")'
@@ -985,6 +989,9 @@ sites:
     kind: ultrarouter
     enabled: true
     prefer_catalog_url: true
+    # 2026-12-14:该站平均 50.6s(7 天数据),贴 60s 默认线偶发 timeout(12-13 实弹
+    # 60.5s FAIL),给独立余量。
+    site_timeout_s: 90
     signs:
       - 'button:has-text("拉杆")'
     already:

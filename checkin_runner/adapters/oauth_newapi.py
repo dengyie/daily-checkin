@@ -44,6 +44,7 @@ from checkin_runner.dom_helpers import (
     wait_turnstile_token,
 )
 from checkin_runner import cf_solver
+from checkin_runner import slider_station
 from checkin_runner.sso import (
     _approve_linuxdo_authorize,
     check_terms,
@@ -168,6 +169,42 @@ AGENTROUTER_TOPUP_URL = "https://agentrouter.org/console/topup"
 
 # OAuth 回跳后等待站点渲染/结算的静默时长(秒)。
 AGENTROUTER_OAUTH_RETURN_S = 2.0
+
+
+# ---- 「访问验证」滑块墙(2026-12-15 实弹)----
+# agentrouter 挂阿里云 nc 滑块(#captcha-element.nc-container,文案「访问验证 /
+# 请按住滑块，拖动到最右边」),间歇性拦截 /login,持续可达数十分钟。解法按用户
+# 指令不自研拖动:检测到墙直接交 slidex 打码站 slider_cdp 附着求解
+# (checkin_runner.slider_station,z.ai 注册链同款成熟链路)。
+AGENTROUTER_WALL_TEXT = "访问验证"
+AGENTROUTER_SLIDER_SEL = "#aliyunCaptcha-sliding-slider"
+AGENTROUTER_SLIDER_BODY_SEL = "#aliyunCaptcha-sliding-body"
+AGENTROUTER_URL_MATCH = "agentrouter.org"
+
+
+async def _agentrouter_slider_wall_present(page) -> bool:
+    """判断当前页是否挂着滑块墙。任何异常一律按「无墙」处理(探测绝不炸主流程)。"""
+    try:
+        loc = page.locator(AGENTROUTER_SLIDER_SEL)
+        if await loc.count() == 0 or not await loc.first.is_visible():
+            return False
+        txt = await page_text(page)
+        return AGENTROUTER_WALL_TEXT in (txt or "")
+    except Exception:
+        return False
+
+
+async def _agentrouter_solve_slider_wall(page) -> bool:
+    """墙在则交 slidex slider_cdp 解。True=墙已散(或本无墙),gate 可继续。"""
+    if not await _agentrouter_slider_wall_present(page):
+        return True
+    print("  agentrouter 检测到滑块墙,交 slidex slider_cdp 附着求解", flush=True)
+    ok = await slider_station.solve_slider_cdp(page, AGENTROUTER_URL_MATCH)
+    if ok:
+        print("  agentrouter 滑块墙已解", flush=True)
+    else:
+        print("  slider-cdp: slidex 未解开封墙(墙仍在)", flush=True)
+    return ok
 
 
 async def _agentrouter_current_account(page, browser=None) -> str:
@@ -443,6 +480,44 @@ async def agentrouter_checkin(page, adapter: SiteAdapter, browser=None) -> Check
     ld_sso = await _agentrouter_linuxdo_gate(page, adapter, browser)
     attempts["linuxdo"] = ld_sso
 
+    # ---- 就地补齐(2026-12-14)----
+    # 晨批统计:agentrouter 7 天 8 次 FAIL 全是 dual_oauth_incomplete 单账号态,
+    # 且每次 --retry-auto-fail 复跑必 OK(~35s)—— 时序态(OAuth 弹窗/回跳慢)
+    # 而非真故障。与其整轮等重试轮,不如就地给失败账号一次补跑:成功的账号
+    # 不会重复登出重走(重走要先登出再登录,反而可能把已拿的额度搅乱),只
+    # 补失败一侧,补跑前重新登出保证 /login 进得去。
+    # 双侧全败(如 /login 被「访问验证」滑块挡住,2026-12-14 实弹)时走一整轮
+    # 就地重跑:两次门都重来,各补跑前都登出,整轮最多多花一次首跑的时间。
+    confirmed = {"OK", "ALREADY"}
+    gh_ok = attempts["github"] in confirmed
+    ld_ok = attempts["linuxdo"] in confirmed
+
+    async def _regoto_logout() -> None:
+        try:
+            await page.goto(AGENTROUTER_SITE_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+            await wait_text_ready(page, 40, max(adapter.ready_rounds, 10))
+        except Exception:
+            pass
+        await _agentrouter_logout(page)
+
+    if not gh_ok and not ld_ok:
+        print(
+            f"  agentrouter 双侧未确认({attempts['github']}/{attempts['linuxdo']}),就地整轮重跑",
+            flush=True,
+        )
+        await _regoto_logout()
+        attempts["github"] = await _agentrouter_github_gate(page, adapter, browser)
+        await _regoto_logout()
+        attempts["linuxdo"] = await _agentrouter_linuxdo_gate(page, adapter, browser)
+    elif gh_ok != ld_ok:
+        failed_side = "github" if not gh_ok else "linuxdo"
+        print(f"  agentrouter 就地补跑 {failed_side}(首跑 {attempts['github']}/{attempts['linuxdo']})", flush=True)
+        await _regoto_logout()
+        if failed_side == "github":
+            attempts["github"] = await _agentrouter_github_gate(page, adapter, browser)
+        else:
+            attempts["linuxdo"] = await _agentrouter_linuxdo_gate(page, adapter, browser)
+
     return _agentrouter_result(kind, attempts)
 
 
@@ -459,6 +534,7 @@ async def _agentrouter_github_gate(page, adapter: SiteAdapter, browser=None) -> 
     except Exception:
         pass
     await wait_text_ready(page, 30, max(adapter.ready_rounds, 10))
+    await _agentrouter_solve_slider_wall(page)  # 滑块墙挡登录卡时先拖开(2026-12-15)
     cta = await click_first_visible(page, GITHUB_SELECTORS, timeout_each=1200)
     if not cta:
         return "NO_GITHUB_CTA"
@@ -493,6 +569,7 @@ async def _agentrouter_linuxdo_gate(page, adapter: SiteAdapter, browser=None) ->
     except Exception:
         pass
     await wait_text_ready(page, 30, max(adapter.ready_rounds, 10))
+    await _agentrouter_solve_slider_wall(page)  # 滑块墙挡登录卡时先拖开(2026-12-15)
     sso = await try_linuxdo_sso(
         page, origin_host=urlparse(AGENTROUTER_SITE_URL).netloc, browser=browser
     )

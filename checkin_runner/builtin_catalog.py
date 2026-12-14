@@ -527,6 +527,9 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         prefer_catalog_url=True,
         login_url="https://jianzhile.vip/login",
         kind="jianzhile",
+        # 2026-12-14 与 yaml 对齐(sites.yaml:601):安全验证弹窗 3 次重试 + 确认
+        # 轮询超出批次默认 60s,回落路径同享 150s 预算,消 catalog 漂移。
+        site_timeout_s=150,
     ),
     _N("无名", "https://welfare.0xpsyche.me/profile"),
     _N("7倍", "https://7x.hk/profile"),
@@ -548,12 +551,15 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # agentrouter.org 签到触发机制特殊:必须登出后重新登录一次才触发。
     # 双账号(GitHub + Linux.do OAuth)由专属 agentrouter_checkin 流程处理,
     # 不挂账密凭据(OAuth 登录态在 staging Chrome profile 持久化)。
+    # site_timeout_s=480 对齐 yaml(消漂移):滑块墙日 slidex slider_cdp 求解耗时长
+    # (客户端封顶 180s/次 > 站端 170s 硬预算;最坏两轮求解 380s+)。
     _B(
         "agentrouter",
         "https://agentrouter.org/",
         signs=['button:has-text("签到")', 'button:has-text("今日签到")', 'button:has-text("立即签到")'],
         already=['text=今日已签到', 'text=签到成功', 'text=今日已签', 'text=已经签到'],
         kind="agentrouter",
+        site_timeout_s=480,
     ),
     # tabitoken.com:同 agentrouter,登录即触发额度(无签到按钮/文字),单账号(仅 GitHub)。
     # 专属 tabitoken_checkin 流程(清 session cookie 再 GitHub 登录),不挂账密凭据。
@@ -1196,7 +1202,8 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # token 解锁 form#checkin(随机 $1~$5,与小游戏共用待领取池),登录走
     # 「用公益站账号登录」复用公益站会话。专属 birdman_quest_checkin 按 kind 分发。
     # 2026-12-14 对齐 yaml(消 catalog 漂移):yaml 不带 signs → 通用默认扫描器。
-    # 已签日 SPA 直接把 #checkin 卡从 DOM 拿掉,专用 '#checkin button' 必 no_button。
+    # d6cf50d 实弹:已签日 SPA 直接把 #checkin 卡从 DOM 拿掉,专用 '#checkin button'
+    # 必 no_button;通用扫描器 + 已签文案轮询更稳。
     _B(
         "birdman", "https://birdman.us.ci/quest/",
         kind="birdman_quest",

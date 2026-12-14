@@ -787,6 +787,109 @@ def dom_confirmation(summary: str, *, done_state: bool = False) -> ConfirmationE
     )
 
 
+class CheckinResponseWatcher:
+    """捕获页面自身发出的签到 API 响应(2026-12-14)。
+
+    背景:标准 New API fork 的会话 token 只在 SPA 内存(页外 fetch /api/user/self
+    401、localStorage 无 token),no_confirm 定罪前无法用自补请求做服务端核对。
+    改为点击前挂 page.on("response") 监听,捕获 SPA 自己带鉴权发出的
+    /api/user/checkin(及月历变体)响应体 —— 站点自己的响应是权威服务端证据。
+
+    用法: watcher = await arm_checkin_response_watcher(page);…点击+确认轮询;
+    结尾 verdict = checkin_response_verdict(watcher) → 非 None 即以 network_response
+    证据改判 OK(只认 HTTP 2xx 且 success/checked_in_today=true,点击本身不定罪)。
+    """
+
+    # 命中即记录的签到端点(路径含即算;POST 为主,GET 月历也认 —— GET 返回的
+    # checked_in_today 同样是服务端落账事实)
+    PATH_RE = re.compile(r"/api/user/checkin", re.I)
+
+    def __init__(self) -> None:
+        self.records: list[dict] = []
+
+    def _on_response(self, response) -> None:
+        try:
+            url = response.url or ""
+            if not self.PATH_RE.search(urlparse(url).path or ""):
+                return
+            req = response.request
+            self.records.append({
+                "url": url[:160],
+                "method": (req.method or "").upper(),
+                "status": response.status,
+                "body": None,
+                "done": False,
+            })
+            rec = self.records[-1]
+
+            async def _fill(rec=rec, response=response):
+                try:
+                    rec["body"] = await response.json()
+                except Exception:
+                    try:
+                        rec["body"] = (await response.text())[:200]
+                    except Exception:
+                        rec["body"] = None
+                rec["done"] = True
+
+            asyncio.ensure_future(_fill())
+        except Exception:
+            pass
+
+    def _parse(self, body) -> dict | None:
+        if not isinstance(body, dict):
+            return None
+        data = body.get("data") if isinstance(body.get("data"), dict) else {}
+        # New API 月历变体: data.stats / data 本身承载 checked_in_today
+        stats = data.get("stats") if isinstance(data.get("stats"), dict) else data
+        checked = data.get("checked_in_today", stats.get("checked_in_today"))
+        if checked is None:
+            checked = body.get("checked_in_today")
+        quota = data.get("quota_awarded", data.get("quota_awarded_display"))
+        return {
+            "success": body.get("success") is True or checked is True,
+            "checked": checked,
+            "quota": quota,
+            "message": str(body.get("message") or "")[:80],
+        }
+
+    def verdict(self) -> dict | None:
+        """返回第一条可定罪记录的摘要;无可定罪记录返回 None。"""
+        for rec in self.records:
+            if not rec["done"]:
+                continue
+            parsed = self._parse(rec["body"])
+            if parsed and parsed["success"] and 200 <= rec["status"] < 300:
+                parsed["method"] = rec["method"]
+                parsed["status"] = rec["status"]
+                return parsed
+        return None
+
+
+async def arm_checkin_response_watcher(page) -> CheckinResponseWatcher:
+    watcher = CheckinResponseWatcher()
+    try:
+        page.on("response", watcher._on_response)
+    except Exception:
+        pass
+    return watcher
+
+
+def disarm_checkin_response_watcher(page, watcher) -> None:
+    try:
+        page.remove_listener("response", watcher._on_response)
+    except Exception:
+        pass
+
+
+def checkin_response_verdict(watcher) -> dict | None:
+    """核对捕获记录;可定罪返回摘要 dict,否则 None。异常吞掉(核对失败不得改判)。"""
+    try:
+        return watcher.verdict()
+    except Exception:
+        return None
+
+
 async def click_first_visible(page, selectors: list[str], timeout_each: int = 800) -> str | None:
     for sel in selectors:
         try:

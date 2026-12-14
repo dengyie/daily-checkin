@@ -165,6 +165,9 @@ def _adapter_from_yaml_entry(
             ready_rounds=rr,
             trust_cta_has_text=bool(entry.get("trust_cta_has_text", False)),
             kind="agentrouter",
+            # 2026-12-15:透传 yaml site_timeout_s(滑块墙日 slidex 求解耗时长,
+            # 之前漏传导致 env 60s 批次默认在求解中途掐死站点)。
+            site_timeout_s=site_timeout,
         )
     if kind == "birdman_quest":
         # birdman.us.ci 2026-12-14 签到搬 /quest/ 鸟人游乐场:Turnstile 解锁
@@ -247,6 +250,7 @@ def _adapter_from_yaml_entry(
             ready_rounds=rr,
             trust_cta_has_text=bool(entry.get("trust_cta_has_text", False)),
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", False)),
+            site_timeout_s=site_timeout,
             kind="ultrarouter",
         )
     if kind == "nexa":
