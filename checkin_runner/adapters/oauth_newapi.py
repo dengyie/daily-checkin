@@ -2086,9 +2086,34 @@ async def birdman_quest_checkin(page, adapter: SiteAdapter, browser=None) -> Che
     await dismiss_obstructing_dialogs(page, stage="birdman_post_load")
 
     # --- 登录(#site-login:已带公益站会话时自动 refresh+submit)---
+    # 2026-12-14 实弹教训:/quest/ SPA 水合早期先渲染门按钮,account.js 验完
+    # cookie(new_api_has_session=1)才把 #site-login 从 DOM 移除 —— runner 每
+    # 次新开 tab,判定落在水合早期(实弹 ~2s)即误点,refresh+form submit 导航
+    # 链把 CDP tab 干掉(Target … has been closed,两连复现;探针 sleep 6s 后
+    # 门已不在 DOM)。先等稳定态:门消失 或 签到卡出现;稳定后门仍在=真登出。
+    try:
+        await page.wait_for_function(
+            "() => !document.querySelector('#site-login') || !!document.querySelector('#checkin')",
+            timeout=10000,
+        )
+    except Exception:
+        pass
     try:
         door = page.locator('#site-login button, button:has-text("用公益站账号登录")').first
-        if await door.count() > 0 and await door.is_visible(timeout=1500):
+        # 双门闩:门可见 且 cookie 明确无会话 才点。有会话时 account.js 自己
+        # refresh+requestSubmit;误点只会再叠一层导航链把 CDP tab 干掉。
+        has_session = False
+        try:
+            has_session = bool(await page.evaluate(
+                "() => document.cookie.includes('new_api_has_session=1')"
+            ))
+        except Exception:
+            has_session = True  # 判不了时宁可不点,交给 account.js 自愈
+        if (
+            await door.count() > 0
+            and await door.is_visible(timeout=1500)
+            and not has_session
+        ):
             print("  birdman_quest: 用公益站账号登录", flush=True)
             await door.click(timeout=5000)
             action = ActionEvidence(
@@ -2100,12 +2125,34 @@ async def birdman_quest_checkin(page, adapter: SiteAdapter, browser=None) -> Che
         print(f"  ! birdman door note: {door_err}", flush=True)
 
     # --- 签到按钮(form#checkin 内;未解锁时 disabled +「正在确认你是真人」)---
+    # 2026-12-14 实弹二:已签日 SPA 直接把 #checkin 卡从 DOM 拿掉,换成
+    # 「已签 $x.x 明天零点(北京时间)再来」—— 等按钮必 no_button。等按钮的同时
+    # 轮询已签文案,先见先判。
     sign = page.locator('#checkin button').first
-    try:
-        await sign.wait_for(state="visible", timeout=15000)
-    except Exception:
+    already = False
+    for _ in range(15):
+        try:
+            await sign.wait_for(state="visible", timeout=1000)
+            break
+        except Exception:
+            pass
+        try:
+            t = await page.evaluate(
+                "() => (document.body && document.body.innerText) ? document.body.innerText : ''"
+            )
+            if "已签" in t and "明天零点" in t:
+                already = True
+                break
+        except Exception:
+            pass
+    else:
         text = await page_text(page, 600)
         return fail_result("no_button", detail=text[:100], adapter=kind, action=action)
+    if already:
+        return confirmed_done_result(
+            f"quest already done ({(await page_text(page, 200))[-40:]})",
+            adapter=kind, action=action,
+        )
 
     # 已签态(首跑后校准文案族;disabled + 非 pending 提示视为已签)
     text0 = await page_text(page, 1200)
