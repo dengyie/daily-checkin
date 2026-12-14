@@ -1446,13 +1446,15 @@ class TestPostClickTurnstileModal(unittest.TestCase):
         page = _HookPage(widgets=[_widget()])
 
         async def slow_solve(*_a, **_k):
-            await asyncio.sleep(0.05)
+            # 200ms + 150ms 下界，留足 Windows 计时器分辨率误差(asyncio.sleep(0.05)
+            # 实测在 windows-smoke 上只能量到 0.047s，0.05 下界会随机红)。
+            await asyncio.sleep(0.2)
             return {"token": "t"}
 
         with solver_env(), mock.patch.object(cf_solver, "solve", slow_solve):
             outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="test"))
             self.assertTrue(outcome.ok)
-            self.assertGreaterEqual(cf_solver.charged_seconds(page), 0.05)
+            self.assertGreaterEqual(cf_solver.charged_seconds(page), 0.15)
 
     def test_site_timeout_does_not_count_solver_time(self):
         page = _HookPage()
