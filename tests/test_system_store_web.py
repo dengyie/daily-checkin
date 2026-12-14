@@ -2108,6 +2108,88 @@ class SiteConfigUpdateApiTests(unittest.TestCase):
         self.assertNotIn("casesite", content.lower())
         self.assertIn("kept-site", content)
 
+    def test_delete_site_from_non_canonical_db_never_touches_real_vault_note(self):
+        """A temp/replica DB must not fall back to the machine's real daily note.
+
+        2026-12-15 回归：套件里 test_sites_delete_enqueues_delete_site_dispatch_job
+        删除站点 hiyo 时，_project_obsidian_site_deleted 无条件补上
+        `obsidian_daily_task_path(today)`（真实 iCloud vault），于是每次跑测试都会把
+        当天真实笔记里的 hiyo 行删掉；次日种子缺行 → cron 笔记行过滤静默跳过 hiyo。
+        """
+        from checkin_core.store import obsidian_daily_task_path
+
+        with TemporaryDirectory() as fake_vault:
+            vault_root = Path(fake_vault)
+            today = datetime.now().strftime("%Y-%m-%d")
+            real_note = vault_root / "Note" / "Task" / "daily" / f"{today} 每日任务.md"
+            real_note.parent.mkdir(parents=True)
+            real_note.write_text(
+                f"# {today} 每日任务\n"
+                "- [ ] #task #日常 [hiyo](https://free.hiyo.top/dashboard)\n",
+                encoding="utf-8",
+            )
+            old_env = os.environ.get("OBSIDIAN_VAULT_ROOT")
+            os.environ["OBSIDIAN_VAULT_ROOT"] = fake_vault
+            try:
+                self.assertEqual(
+                    obsidian_daily_task_path(today), real_note.resolve()
+                )
+                # 非 canonical：store 在临时目录，DAILY_CHECKIN_DB 未指向它
+                self.store.upsert_task(today, "hiyo", "https://free.hiyo.top/dashboard")
+                self.store.delete_site("hiyo")
+                self.assertTrue(self.store.is_site_deleted("hiyo"))
+            finally:
+                if old_env is None:
+                    os.environ.pop("OBSIDIAN_VAULT_ROOT", None)
+                else:
+                    os.environ["OBSIDIAN_VAULT_ROOT"] = old_env
+
+            self.assertIn(
+                "[hiyo](https://free.hiyo.top/dashboard)",
+                real_note.read_text(encoding="utf-8"),
+                "非 canonical DB 不得把删除投影到真实 vault 笔记",
+            )
+
+    def test_delete_site_from_canonical_db_still_projects_to_vault_default(self):
+        """The canonical DB keeps the legacy behaviour: strip the row from today's note.
+
+        Obsidian 行没记录 obsidian_path（如历史导入行）时，删除站点仍要能从当天
+        真实笔记里清掉该行，这是面板删除的既有契约。
+        """
+        with TemporaryDirectory() as td:
+            vault_root = Path(td) / "vault"
+            db_path = Path(td) / "data" / "system.db"
+            today = datetime.now().strftime("%Y-%m-%d")
+            real_note = vault_root / "Note" / "Task" / "daily" / f"{today} 每日任务.md"
+            real_note.parent.mkdir(parents=True)
+            real_note.write_text(
+                f"# {today} 每日任务\n"
+                "- [ ] #task #日常 [hiyo](https://free.hiyo.top/dashboard)\n"
+                "- [ ] #task #日常 [kept](https://kept.example.com)\n",
+                encoding="utf-8",
+            )
+            old = {
+                k: os.environ.get(k)
+                for k in ("OBSIDIAN_VAULT_ROOT", "DAILY_CHECKIN_DB")
+            }
+            os.environ["OBSIDIAN_VAULT_ROOT"] = str(vault_root)
+            os.environ["DAILY_CHECKIN_DB"] = str(db_path)
+            try:
+                store = SystemStore(db_path)
+                self.assertTrue(store._is_canonical_db())
+                store.upsert_task(today, "hiyo", "https://free.hiyo.top/dashboard")
+                store.delete_site("hiyo")
+            finally:
+                for k, v in old.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+            content = real_note.read_text(encoding="utf-8")
+            self.assertNotIn("[hiyo]", content)
+            self.assertIn("[kept]", content)
+
     def test_solve_captcha_with_vision_credential_fallback_and_safety(self):
         """solve_captcha_with_vision should safely fallback to store config and never crash if unset."""
         from stealth_checkin_runner import solve_captcha_with_vision

@@ -1181,6 +1181,23 @@ class SystemStore:
             "deleted_tasks": tasks_count,
         }
 
+    def _is_canonical_db(self) -> bool:
+        """True when this store IS the machine's canonical system DB.
+
+        Only the canonical DB may fall back to the user's real Obsidian daily
+        note (the ``vault_default`` path) when projecting a change.  Temp or
+        replica DBs — tests, another node's copy — are restricted to files
+        they recorded themselves, otherwise a test that deletes a site named
+        e.g. ``hiyo`` silently strips that line from *today's* real note and
+        the next day's seed no longer contains the row (2026-12-15: the hiyo
+        row vanished from the 12-09 / 12-12 / 12-15 notes every time the
+        suite ran).
+        """
+        try:
+            return self.path.resolve() == default_db_path().resolve()
+        except OSError:
+            return False
+
     def _project_obsidian_site_deleted(
         self, name: str, candidate_paths: list[str | Path] | None = None
     ) -> bool:
@@ -1201,7 +1218,7 @@ class SystemStore:
                 if p not in paths_to_check:
                     paths_to_check.append(p)
 
-        if vault_default not in paths_to_check:
+        if self._is_canonical_db() and vault_default not in paths_to_check:
             paths_to_check.append(vault_default)
 
         escaped = re.escape(name)
@@ -1287,7 +1304,7 @@ class SystemStore:
                 else:
                     logger.warning("obsidian_path outside vault root ignored: %s", cand)
 
-        if vault_default not in candidate_paths:
+        if self._is_canonical_db() and vault_default not in candidate_paths:
             candidate_paths.append(vault_default)
 
         projected = False
@@ -1458,7 +1475,7 @@ class SystemStore:
                 else:
                     logger.warning("obsidian_path outside vault root ignored: %s", cand)
 
-        if vault_default not in candidate_paths:
+        if self._is_canonical_db() and vault_default not in candidate_paths:
             candidate_paths.append(vault_default)
 
         projected = False

@@ -39,7 +39,8 @@ DEFAULT_BASES = ("http://10.144.144.9:8077", "http://10.144.144.1:8077")
 SOLVE_TIMEOUT_S = 180.0              # 客户端封顶:站端硬预算 170s,客户端必须
                                      # > 170(否则站端还在拖、客户端先掐 socket
                                      # →RuntimeError);对齐 zfind slider_remote。
-                                     # 引擎单站墙钟已由 sites.yaml 提到 330s。
+                                     # 引擎单站墙钟已由 sites.yaml 提到 480s
+                                     # (agentrouter 最坏两轮求解 190+190s)。
 CLAIM_GRACE_S = 8.0                  # 站点声明 code==0 后等页面佐证的窗口
                                      # (code==0 只是声明不是判决,防空壳成功)
 
