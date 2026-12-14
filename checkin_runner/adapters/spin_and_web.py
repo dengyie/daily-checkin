@@ -183,6 +183,11 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
+    # 2026-12-14 站方新增「站点公告」模态(「关于余额少的问题…」+「知道了」),
+    # 盖住签到卡 → 按钮点击被遮罩吞掉 → no_confirm(当日晨批两连实证; 探针
+    # 实证通用 dismiss 可关: dismissed=1, 公告含显式「知道了」dismiss 词)。
+    # 专属 flow 自带点击,不走引擎通用 pre_click dismiss,必须在这里补关。
+    await dismiss_obstructing_dialogs(page, stage="mengmaai_pre_click")
 
     # --- 第 1 步：签到（若未签）---
     # SPA 水合分两拍：侧栏文本 1s 就绪（wait_text_ready 即返），签到卡片
