@@ -43,6 +43,7 @@ from checkin_runner.dom_helpers import (
     dismiss_obstructing_dialogs,
     wait_turnstile_token,
 )
+from checkin_runner import cf_solver
 from checkin_runner.sso import (
     _approve_linuxdo_authorize,
     check_terms,
@@ -2054,6 +2055,160 @@ async def tabitoken_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
             attempted_at=datetime.now().isoformat(timespec="seconds"),
         ),
     )
+
+# ---------------- birdman 鸟人游乐场 (/quest/ BIRD PLAY) ----------------
+# 2026-12-14 站方公告(03:45):每日签到从 /profile 搬到独立 SPA「鸟人游乐场」
+# https://birdman.us.ci/quest/ —— 签到 = Turnstile token 解锁的 form#checkin
+# (随机 $1~$5,与三个小游戏共用待领取池)。登录走「用公益站账号登录」:
+# account.js 复用 new_api_has_session 会话,refresh 换 access_token 后自动
+# form submit,无需账密。
+# 本机 widget 症状(同 azurekiln rc.45,2026-12-14 双站取证):api.js 加载、
+# 容器 hidden input 创建,但真实 sitekey 的 challenge token 永不产出(dummy
+# key 同环境 10s 出 token,证明链路本身通 —— CF 对该出口/指纹静默挂起)。
+# → wait_turnstile_token 被动窗口超时后走白鸽站买 token,
+# TURNSTILE_DELIVER_JS 回填 hidden input + 调 data-callback=window.bvHuman
+# 解锁按钮(与 anytoken 懒加载模态同一 feed 机制;每日约 1 打码额度)。
+
+BIRDMAN_QUEST_URL = "https://birdman.us.ci/quest/"
+
+
+async def birdman_quest_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    kind = adapter.kind or "birdman_quest"
+    print(f"  birdman_quest flow: {adapter.name}", flush=True)
+    action: ActionEvidence | None = None
+    try:
+        await page.goto(BIRDMAN_QUEST_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception as goto_err:
+        print(f"  ! birdman goto note: {goto_err}", flush=True)
+    await wait_text_ready(page, 40, max(adapter.ready_rounds, 12))
+    if await wait_out_cloudflare(page, CF_WAIT_S):
+        return fail_result("cloudflare", adapter=kind)
+    await dismiss_obstructing_dialogs(page, stage="birdman_post_load")
+
+    # --- 登录(#site-login:已带公益站会话时自动 refresh+submit)---
+    try:
+        door = page.locator('#site-login button, button:has-text("用公益站账号登录")').first
+        if await door.count() > 0 and await door.is_visible(timeout=1500):
+            print("  birdman_quest: 用公益站账号登录", flush=True)
+            await door.click(timeout=5000)
+            action = ActionEvidence(
+                kind="dom_click", target="birdman_site_login",
+                attempted_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            await asyncio.sleep(4.0)
+    except Exception as door_err:
+        print(f"  ! birdman door note: {door_err}", flush=True)
+
+    # --- 签到按钮(form#checkin 内;未解锁时 disabled +「正在确认你是真人」)---
+    sign = page.locator('#checkin button').first
+    try:
+        await sign.wait_for(state="visible", timeout=15000)
+    except Exception:
+        text = await page_text(page, 600)
+        return fail_result("no_button", detail=text[:100], adapter=kind, action=action)
+
+    # 已签态(首跑后校准文案族;disabled + 非 pending 提示视为已签)
+    text0 = await page_text(page, 1200)
+    pending0 = "正在确认" in text0 or "正在重新确认" in text0
+    if await sign.is_disabled() and not pending0 and "还没起飞" not in text0:
+        return confirmed_done_result(
+            f"quest already done ({(await page_text(page, 200))[-40:]})",
+            adapter=kind, action=action,
+        )
+
+    # token 链(2026-12-14 实弹教训:CF api.js 建 hidden input 有秒级延迟,探针
+    # 在 input 落地前执行会判 'none' 短路放行 —— 实弹 4.4s FAIL,未等未买)。
+    # 1) 先给本机 widget ~8s 自愈窗口等 input 落地(成则省一个打码额度);
+    # 2) 标准 wait_turnstile_token:被动 6s → 白鸽购买 + data-callback 喂入;
+    # 3) 'none' 短路(input 始终未落地,被动链没触发)兜底直调 solver ——
+    #    _pick_widget 有 DOM data-sitekey 兜底,TURNSTILE_DELIVER_JS 走
+    #    data-callback 分支无需 input 也能把 token 喂给 bvHuman。
+    # 不重买:token_ready=False = 求解链已走过,直接失败;有 token 仍锁 = 交付
+    # 与应用解锁脱钩,重买无益。
+    input_seen = False
+    for _ in range(16):
+        try:
+            if await page.evaluate(
+                "() => document.querySelectorAll('[name=\"cf-turnstile-response\"]').length"
+            ):
+                input_seen = True
+                break
+        except Exception:
+            pass
+        await asyncio.sleep(0.5)
+    token_ready = await wait_turnstile_token(page, max_s=30.0)
+    if await sign.is_disabled():
+        try:
+            tok = await page.evaluate(
+                "() => { const el = document.querySelector('[name=\"cf-turnstile-response\"]');"
+                " return el ? (el.value || '') : ''; }"
+            ) or ""
+        except Exception:
+            tok = ""
+        if tok:
+            return fail_result(
+                "no_confirm", detail="turnstile token delivered but checkin still locked",
+                adapter=kind, action=action,
+            )
+        if not token_ready:
+            text = await page_text(page, 600)
+            return fail_result(
+                "no_confirm", detail=f"checkin still locked (no token): {text[:80]}",
+                adapter=kind, action=action,
+            )
+        try:
+            outcome = await cf_solver.solve_page_turnstile(page, stage="birdman_pre_click")
+        except Exception as solve_err:
+            print(f"  ! birdman solve note: {solve_err}", flush=True)
+            outcome = None
+        if not outcome or not getattr(outcome, "ok", False) or await sign.is_disabled():
+            text = await page_text(page, 600)
+            return fail_result(
+                "no_confirm", detail=f"checkin still locked: {text[:80]}",
+                adapter=kind, action=action,
+            )
+
+    # --- 快照「待领取」金额,提交后对比(正向证据;文案族首跑校准前防假阳性)---
+    def _pending(t: str) -> str:
+        m = re.search(r"待领取(?:的奖励)?\s*\$\s*([\d.]+)", t)
+        return m.group(1) if m else ""
+    before_pending = _pending(await page_text(page, 1200))
+
+    print("  birdman_quest 点击签到", flush=True)
+    try:
+        await sign.click(timeout=5000)
+    except Exception:
+        await sign.click(timeout=5000, force=True)
+    if action is None:
+        action = ActionEvidence(
+            kind="dom_click", target="#checkin button",
+            attempted_at=datetime.now().isoformat(timespec="seconds"),
+        )
+    # form POST → 整页导航;等新文档就绪
+    try:
+        await page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except Exception:
+        pass
+    await asyncio.sleep(2.0)
+
+    # --- 确认:显式成功词 或 待领取金额上涨(随机 $1~$5)---
+    for _ in range(8):
+        text = await page_text(page, 1200)
+        if re.search(r"已签|签到成功|领取成功|明天(再|见|来)", text) and "还没起飞" not in text:
+            sig = confirm_signal(text) or "已签"
+            print("  birdman_quest 签到确认", flush=True)
+            return confirmed_done_result(f"quest signed ({sig})", adapter=kind, action=action)
+        after = _pending(text)
+        if before_pending and after and float(after) > float(before_pending):
+            print(f"  birdman_quest 签到确认: 待领取 {before_pending} → {after}", flush=True)
+            return confirmed_done_result(
+                f"quest signed (待领取 +${float(after) - float(before_pending):.2f})",
+                adapter=kind, action=action,
+            )
+        await asyncio.sleep(1.5)
+
+    text = await page_text(page, 600)
+    return fail_result("no_confirm", detail=text[:100], adapter=kind, action=action)
 
 
 

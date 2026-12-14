@@ -194,6 +194,7 @@ from checkin_runner.adapters.oauth_newapi import (
     abnt_checkin,
     agentrouter_checkin,
     arkengine_checkin,
+    birdman_quest_checkin,
     gorouter_checkin,
     justwoker_checkin,
     llmroutes_checkin,
@@ -518,6 +519,9 @@ async def legacy_checkin_on_page(
             return await mengmaai_checkin(page, adapter, browser=browser)
         if kind == "agentrouter" or is_agentrouter_site(site_url):
             return await agentrouter_checkin(page, adapter, browser=browser)
+        if kind == "birdman_quest":
+            # birdman 2026-12-14 签到搬 /quest/ 鸟人游乐场(Turnstile 解锁 form#checkin)。
+            return await birdman_quest_checkin(page, adapter, browser=browser)
         if kind == "tabitoken" or is_tabitoken_site(site_url):
             return await tabitoken_checkin(page, adapter, browser=browser)
         if kind == "justwoker" or is_justwoker_site(site_url):

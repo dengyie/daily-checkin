@@ -166,6 +166,17 @@ def _adapter_from_yaml_entry(
             trust_cta_has_text=bool(entry.get("trust_cta_has_text", False)),
             kind="agentrouter",
         )
+    if kind == "birdman_quest":
+        # birdman.us.ci 2026-12-14 签到搬 /quest/ 鸟人游乐场:Turnstile 解锁
+        # form#checkin,专属流程按 kind 分发(同 agentrouter/tabitoken 先例)。
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", False)),
+            kind="birdman_quest",
+        )
     if kind == "tabitoken":
         # tabitoken.com:同 agentrouter 的 New API 系,单账号 GitHub OAuth 登录即签到。
         # 专属 tabitoken_checkin 流程按 kind 分发,kind 必须透传否则走 browser 默认。

@@ -221,6 +221,9 @@ sites:
   - name: 'huan'
     url: https://ai.huan666.de/console/personal
     kind: newapi_profile
+  # ciallo —— 2026-08-25 接入;2026-12-14 定案站方下线签到:/api/status 实证
+  # checkin_enabled=False(服务端关闭,非前端入口丢失),12-01 起持续
+  # feature_unavailable。DB enabled=0 挡调度,条目保留待站方重开。
   - name: 'ciallo'
     url: https://ioll.pp.ua/profile
     kind: newapi_profile
@@ -1220,6 +1223,14 @@ sites:
     already:
       - 'span.ph-streak-dot-done'
       - 'text=claimed'
+  # 2026-12-14 取证:switched.cloud 12-13 22:32 把 token 赚取迁到
+  # accounts.zaleris.com/tokens(页面明示 "Earning tokens ... are on Zaleris
+  # now",历史记录 "Moved in · switched.cloud · 13 December 2026")。新形态 =
+  # 赞助商短链墙(Linkvertise 5×1 / Cuty 1×1.5 / ShrinkEarn 1×1.5 / AdFoc.us
+  # 3×1.5,每日上限 12.5 tokens,00:00 UTC 重置),Linkvertise 步骤页停
+  # 「Try for free · No charge today」付费墙,非单步可自动化。晨批 no_button
+  # 根因:/tokens 302 → /runtime,Claim 按钮随迁移消失。URL 暂留旧址(每日
+  # FAIL 可见不误伤),待定案短链墙自动化 or 站方提供一键入口。
   # velamost (velamost.com 生图中转站) — 2026-12-03 接入（用户指定,mac 节点）。
   # 中文 UI,session 登录复用 9222 共享 profile(账号 mango)。签到在 /wallet 页:
   # data-testid="checkin-do"「签到 +1」→ 每日 +1 积分,满 10 积分自动换 $1 余额
@@ -1854,14 +1865,13 @@ sites:
   # dispatch site_nodes 指派 win,Mac DB 不登记任务行避免双跑,不投影 Obsidian。
 
   # birdman(birdman.us.ci / 社会你鸟人)—— 2026-11-27 接入,2026-12-07 迁移
-  # birdman.ipv64.de → birdman.us.ci(用户指正换址)。同站迁移:/api/status 实证
-  # 同 system_name/version rc.51/checkin_enabled=true/linuxdo_oauth=true,签到
-  # 入口仍 /profile「立即签到」,通用 newapi_profile 通道 + LinuxDO SSO 兜底。
-  # 迁移首日 9222 共享 profile 对新域无会话,runner SSO 兜底自动重授权(connect
-  # 侧 redirect_uri 已配新域,手工 authorize 实证全链通)。
+  # birdman.ipv64.de → birdman.us.ci。2026-12-14 站方公告(03:45)签到搬独立 SPA
+  # 「鸟人游乐场」/quest/ BIRD PLAY:签到 = Turnstile token 解锁 form#checkin
+  # (随机 $1~$5,与三个小游戏共用待领取池),登录走「用公益站账号登录」复用
+  # 公益站会话(cookie new_api_has_session)。专属 birdman_quest_checkin 通道。
   - name: 'birdman'
-    url: https://birdman.us.ci/profile
-    kind: newapi_profile
+    url: https://birdman.us.ci/quest/
+    kind: birdman_quest
     prefer_catalog_url: true
 
   # 717333(717333.xyz / Cortex AI 创作工作台)—— 2026-11-27 接入。自研 SPA

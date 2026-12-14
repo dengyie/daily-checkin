@@ -1191,9 +1191,16 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _N("xuehua", "https://api.209422.xyz/profile", prefer_catalog_url=True),
     # xuehua-2 —— 2026-11-27 删除(站方换库 @mangoqqq 无账号需邀请码注册,用户弃用)。
     # birdman(birdman.us.ci / 社会你鸟人)—— 2026-11-27 接入,2026-12-07 迁移
-    # birdman.ipv64.de → birdman.us.ci(同站,/api/status 同 rc.51,入口仍 /profile)。
-    # 标准 New API, linuxdo_oauth=true。通用 newapi_profile。
-    _N("birdman", "https://birdman.us.ci/profile", prefer_catalog_url=True),
+    # birdman.ipv64.de → birdman.us.ci;2026-12-14 站方公告(03:45)签到搬独立
+    # SPA「鸟人游乐场」https://birdman.us.ci/quest/ BIRD PLAY:签到 = Turnstile
+    # token 解锁 form#checkin(随机 $1~$5,与小游戏共用待领取池),登录走
+    # 「用公益站账号登录」复用公益站会话。专属 birdman_quest_checkin 按 kind 分发。
+    _B(
+        "birdman", "https://birdman.us.ci/quest/",
+        signs=["#checkin button"],
+        kind="birdman_quest",
+        prefer_catalog_url=True,
+    ),
     # igrok(igrok.lvyrix.com / iGrok)—— 2026-11-30 接入。标准 New API fork
     # (fork-17b5bafb1e7e, checkin_enabled=true, linuxdo_oauth=true),
     # 签到入口 /profile。通用 newapi_profile(会话走 new_api_has_session cookie)。
