@@ -735,6 +735,9 @@ sites:
   # =gh,登录身份不同即不同 CloudStudio 账号);dispatch site_nodes 指 win,
   # Mac staging DB 不登记防双跑;win 本地 data/tasks 每日投影行供调度 seed,
   # 不新增 Mac Obsidian 每日任务行。选择器经 inherit 克隆,主条目改版自动跟随。
+  # 2026-12-15 下线: 实证 gh 号与 wx 主号共享同一计费池(逐包 resourceId 全同,
+  # Δused=0),确认为同一账号的重复注册,用户拍板删除 gh 号。win 本地 DB 已
+  # delete_site + 墓碑;若将来重新注册:移除本注记即可恢复条目。
   - name: 'cloudstudio_win'
     inherit: cloudstudio
   - name: 'CHY'
