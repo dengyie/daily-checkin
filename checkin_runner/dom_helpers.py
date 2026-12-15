@@ -438,6 +438,9 @@ async def dismiss_obstructing_dialogs(page, stage: str = "interaction") -> int:
             # 控制台公告 (#noticeModal) 盖在签到按钮上,且不在通用 dismiss 选择器内;
             # 漏掉它会在后续 CTA 点击时被 mask 拦截 15s(2026-10-25 实证)。
             await _pipiwangcom_dismiss_notice(page)
+        if "amnew.dpdns.org" in url_str:
+            # 2026-12-15 改版:签到卡在「福利与邀请」tab,默认 tab 不可见。
+            await _amnew_open_welfare_tab(page)
         if "hiyo.top" in url_str:
             # 公告弹窗(AnnouncementPopup,div.fixed.inset-0.z-[120])有未读 popup
             # 公告时盖住「立即签到」,其「标记已读」按钮不在通用 dismiss 选择器内,
@@ -515,6 +518,32 @@ async def _pipiwangcom_dismiss_notice(page) -> None:
             return
         except Exception:
             continue
+
+
+async def _amnew_open_welfare_tab(page) -> None:
+    """amnew 2026-12-15 改版:签到卡在 /chat/settings/profile 的「福利与邀请」
+    tab 内,页面默认停在「账户与安全」tab → 签到钮不在 DOM 可视区,通用扫描
+    恒 no_button。这里点侧栏 nav 切到福利 tab,之后通用 CTA/already 扫描接管
+    (未签 button「签到」/已签 disabled「已签到」+ 卡片标题「今日已签到」)。
+    幂等:已在福利 tab 或找不到 nav 时静默返回。
+    """
+    try:
+        nav = page.locator('.chat-settings-nav-item:has-text("福利与邀请")').first
+        if not await nav.is_visible(timeout=1500):
+            return
+        # 已在福利 tab(is-active)时无需再点
+        if "is-active" in (await nav.get_attribute("class") or ""):
+            return
+        await nav.click(timeout=2000)
+        # 等签到卡渲染(福利数据异步加载)
+        for _ in range(8):
+            if await page.locator('button:has-text("已签到")').count() > 0 or \
+               await page.locator('button:has-text("签到")').count() > 0:
+                break
+            await asyncio.sleep(0.5)
+        print("  amnew: welfare tab opened", flush=True)
+    except Exception as e:
+        print(f"  amnew welfare tab note: {e}", flush=True)
 
 
 async def _hiyo_dismiss_announcement(page) -> int:

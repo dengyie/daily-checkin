@@ -2214,7 +2214,7 @@ class TestSitesYaml(unittest.TestCase):
         from stealth_checkin_runner import _adapter_from_yaml_entry, _BUILTIN_SITE_ADAPTERS
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "browser")
-        self.assertEqual(a.url, "https://cloudflare.pigeonw.com/#/dashboard")
+        self.assertEqual(a.url, "https://cloudflare.pigeonw.com/quota")
         self.assertTrue(a.prefer_catalog_url)
         self.assertTrue(a.trusted_sign_selectors)
         self.assertTrue(a.trusted_already_selectors)
@@ -2222,7 +2222,7 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIn("签到领取", joined)
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "pigeonw-cf"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 pigeonw-cf")
-        self.assertEqual(builtin_entry.url, "https://cloudflare.pigeonw.com/#/dashboard")
+        self.assertEqual(builtin_entry.url, "https://cloudflare.pigeonw.com/quota")
 
     def test_yaml_registers_mohua_entry(self):
         """墨华Mo(api.mohuaai.cn) 2026-10-29 接入:标准 LinuxDO+New API 站,

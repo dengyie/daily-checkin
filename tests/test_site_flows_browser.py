@@ -1725,6 +1725,125 @@ class TestPipiwangcomSpaLogin(unittest.TestCase):
         self.assertIn("_pipiwangcom_dismiss_notice(page)", block.group(0))
 
 
+class TestAmnewWelfareTab(unittest.TestCase):
+    """amnew 2026-12-15 改版:签到卡迁到 /chat/settings/profile 的「福利与邀请」tab。
+
+    默认停在「账户与安全」tab,签到卡不可见 → 通用扫描恒 no_button
+    (cron-2026-12-15.log FAIL:no_button「暂无管理令牌」实证)。
+    修复:_amnew_open_welfare_tab 切 tab,通用 newapi_profile 选择器接管。
+    """
+
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_is_amnew_site(self):
+        m = self.m
+        self.assertTrue(m.is_amnew_site("https://api.amnew.dpdns.org/chat/settings/profile"))
+        self.assertTrue(m.is_amnew_site("https://api.amnew.dpdns.org/console/personal"))
+        self.assertFalse(m.is_amnew_site("https://example.com/"))
+        self.assertFalse(m.is_amnew_site(""))
+
+    def test_open_welfare_tab_clicks_inactive_nav(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        m = self.m
+
+        class Loc:
+            def __init__(self):
+                self.clicked = False
+
+            async def is_visible(self, timeout=0):
+                return True
+
+            async def get_attribute(self, name):
+                return "chat-settings-nav-item"
+
+            async def click(self, timeout=0):
+                self.clicked = True
+
+        class FakePage:
+            def __init__(self):
+                self.loc = Loc()
+
+            def locator(self, selector):
+                assert "福利与邀请" in selector
+                return type("W", (), {"first": self.loc})()
+
+        page = FakePage()
+        with patch.object(m.asyncio, "sleep", AsyncMock()):
+            asyncio.run(m._amnew_open_welfare_tab(page))
+        self.assertTrue(page.loc.clicked)
+
+    def test_open_welfare_tab_noop_when_already_active(self):
+        """已在福利 tab(is-active)时不得重复点击。"""
+        import asyncio
+
+        m = self.m
+
+        class Loc:
+            async def is_visible(self, timeout=0):
+                return True
+
+            async def get_attribute(self, name):
+                return "chat-settings-nav-item is-active"
+
+            async def click(self, timeout=0):
+                raise AssertionError("must not click an already-active tab")
+
+        class FakePage:
+            def locator(self, selector):
+                return Loc()
+
+        asyncio.run(m._amnew_open_welfare_tab(FakePage()))  # 不抛异常即通过
+
+    def test_open_welfare_tab_noop_without_nav(self):
+        """非改版页面(无 nav)静默返回,不抛异常。"""
+        import asyncio
+
+        m = self.m
+
+        class Loc:
+            async def is_visible(self, timeout=0):
+                return False
+
+        class FakePage:
+            def locator(self, selector):
+                return Loc()
+
+        asyncio.run(m._amnew_open_welfare_tab(FakePage()))  # 不抛异常即通过
+
+    def test_source_wires_amnew_tab_into_dismiss_obstructing_dialogs(self):
+        """源码守卫:tab 切换必须挂进 dismiss_obstructing_dialogs
+        (post_load/post_sso/pre_already/pre_cta 各阶段都会走到)。"""
+        src = runner_source()
+        block = re.search(
+            r"async def dismiss_obstructing_dialogs.*?return total_closed",
+            src,
+            re.S,
+        )
+        self.assertIsNotNone(block)
+        self.assertIn('if "amnew.dpdns.org" in url_str:', block.group(0))
+        self.assertIn("_amnew_open_welfare_tab(page)", block.group(0))
+
+    def test_yaml_amnew_url_migrated(self):
+        """sites.yaml 与 builtin 必须同迁新前端 url(防 drift)。"""
+        import yaml
+
+        m = self.m
+        with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "amnew"), None)
+        self.assertIsNotNone(entry)
+        self.assertEqual(entry["url"], "https://api.amnew.dpdns.org/chat/settings/profile")
+        self.assertEqual(entry["kind"], "newapi_profile")
+        from checkin_runner.builtin_catalog import _BUILTIN_SITE_ADAPTERS
+        builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "amnew"), None)
+        self.assertIsNotNone(builtin)
+        self.assertEqual(builtin.url, "https://api.amnew.dpdns.org/chat/settings/profile")
+        self.assertTrue(m.is_amnew_site(builtin.url))
+
+
 class TestHiyoAnnouncementPopup(unittest.TestCase):
     """hiyo(free.hiyo.top) 公告弹窗遮罩清理 (2026-11-08 FAIL:no_confirm 修复)。"""
 

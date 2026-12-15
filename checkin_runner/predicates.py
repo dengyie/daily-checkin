@@ -339,6 +339,16 @@ def is_pipiwangcom_site(site_url: str) -> bool:
     return "pipiwangcom.com" in (site_url or "").lower()
 
 
+def is_amnew_site(site_url: str) -> bool:
+    """amnew (api.amnew.dpdns.org) 专属站判定。
+
+    2026-12-15 站方整体改版为 Semi Design 新前端(/chat 路径),
+    签到卡迁到 /chat/settings/profile 的「福利与邀请」tab;默认
+    停在「账户与安全」tab 时签到卡不可见 → 恒 no_button。
+    """
+    return "amnew.dpdns.org" in (site_url or "").lower()
+
+
 def is_leileihog_site(site_url: str) -> bool:
     """一梦五千年 fapi.leileihog.top 专属站判定。
 

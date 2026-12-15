@@ -715,8 +715,12 @@ sites:
   - name: '快跑'
     url: https://kuaipao.ai/console/personal
     kind: newapi_profile
+  # amnew 2026-12-15 站方整体改版为 Semi Design 新前端(/chat 路径),
+  # 签到卡迁到 /chat/settings/profile 的「福利与邀请」tab(默认停在「账户与
+  # 安全」tab,签到卡不可见);DOM 钩子 _amnew_open_welfare_tab 切 tab,
+  # 通用 newapi_profile 选择器兼容(未签 button「签到」/已签 disabled「已签到」)。
   - name: 'amnew'
-    url: https://api.amnew.dpdns.org/console/personal
+    url: https://api.amnew.dpdns.org/chat/settings/profile
     kind: newapi_profile
   # Cloud Studio(腾讯云)个人中心「完成任务送机时」任务卡:已登录用户在
   # 每日签到行右侧点「领取奖励」领取 +2 机时。领取中按钮临时变「领取中」(disabled),
@@ -1583,17 +1587,18 @@ sites:
   # /api/public/settings 实测 registration_enabled=false、linuxdo_oauth_enabled=true),
   # 纯 LinuxDO OAuth 建号/登录,不登记账密,会话失效由 runner 的 LinuxDO SSO 兜底。
   # 登录页是同域 SPA 内的 <a href="/api/auth/linuxdo/start">使用 Linux DO 登录</a>。
-  # 签到在 #/dashboard「每日签到」卡片:未签 button「签到领取」→ 点击后浏览器内
-  # 先跑 PoW(SHA-256,difficulty=18,通常 1-3s)再 POST /api/checkin →
-  # badge「今日已签到」+「今日已领取 N 次额度，明天再来」。无 turnstile/滑块。
+  # 签到原在 #/dashboard「每日签到」卡片,2026-12-15 站方改版:入口迁
+  # /quota「每日签到」卡(每日 00:00 UTC+8 重置,领 30-70 次额度),未签
+  # button.btn「签到领取」(实测无 btn-primary,按钮点击后浏览器内先跑
+  # PoW(SHA-256,difficulty=18)再 POST /api/checkin → badge「今日已签到」
+  # +「今日已领取 N 次额度，明天再来」。无 turnstile/滑块。
   # 走通用 browser 流程,选择器限定卡片主按钮以免误点顶部导航。
   - name: 'pigeonw-cf'
-    url: 'https://cloudflare.pigeonw.com/#/dashboard'
+    url: 'https://cloudflare.pigeonw.com/quota'
     kind: browser
     prefer_catalog_url: true
     ready_rounds: 20
     signs:
-      - 'button.btn-primary:has-text("签到领取")'
       - 'button:has-text("签到领取")'
     already:
       - 'text=今日已签到'

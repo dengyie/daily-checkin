@@ -624,7 +624,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     ),
     _N("cngov", "https://cngov.cc.cd/profile"),
     _N("快跑", "https://kuaipao.ai/console/personal"),
-    _N("amnew", "https://api.amnew.dpdns.org/console/personal"),
+    _N("amnew", "https://api.amnew.dpdns.org/chat/settings/profile"),
     _N("CHY", "https://chybenzun.top/profile"),
     _B(
         "chybenzun VPN",
@@ -1027,11 +1027,13 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _N("akmusi", "https://ai.akmusi.online/profile", prefer_catalog_url=True),
     # pigeonw-cf(cloudflare.pigeonw.com / 白鸽打码平台)—— 2026-10-30 接入。
     # 自研 Vue 3 SPA + 纯 LinuxDO OAuth;签到 /#/dashboard「签到领取」,浏览器内
-    # 先跑 PoW 再落账。保留在 builtin,避免 sites.yaml 读不到时静默丢站。
+    # 先跑 PoW 再落账。2026-12-15 站方改版:入口迁 /quota「每日签到」卡,
+    # 按钮实测为 button.btn(无 btn-primary)。保留在 builtin,避免 sites.yaml
+    # 读不到时静默丢站。
     _B(
         "pigeonw-cf",
-        "https://cloudflare.pigeonw.com/#/dashboard",
-        signs=['button.btn-primary:has-text("签到领取")', 'button:has-text("签到领取")'],
+        "https://cloudflare.pigeonw.com/quota",
+        signs=['button:has-text("签到领取")'],
         already=['text=今日已签到', 'text=今日已领取'],
         ready_rounds=20,
         prefer_catalog_url=True,
