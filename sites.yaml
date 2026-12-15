@@ -2314,3 +2314,19 @@ sites:
     already:
       - 'button:has-text("今日已签到")'
       - 'text=今日已签到'
+  # catvideo(CatVideo / video.ooyyh.x10.mx)—— 2026-12-15 接入,mac 节点(9222
+  # 已登录,余额 45cc)。自研 AI 视频生成站(非 New API),LinuxDO OAuth
+  # (/auth/linuxdo/login → connect.linux.do)。签到 = 首页 #signInBtn
+  # 「🎲 签到 (1~50)」→ POST /api/sign-in;已签翻「✅ 已签到」disabled=True
+  # +「今日已签到」文案(代码实证 checkSignIn/doSignIn)。未登录游客页按钮
+  # 不渲染(checkSignIn 在 authenticated 后才填文案),已签判定锚 disabled 态。
+  # 通用 browser 通道零新代码(CTA 在首页)。
+  - name: 'catvideo'
+    url: https://video.ooyyh.x10.mx/
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到")'
+    already:
+      - '#signInBtn[disabled]'
+      - 'text=今日已签到'

@@ -296,6 +296,22 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         kind="receler",
         prefer_catalog_url=True,
     ),
+    # catvideo (CatVideo / video.ooyyh.x10.mx): 2026-12-15 接入。自研 AI 视频
+    # 生成站(非 New API),LinuxDO OAuth。签到 = 首页 #signInBtn「🎲 签到
+    # (1~50)」→ POST /api/sign-in;已签翻「✅ 已签到」disabled=True。游客页
+    # 按钮不渲染(authenticated 后才填文案),已签判定锚 disabled 态。通用
+    # browser 通道(CTA 在首页)。
+    _B(
+        "catvideo",
+        "https://video.ooyyh.x10.mx/",
+        signs=['button:has-text("签到")'],
+        already=[
+            '#signInBtn[disabled]',
+            'text=今日已签到',
+        ],
+        kind="browser",
+        prefer_catalog_url=True,
+    ),
     # switched (panel.switched.cloud) — 2026-12-02 接入。Filament/Laravel 面板
     # (英文 UI),session 登录复用 9222 profile。签到 = /tokens「Claim today's
     # Cloud Tokens」整页 form POST;已签态按钮消失 + streak「Day N · claimed」
