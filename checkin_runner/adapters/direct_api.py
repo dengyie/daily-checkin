@@ -50,8 +50,10 @@ from checkin_runner.confirm import (
 from checkin_runner.balance import (
     confirmed_done_result,
 )
+from checkin_runner import cf_solver
 from checkin_runner.dom_helpers import (
     dismiss_obstructing_dialogs,
+    wait_turnstile_token,
 )
 from checkin_runner.sso import (
     _approve_linuxdo_authorize,
@@ -194,6 +196,50 @@ async def glados_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         if pre_checked_today:
             return confirmed_done_result("api/user/points history confirmed today", adapter=kind)
         return fail_result("no_button", detail=f"{pending_btn_sel} not visible", adapter=kind, stage="action")
+
+    # 2026-12-16 实证: GLaDOS 新增 Cloudflare Turnstile 验证门禁,按钮初始为
+    # button.ckb.is-locked (disabled=true, 文案 "Verification required")。
+    # 绝不强点 disabled 按钮; 先走 wait_turnstile_token(6s 被动自愈 → 白鸽求解),
+    # 再轮询解锁或已签翻态。
+    try:
+        btn_cls = str(await btn_loc.get_attribute("class") or "")
+    except Exception:
+        btn_cls = ""
+    try:
+        is_dis = bool(await btn_loc.is_disabled())
+    except Exception:
+        is_dis = False
+    has_ts = False
+    try:
+        has_ts = await page.locator('[name="cf-turnstile-response"]').count() > 0
+    except Exception:
+        has_ts = False
+    if "is-locked" in btn_cls or is_dis or has_ts:
+        ts_ok = await wait_turnstile_token(page)
+        unlocked = False
+        for _ in range(20):
+            try:
+                if await done_btn.count() > 0 and await done_btn.is_visible(timeout=300):
+                    done_txt = (await done_btn.inner_text(timeout=300) or "").strip()
+                    return confirmed_done_result(done_txt or "checkin button is-done", adapter=kind)
+            except Exception:
+                pass
+            try:
+                cur_cls = str(await btn_loc.get_attribute("class") or "")
+                cur_dis = bool(await btn_loc.is_disabled())
+                if not cur_dis and "is-locked" not in cur_cls:
+                    unlocked = True
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        if not unlocked:
+            return fail_result(
+                "interactive",
+                detail=f"glados verification locked (ts_ok={ts_ok}){cf_solver.detail_suffix(page)}",
+                adapter=kind,
+                stage="protection",
+            )
 
     # 点击签到按钮触发签到 (或触发前端切换为 is-done / Please Try Tomorrow)
     action = ActionEvidence(

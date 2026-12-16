@@ -11,6 +11,7 @@ from checkin_core.models import ActionEvidence
 from checkin_runner.config import (
     AGENTROUTER_LOGOUT_MENU_SELECTORS,
     AGENTROUTER_LOGOUT_SELECTORS,
+    CAPTCHA_WAIT_S,
     CDP_CALL_TIMEOUT_S,
     CF_WAIT_S,
     CLOSE_TIMEOUT_S,
@@ -19,12 +20,16 @@ from checkin_runner.config import (
     GOTO_TIMEOUT_MS,
     NEWAPI_ALREADY_SELECTORS,
     NEWAPI_SIGN_SELECTORS,
+    SIGN_WAIT_S,
 )
 from checkin_runner.models import (
     SiteAdapter,
     fail_result,
 )
 from checkin_runner.confirm import (
+    arm_checkin_response_watcher,
+    captcha_blocking,
+    checkin_response_verdict,
     classify_page_block,
     click_first_visible,
     confirm_signal,
@@ -33,6 +38,7 @@ from checkin_runner.confirm import (
     page_text,
     page_url,
     wait_for_any_visible,
+    wait_out_captcha,
     wait_text_ready,
 )
 from checkin_runner.balance import (
@@ -1908,17 +1914,33 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
         return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
 
     await wait_turnstile_token(page, 3.0)
+    try:
+        await cf_solver.note_cta_click(page)
+    except Exception:
+        pass
+    watcher = await arm_checkin_response_watcher(page)
     btn = await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
     if not btn:
-        _, btn2 = await wait_for_any_visible(page, ABNT_SIGN_SELECTORS, 4.0)
-        if btn2:
+        btn_loc, used = await wait_for_any_visible(page, ABNT_SIGN_SELECTORS, SIGN_WAIT_S)
+        if isinstance(used, str) and used.startswith("DONE:"):
+            return confirmed_done_result(used[5:] or "abnt already checked in", adapter="abnt")
+        if btn_loc is not None:
             try:
-                await page.click(btn2, timeout=2000)
-                btn = btn2
+                await btn_loc.click(timeout=3000)
+                btn = str(used or "立即签到")
             except Exception:
-                pass
+                try:
+                    await btn_loc.click(timeout=3000, force=True)
+                    btn = str(used or "立即签到")
+                except Exception:
+                    pass
     if not btn:
-        return fail_result("no_button", adapter="abnt", stage="confirm")
+        recheck = await page_text(page, 1200)
+        if any(ind in recheck for ind in ABNT_DONE_INDICATORS):
+            return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
+        return fail_result("no_button", detail=(await page_text(page, 120))[:80], adapter="abnt", stage="confirm")
+
+    await asyncio.sleep(2.0)
 
     # 2026-12-05 aeon.abnt.it fork 实测:点击后 UI 翻转滞后 ~6-8s(「已签到 今天
     # +Epoch …」),且存在点击丢失(首点后 GET /api/user/checkin 仍 checked_in_today:
@@ -1950,7 +1972,27 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
 
     deadline = time.monotonic() + 15.0
     api_detail = ""
+    captcha_handled = False
     while time.monotonic() < deadline:
+        if not captcha_handled:
+            try:
+                blocked = await captcha_blocking(page)
+            except Exception:
+                blocked = False
+            try:
+                awaiting = await cf_solver.awaiting_token(page, after_click=True)
+            except Exception:
+                awaiting = False
+            if blocked or awaiting:
+                captcha_handled = True
+                await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0), after_click=True)
+                deadline = max(deadline, time.monotonic() + 15.0)
+        verdict = checkin_response_verdict(watcher)
+        if verdict is not None:
+            return confirmed_done_result(
+                f"abnt network confirm: {verdict['method']} {verdict['status']}", adapter="abnt",
+                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+            )
         try:
             after = await page_text(page, 4000)
         except Exception:
@@ -2072,7 +2114,8 @@ async def abnt_checkin(page, adapter, browser=None) -> CheckinResult:
             tgt = page
         page = tgt
 
-    await _abnt_goto_profile(page)
+    if not is_authed or "/profile" not in (page.url or "").lower():
+        await _abnt_goto_profile(page)
     return await _abnt_sign_current(page, adapter)
 
 

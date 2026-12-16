@@ -1155,6 +1155,28 @@ class TestFlowWiring(unittest.TestCase):
         solve.assert_awaited_once()
         settle.assert_any_await(page, ok=False)
 
+    def test_wait_out_captcha_ignores_cf_clearance_while_awaiting_turnstile(self):
+        """站点已挂 cf_clearance Cookie 时，点击后的显式 Turnstile 弹窗仍必须求解，不得 0s 误判通过。"""
+        page = mock.Mock()
+        awaiting_seq = ["widget", "widget", ""]
+        solved = cf_solver.SolverOutcome("solved", "turnstile", "ok", seq=1)
+
+        async def fake_awaiting(_page, after_click=False):
+            return awaiting_seq.pop(0) if awaiting_seq else ""
+
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=0.0, CF_SOLVER_PROXY="http://p:1"), \
+                mock.patch.object(cf_solver, "awaiting_token", side_effect=fake_awaiting), \
+                mock.patch.object(confirm, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(confirm, "_cf_gate_cleared", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="")), \
+                mock.patch.object(confirm, "try_click_challenge_widgets", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(cf_solver, "solve_page_turnstile", mock.AsyncMock(return_value=solved)) as solve, \
+                mock.patch.object(cf_solver, "settle_if_pending", mock.AsyncMock()), \
+                mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=10.0, after_click=True))
+        self.assertIsNone(result)
+        solve.assert_awaited_once()
+
     def test_wait_out_cloudflare_reloads_after_clearance_solved(self):
         page = mock.Mock()
         urls = iter(["https://site.example/profile", "https://site.example/profile"])

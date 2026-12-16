@@ -349,6 +349,15 @@ def is_amnew_site(site_url: str) -> bool:
     return "amnew.dpdns.org" in (site_url or "").lower()
 
 
+def is_catvideo_site(site_url: str) -> bool:
+    """catvideo (video.ooyyh.x10.mx) 专属站判定。
+
+    2026-12-16 实证: 签到卡 #signInBtn 位于左侧栏「我的 · Profile」tab 内,
+    首屏停在「创作 · Create」tab 时不可见 → 恒 no_button。
+    """
+    return "ooyyh.x10.mx" in (site_url or "").lower()
+
+
 def is_leileihog_site(site_url: str) -> bool:
     """一梦五千年 fapi.leileihog.top 专属站判定。
 

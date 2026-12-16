@@ -195,6 +195,7 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     # 找「签到并开启盲盒」按钮必然 no_button（已签页没有该按钮）。先 settle
     # 再采样；按钮等不到时复采样一次文本认 done，而不是报 no_button。
     await asyncio.sleep(2.0)
+    await dismiss_obstructing_dialogs(page, stage="mengmaai_post_settle")
     text = await page_text(page, 900)
     action: ActionEvidence | None = None
     if not _sign_done(text):

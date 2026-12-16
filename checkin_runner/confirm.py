@@ -416,7 +416,8 @@ async def wait_out_captcha(
                     last_click = elapsed
             if after_click and cf_solver.lazy_modal_enabled():
                 awaiting = await cf_solver.awaiting_token(page, after_click=True)
-            if not await _blocked() or await _cf_gate_cleared(page):
+            # cf_clearance 只清整站质询，不满足点击后显式 Turnstile 弹窗（awaiting 非空）
+            if not await _blocked() or (not awaiting and await _cf_gate_cleared(page)):
                 print(f"  captcha cleared after {elapsed:.0f}s", flush=True)
                 # 喂过 token 时「验证码不再挡路」不等于站点接受（后端拒收时前端可能直接关
                 # 弹窗报错）：裁决留给业务确认——拿到成功文本才算接受，流程以失败收场算拒收

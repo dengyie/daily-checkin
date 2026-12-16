@@ -91,7 +91,7 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
 _DIALOG_DISMISS_JS = """() => {
   const candidates = [
     // 1. 语义化弹窗与模态对话框容器 (Base UI, Radix, ARIA, NewAPI, Element UI, AntD, Semi, Naive)
-    ...document.querySelectorAll('[data-slot="dialog-content"], [role="dialog"], dialog, .snowapi-dialog-content, div[class*="dialog-content"], div[class*="modal-content"], div[class*="modal-dialog"], div.ant-modal, div.ant-modal-content, div.el-dialog, div.semi-modal, div.n-modal'),
+    ...document.querySelectorAll('[data-slot="dialog-content"], [role="dialog"], dialog, .snowapi-dialog-content, div[class*="dialog-content"], div[class*="modal-content"], div[class*="modal-dialog"], div.ant-modal, div.ant-modal-content, div.el-dialog, div.semi-modal, div.n-modal, section.ann-pop, .ann-pop, .ann-mask'),
     // 2. 现代全屏固定遮罩层与居中公告容器 (Tailwind / Vue / React / Nuxt fixed overlays，如 fluxion welfare, 404api)
     ...document.querySelectorAll('div.fixed.inset-0, div.fixed.top-0.left-0, div[class*="fixed"][class*="inset-0"]'),
     // 3. 浮动置顶公告卡片与通告框 (如 404api 站点公告/通告浮窗)
@@ -441,6 +441,9 @@ async def dismiss_obstructing_dialogs(page, stage: str = "interaction") -> int:
         if "amnew.dpdns.org" in url_str:
             # 2026-12-15 改版:签到卡在「福利与邀请」tab,默认 tab 不可见。
             await _amnew_open_welfare_tab(page)
+        if "ooyyh.x10.mx" in url_str:
+            # 2026-12-16 实证:#signInBtn 在「我的 · Profile」tab 内,默认 tab 不可见。
+            await _catvideo_open_profile_tab(page)
         if "hiyo.top" in url_str:
             # 公告弹窗(AnnouncementPopup,div.fixed.inset-0.z-[120])有未读 popup
             # 公告时盖住「立即签到」,其「标记已读」按钮不在通用 dismiss 选择器内,
@@ -544,6 +547,33 @@ async def _amnew_open_welfare_tab(page) -> None:
         print("  amnew: welfare tab opened", flush=True)
     except Exception as e:
         print(f"  amnew welfare tab note: {e}", flush=True)
+
+
+async def _catvideo_open_profile_tab(page) -> None:
+    """catvideo (video.ooyyh.x10.mx) 2026-12-16 实证: 签到卡 #signInBtn 位于
+    左侧栏「我的 · Profile」tab 内,首屏停在「创作 · Create」(.rail-btn.active),
+    #signInBtn 在 DOM 中存在但不可见 → 恒 no_button。
+    点左侧栏「我的 · Profile」切到 Profile tab,之后通用 CTA/already 扫描接管。
+    幂等: 已在 Profile tab (active) 或找不到按钮时静默返回。
+    """
+    try:
+        nav = page.locator('.rail-btn:has-text("我的"), .rail-btn:has-text("Profile")').first
+        if not await nav.is_visible(timeout=1500):
+            return
+        if "active" in (await nav.get_attribute("class") or ""):
+            return
+        await nav.click(timeout=2000)
+        btn = page.locator("#signInBtn").first
+        for _ in range(8):
+            try:
+                if await btn.is_visible(timeout=300):
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        print("  catvideo: profile tab opened", flush=True)
+    except Exception as e:
+        print(f"  catvideo profile tab note: {e}", flush=True)
 
 
 async def _hiyo_dismiss_announcement(page) -> int:

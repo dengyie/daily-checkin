@@ -1742,7 +1742,7 @@ class TestIsAbntSite(unittest.TestCase):
         adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
 
         with patch.object(m, "_abnt_close_stale_tabs", new_callable=AsyncMock), \
-             patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock), \
+             patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock) as mock_goto, \
              patch.object(m, "wait_out_cloudflare", new_callable=AsyncMock, return_value=None), \
              patch.object(m, "dismiss_obstructing_dialogs", new_callable=AsyncMock), \
              patch.object(m, "page_text", new_callable=AsyncMock, return_value="Aether API 用户 ID 38 @mangoqwq 当前余额 Payload 80"), \
@@ -1751,6 +1751,61 @@ class TestIsAbntSite(unittest.TestCase):
             res = asyncio.run(m.abnt_checkin(fake_page, adapter))
             self.assertTrue(res.ok)
             mock_sso.assert_not_called()
+            self.assertEqual(mock_goto.await_count, 1)
+
+    def test_abnt_sign_current_uses_sign_wait_s_and_postclick_turnstile(self):
+        """慢水合按钮用 SIGN_WAIT_S 等待, 且点击后 awaiting_token 触发 wait_out_captcha(after_click=True)。"""
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        m = self.m
+        fake_page = AsyncMock()
+        fake_page.url = "https://aeon.abnt.it/profile"
+        fake_btn = AsyncMock()
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
+
+        text_seq = [
+            "Aether API 个人资料",
+            "每日签到 立即签到",
+            "今日已签到",
+        ]
+
+        async def fake_page_text(*_a, **_k):
+            return text_seq.pop(0) if len(text_seq) > 1 else text_seq[0]
+
+        events = []
+
+        async def fake_note_click(*_a, **_k):
+            events.append("note_cta_click")
+
+        async def fake_wait_vis(*_a, **_k):
+            events.append("wait_for_any_visible")
+            return (fake_btn, 'button:has-text("立即签到")')
+
+        async def fake_btn_click(*_a, **_k):
+            events.append("btn_click")
+
+        fake_btn.click = AsyncMock(side_effect=fake_btn_click)
+
+        with patch.object(m, "classify_page_block", return_value=None), \
+             patch.object(m, "wait_turnstile_token", new_callable=AsyncMock, return_value=True), \
+             patch.object(m, "arm_checkin_response_watcher", new_callable=AsyncMock, return_value=object()), \
+             patch.object(m, "checkin_response_verdict", return_value=None), \
+             patch.object(m, "click_first_visible", new_callable=AsyncMock, return_value=None), \
+             patch.object(m, "wait_for_any_visible", side_effect=fake_wait_vis) as mock_wait_vis, \
+             patch.object(m, "page_text", side_effect=fake_page_text), \
+             patch.object(m, "captcha_blocking", new_callable=AsyncMock, return_value=False), \
+             patch.object(m.cf_solver, "note_cta_click", side_effect=fake_note_click), \
+             patch.object(m.cf_solver, "awaiting_token", new_callable=AsyncMock, return_value=True) as mock_awaiting, \
+             patch.object(m, "wait_out_captcha", new_callable=AsyncMock, return_value=None) as mock_wait_cap, \
+             patch.object(m.asyncio, "sleep", new_callable=AsyncMock):
+            res = asyncio.run(m._abnt_sign_current(fake_page, adapter))
+        self.assertTrue(res.ok)
+        self.assertEqual(mock_wait_vis.call_args.args[2], m.SIGN_WAIT_S)
+        self.assertLess(events.index("note_cta_click"), events.index("btn_click"))
+        self.assertTrue(mock_awaiting.call_args.kwargs.get("after_click"))
+        mock_wait_cap.assert_awaited_once()
+        self.assertTrue(mock_wait_cap.call_args.kwargs.get("after_click"))
 
     def test_abnt_checkin_logged_out_calls_sso(self):
         """未登录态下(/sign-in 登录页)必须触发 try_linuxdo_sso。"""

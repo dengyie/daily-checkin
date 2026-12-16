@@ -722,6 +722,7 @@ sites:
   - name: 'amnew'
     url: https://api.amnew.dpdns.org/chat/settings/profile
     kind: newapi_profile
+    prefer_catalog_url: true
   # Cloud Studio(腾讯云)个人中心「完成任务送机时」任务卡:已登录用户在
   # 每日签到行右侧点「领取奖励」领取 +2 机时。领取中按钮临时变「领取中」(disabled),
   # 完成后按钮消失、变纯文本「已签到」→ already 判据。页内另有「绑定腾讯云账号
@@ -2342,6 +2343,7 @@ sites:
     kind: browser
     prefer_catalog_url: true
     signs:
+      - '#signInBtn:not([disabled])'
       - 'button:has-text("签到")'
     already:
       - '#signInBtn[disabled]'

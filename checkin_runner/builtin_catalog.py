@@ -304,7 +304,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _B(
         "catvideo",
         "https://video.ooyyh.x10.mx/",
-        signs=['button:has-text("签到")'],
+        signs=['#signInBtn:not([disabled])', 'button:has-text("签到")'],
         already=[
             '#signInBtn[disabled]',
             'text=今日已签到',
@@ -624,7 +624,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     ),
     _N("cngov", "https://cngov.cc.cd/profile"),
     _N("快跑", "https://kuaipao.ai/console/personal"),
-    _N("amnew", "https://api.amnew.dpdns.org/chat/settings/profile"),
+    _N("amnew", "https://api.amnew.dpdns.org/chat/settings/profile", prefer_catalog_url=True),
     _N("CHY", "https://chybenzun.top/profile"),
     _B(
         "chybenzun VPN",
