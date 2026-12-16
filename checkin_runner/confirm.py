@@ -323,16 +323,22 @@ async def try_click_challenge_widgets(page) -> bool:
     return clicked
 
 
-async def has_cf_clearance(page) -> bool:
-    """True once Cloudflare has minted cf_clearance (Turnstile passed)."""
+async def _cf_clearance_value(page) -> str:
+    """Return the current cf_clearance cookie value for the page's URL, else ''."""
     try:
         current_url = await page_url(page)
         cookies = await page.context.cookies([current_url]) if current_url else []
-        return any(
-            (c.get("name") or "").lower() == "cf_clearance" for c in cookies
-        )
+        for c in cookies:
+            if (c.get("name") or "").lower() == "cf_clearance":
+                return str(c.get("value") or "")
     except Exception:
-        return False
+        pass
+    return ""
+
+
+async def has_cf_clearance(page) -> bool:
+    """True once Cloudflare has minted cf_clearance (Turnstile passed)."""
+    return bool(await _cf_clearance_value(page))
 
 
 async def _cf_gate_cleared(page) -> bool:
@@ -381,6 +387,7 @@ async def wait_out_captcha(
         awaiting = await cf_solver.awaiting_token(page, after_click=True)
     if not await _blocked():
         return None
+    initial_clearance = await _cf_clearance_value(page)
     started = time.monotonic()
     print(
         f"  captcha/人机 — 请在 Chrome({CDP_HTTP}) 完成验证，最多等 {max_s:.0f}s…",
@@ -416,8 +423,14 @@ async def wait_out_captcha(
                     last_click = elapsed
             if after_click and cf_solver.lazy_modal_enabled():
                 awaiting = await cf_solver.awaiting_token(page, after_click=True)
-            # cf_clearance 只清整站质询，不满足点击后显式 Turnstile 弹窗（awaiting 非空）
-            if not await _blocked() or (not awaiting and await _cf_gate_cleared(page)):
+            # cf_clearance 只清整站质询，不满足点击后显式 Turnstile 弹窗（after_click / awaiting），
+            # 且页外既有的旧 cf_clearance 只有发生刷新时才算刚通关。
+            cf_cleared = False
+            if not awaiting and not after_click:
+                cur_clearance = await _cf_clearance_value(page)
+                if not initial_clearance or (cur_clearance and cur_clearance != initial_clearance):
+                    cf_cleared = await _cf_gate_cleared(page)
+            if not await _blocked() or cf_cleared:
                 print(f"  captcha cleared after {elapsed:.0f}s", flush=True)
                 # 喂过 token 时「验证码不再挡路」不等于站点接受（后端拒收时前端可能直接关
                 # 弹窗报错）：裁决留给业务确认——拿到成功文本才算接受，流程以失败收场算拒收
@@ -837,18 +850,26 @@ class CheckinResponseWatcher:
         except Exception:
             pass
 
-    def _parse(self, body) -> dict | None:
+    def _parse(self, body, method: str = "") -> dict | None:
         if not isinstance(body, dict):
             return None
         data = body.get("data") if isinstance(body.get("data"), dict) else {}
         # New API 月历变体: data.stats / data 本身承载 checked_in_today
         stats = data.get("stats") if isinstance(data.get("stats"), dict) else data
-        checked = data.get("checked_in_today", stats.get("checked_in_today"))
+        checked = data.get("checked_in_today")
+        if checked is None:
+            checked = stats.get("checked_in_today")
         if checked is None:
             checked = body.get("checked_in_today")
         quota = data.get("quota_awarded", data.get("quota_awarded_display"))
+        m = (method or "").upper()
+        if m == "GET":
+            # 只读 GET 查询的信封 success:true 只代表查询成功，必须 checked_in_today===true
+            confirmed = checked is True
+        else:
+            confirmed = (checked is not False) and (body.get("success") is True or checked is True)
         return {
-            "success": body.get("success") is True or checked is True,
+            "success": confirmed,
             "checked": checked,
             "quota": quota,
             "message": str(body.get("message") or "")[:80],
@@ -859,7 +880,7 @@ class CheckinResponseWatcher:
         for rec in self.records:
             if not rec["done"]:
                 continue
-            parsed = self._parse(rec["body"])
+            parsed = self._parse(rec["body"], method=rec["method"])
             if parsed and parsed["success"] and 200 <= rec["status"] < 300:
                 parsed["method"] = rec["method"]
                 parsed["status"] = rec["status"]

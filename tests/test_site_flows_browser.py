@@ -8,6 +8,8 @@ import inspect
 import json
 import os
 import re
+import shutil
+import subprocess
 import pytest
 import unittest
 import yaml
@@ -1197,9 +1199,9 @@ class GladosCheckinTest(unittest.TestCase):
                 if _is_done_sel(self.sel):
                     return 1 if state["clicked"] else 0
                 return 1
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
                 return "ckb"
-            async def is_disabled(self):
+            async def is_disabled(self, timeout=None):
                 return False
             async def is_visible(self, timeout=500):
                 if _is_done_sel(self.sel):
@@ -1256,9 +1258,9 @@ class GladosCheckinTest(unittest.TestCase):
                 if _is_done_sel(self.sel):
                     return 1 if state["clicked"] else 0
                 return 1
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
                 return "ckb"
-            async def is_disabled(self):
+            async def is_disabled(self, timeout=None):
                 return False
             async def is_visible(self, timeout=500):
                 if _is_done_sel(self.sel):
@@ -2200,7 +2202,7 @@ class TestCatvideoProfileTab(unittest.TestCase):
             async def is_visible(self, timeout=0):
                 return True
 
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
                 return "rail-btn"
 
             async def click(self, timeout=0):
@@ -2235,7 +2237,7 @@ class TestCatvideoProfileTab(unittest.TestCase):
             async def is_visible(self, timeout=0):
                 return True
 
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
                 return "rail-btn active"
 
             async def click(self, timeout=0):
@@ -2247,6 +2249,44 @@ class TestCatvideoProfileTab(unittest.TestCase):
 
         asyncio.run(m._catvideo_open_profile_tab(FakePage()))
 
+    def test_open_profile_tab_clicks_when_class_is_inactive(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        m = self.m
+
+        class NavLoc:
+            def __init__(self):
+                self.clicked = False
+
+            async def is_visible(self, timeout=0):
+                return True
+
+            async def get_attribute(self, name, timeout=None):
+                return "rail-btn inactive"
+
+            async def click(self, timeout=0):
+                self.clicked = True
+
+        class SignBtnLoc:
+            async def is_visible(self, timeout=0):
+                return True
+
+        class FakePage:
+            def __init__(self):
+                self.nav = NavLoc()
+                self.sign_btn = SignBtnLoc()
+
+            def locator(self, selector):
+                if "#signInBtn" in selector:
+                    return type("W", (), {"first": self.sign_btn})()
+                return type("W", (), {"first": self.nav})()
+
+        page = FakePage()
+        with patch.object(m.asyncio, "sleep", AsyncMock()):
+            asyncio.run(m._catvideo_open_profile_tab(page))
+        self.assertTrue(page.nav.clicked)
+
     def test_source_wires_catvideo_and_mengmaai_dismiss(self):
         src = runner_source()
         block = re.search(
@@ -2255,11 +2295,68 @@ class TestCatvideoProfileTab(unittest.TestCase):
             re.S,
         )
         self.assertIsNotNone(block)
-        self.assertIn('if "ooyyh.x10.mx" in url_str:', block.group(0))
+        self.assertIn("if is_catvideo_site(url_str):", block.group(0))
         self.assertIn("_catvideo_open_profile_tab(page)", block.group(0))
-        self.assertIn("section.ann-pop", src)
+        self.assertIn(".ann-pop", src)
         self.assertIn(".ann-mask", src)
+        self.assertIn("clickedBtns", src)
         self.assertIn('dismiss_obstructing_dialogs(page, stage="mengmaai_post_settle")', src)
+
+    @unittest.skipUnless(shutil.which("node"), "node required to execute _DIALOG_DISMISS_JS")
+    def test_dialog_dismiss_js_deduplicates_nested_ann_mask_pop(self):
+        from checkin_runner import dom_helpers
+
+        js_fn = dom_helpers._DIALOG_DISMISS_JS
+        node_script = """
+const fn = __JS_FN__;
+let clicks = 0;
+const btn = {
+  disabled: false,
+  innerText: '知道了',
+  textContent: '知道了',
+  attrs: {},
+  getAttribute(k) { return this.attrs[k] ?? null; },
+  removeAttribute(k) { delete this.attrs[k]; },
+  click() { clicks += 1; },
+};
+function makeContainer(cls) {
+  return {
+    cls,
+    attrs: {},
+    innerText: '系统公告 请查阅最新规则',
+    textContent: '系统公告 请查阅最新规则',
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getBoundingClientRect() { return { width: 400, height: 300 }; },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [btn];
+      return [];
+    },
+    querySelector(sel) {
+      if (sel.includes('button')) return btn;
+      return null;
+    },
+  };
+}
+const mask = makeContainer('ann-mask');
+const pop = makeContainer('ann-pop');
+global.window = {
+  getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }; },
+};
+global.Event = class { constructor(type) { this.type = type; } };
+global.document = {
+  querySelectorAll(sel) {
+    if (sel.includes('.ann-mask')) return [pop, mask];
+    return [];
+  },
+};
+const closed = fn();
+console.log(JSON.stringify({ closed, clicks }));
+""".replace("__JS_FN__", js_fn)
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["closed"], 1)
+        self.assertEqual(out["clicks"], 1)
 
     def test_yaml_catvideo_matches_builtin(self):
         import yaml
@@ -2293,6 +2390,8 @@ class TestGladosTurnstileGate(unittest.TestCase):
         def _is_done_sel(sel: str) -> bool:
             return "is-done" in sel and ":not(" not in sel
 
+        timeouts = []
+
         class FakeLocator:
             def __init__(self, sel):
                 self.sel = sel
@@ -2313,10 +2412,12 @@ class TestGladosTurnstileGate(unittest.TestCase):
                     return state["clicked"]
                 return True
 
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
+                timeouts.append(("get_attribute", timeout))
                 return "ckb" if state["unlocked"] else "ckb is-locked"
 
-            async def is_disabled(self):
+            async def is_disabled(self, timeout=None):
+                timeouts.append(("is_disabled", timeout))
                 return not state["unlocked"]
 
             async def inner_text(self, timeout=500):
@@ -2354,10 +2455,12 @@ class TestGladosTurnstileGate(unittest.TestCase):
             res = self.asyncio.run(m.glados_checkin(FakePage(), adapter))
         self.assertEqual(res.status, "OK")
         self.assertTrue(state["clicked"])
+        self.assertTrue(all(t is not None and t <= 2000 for _, t in timeouts))
 
     def test_glados_still_locked_returns_interactive_without_force_click(self):
         m = self.m
         clicks = []
+        timeouts = []
 
         class FakeLocator:
             def __init__(self, sel):
@@ -2377,10 +2480,12 @@ class TestGladosTurnstileGate(unittest.TestCase):
             async def is_visible(self, timeout=500):
                 return not ("is-done" in self.sel and ":not(" not in self.sel)
 
-            async def get_attribute(self, name):
+            async def get_attribute(self, name, timeout=None):
+                timeouts.append(("get_attribute", timeout))
                 return "ckb is-locked"
 
-            async def is_disabled(self):
+            async def is_disabled(self, timeout=None):
+                timeouts.append(("is_disabled", timeout))
                 return True
 
             async def click(self, **kw):
@@ -2411,6 +2516,79 @@ class TestGladosTurnstileGate(unittest.TestCase):
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.reason, "interactive")
         self.assertEqual(clicks, [])
+        self.assertTrue(all(t is not None and t <= 2000 for _, t in timeouts))
+
+    def test_glados_late_mounted_turnstile_still_invokes_solver_and_unlocks(self):
+        m = self.m
+        state = {"ts_polls": 0, "unlocked": False, "clicked": False}
+
+        def _is_done_sel(sel: str) -> bool:
+            return "is-done" in sel and ":not(" not in sel
+
+        class FakeLocator:
+            def __init__(self, sel):
+                self.sel = sel
+
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                if "cf-turnstile-response" in self.sel:
+                    state["ts_polls"] += 1
+                    return 1 if state["ts_polls"] >= 3 else 0
+                if _is_done_sel(self.sel):
+                    return 1 if state["clicked"] else 0
+                return 1
+
+            async def is_visible(self, timeout=500):
+                if _is_done_sel(self.sel):
+                    return state["clicked"]
+                return True
+
+            async def get_attribute(self, name, timeout=None):
+                return "ckb" if state["unlocked"] else "ckb is-locked"
+
+            async def is_disabled(self, timeout=None):
+                return not state["unlocked"]
+
+            async def inner_text(self, timeout=500):
+                if _is_done_sel(self.sel) and state["clicked"]:
+                    return "Checkin! Got 2 Points"
+                return "Checkin" if state["unlocked"] else "Verification required"
+
+            async def click(self, **kw):
+                assert state["unlocked"], "must not click while locked"
+                state["clicked"] = True
+
+        class FakePage:
+            url = "https://glados.rocks/console/checkin"
+
+            async def goto(self, *a, **k):
+                pass
+
+            def locator(self, sel):
+                return FakeLocator(sel)
+
+        async def fake_wait_ts(page, *a, **k):
+            state["unlocked"] = True
+            return True
+
+        async def fake_fetch_points(page):
+            return {"code": 0, "history": []}
+
+        adapter = m.resolve_site("glados", "https://glados.rocks/console/checkin")
+        with mock.patch.object(m, "wait_turnstile_token", mock.AsyncMock(side_effect=fake_wait_ts)) as wait_ts, \
+             mock.patch.object(m, "_glados_fetch_points", fake_fetch_points), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="GLaDOS Points")), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://glados.rocks/console/checkin")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.glados_checkin(FakePage(), adapter))
+        self.assertEqual(res.status, "OK")
+        wait_ts.assert_awaited_once()
+        self.assertTrue(state["clicked"])
 
 
 if __name__ == "__main__":

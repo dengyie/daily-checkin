@@ -6,7 +6,10 @@ import re
 import time
 from datetime import datetime
 from urllib.parse import urlparse
-from checkin_core.models import ActionEvidence
+from checkin_core.models import (
+    ActionEvidence,
+    ConfirmationEvidence,
+)
 
 from checkin_runner.config import (
     AGENTROUTER_LOGOUT_MENU_SELECTORS,
@@ -25,6 +28,7 @@ from checkin_runner.config import (
 from checkin_runner.models import (
     SiteAdapter,
     fail_result,
+    ok_result,
 )
 from checkin_runner.confirm import (
     arm_checkin_response_watcher,
@@ -33,6 +37,7 @@ from checkin_runner.confirm import (
     classify_page_block,
     click_first_visible,
     confirm_signal,
+    disarm_checkin_response_watcher,
     is_valid_checkin_confirm,
     looks_logged_out,
     page_text,
@@ -1914,115 +1919,136 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
         return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
 
     await wait_turnstile_token(page, 3.0)
-    try:
-        await cf_solver.note_cta_click(page)
-    except Exception:
-        pass
     watcher = await arm_checkin_response_watcher(page)
-    btn = await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
-    if not btn:
-        btn_loc, used = await wait_for_any_visible(page, ABNT_SIGN_SELECTORS, SIGN_WAIT_S)
-        if isinstance(used, str) and used.startswith("DONE:"):
-            return confirmed_done_result(used[5:] or "abnt already checked in", adapter="abnt")
-        if btn_loc is not None:
-            try:
-                await btn_loc.click(timeout=3000)
-                btn = str(used or "立即签到")
-            except Exception:
+    try:
+        try:
+            await cf_solver.note_cta_click(page)
+        except Exception:
+            pass
+        btn = await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
+        if not btn:
+            btn_loc, used = await wait_for_any_visible(page, ABNT_SIGN_SELECTORS, SIGN_WAIT_S)
+            if isinstance(used, str) and used.startswith("DONE:"):
+                return confirmed_done_result(used[5:] or "abnt already checked in", adapter="abnt")
+            if btn_loc is not None:
                 try:
-                    await btn_loc.click(timeout=3000, force=True)
-                    btn = str(used or "立即签到")
+                    await cf_solver.note_cta_click(page)
                 except Exception:
                     pass
-    if not btn:
-        recheck = await page_text(page, 1200)
-        if any(ind in recheck for ind in ABNT_DONE_INDICATORS):
-            return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
-        return fail_result("no_button", detail=(await page_text(page, 120))[:80], adapter="abnt", stage="confirm")
+                try:
+                    await btn_loc.click(timeout=3000)
+                    btn = str(used or "立即签到")
+                except Exception:
+                    try:
+                        await btn_loc.click(timeout=3000, force=True)
+                        btn = str(used or "立即签到")
+                    except Exception:
+                        pass
+        if not btn:
+            recheck = await page_text(page, 1200)
+            if any(ind in recheck for ind in ABNT_DONE_INDICATORS):
+                return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
+            return fail_result("no_button", detail=(await page_text(page, 120))[:80], adapter="abnt", stage="confirm")
 
-    await asyncio.sleep(2.0)
+        action = ActionEvidence(
+            kind="dom_click",
+            target=btn,
+            attempted_at=datetime.now().isoformat(timespec="seconds"),
+        )
+        await asyncio.sleep(2.0)
 
-    # 2026-12-05 aeon.abnt.it fork 实测:点击后 UI 翻转滞后 ~6-8s(「已签到 今天
-    # +Epoch …」),且存在点击丢失(首点后 GET /api/user/checkin 仍 checked_in_today:
-    # false)。确认改为三通道:①DOM 文案轮询(原逻辑);②页内 fetch GET
-    # /api/user/checkin 读 checked_in_today(权威,免 UI 滞后);③有界补点一次
-    # (防丢击,幂等——服务端 checked_in_today 已 true 时重复 POST 无副作用)。
-    async def _abnt_api_checked_today() -> tuple[bool | None, str]:
-        """页内 fetch 签到状态;返回 (checked_in_today|None, detail)。"""
-        try:
-            ret = await page.evaluate(
-                """async () => {
-                    const r = await fetch('/api/user/checkin?month=' +
-                        new Date().toISOString().slice(0,7), {credentials:'include'});
-                    if (!r.ok) return null;
-                    const j = await r.json().catch(() => null);
-                    return j && j.data && j.data.stats ? j.data.stats : null;
-                }"""
-            )
-        except Exception:
-            return None, ""
-        if not isinstance(ret, dict):
-            return None, ""
-        rec = (ret.get("records") or [{}])[0] if ret.get("records") else {}
-        awarded = rec.get("quota_awarded")
-        detail = f"api:checked_in_today={ret.get('checked_in_today')}"
-        if awarded:
-            detail += f", quota_awarded={awarded}"
-        return bool(ret.get("checked_in_today")), detail
-
-    deadline = time.monotonic() + 15.0
-    api_detail = ""
-    captcha_handled = False
-    while time.monotonic() < deadline:
-        if not captcha_handled:
+        # 2026-12-05 aeon.abnt.it fork 实测:点击后 UI 翻转滞后 ~6-8s(「已签到 今天
+        # +Epoch …」),且存在点击丢失(首点后 GET /api/user/checkin 仍 checked_in_today:
+        # false)。确认改为三通道:①DOM 文案轮询(原逻辑);②页内 fetch GET
+        # /api/user/checkin 读 checked_in_today(权威,免 UI 滞后);③有界补点一次
+        # (防丢击,幂等——服务端 checked_in_today 已 true 时重复 POST 无副作用)。
+        async def _abnt_api_checked_today() -> tuple[bool | None, str]:
+            """页内 fetch 签到状态;返回 (checked_in_today|None, detail)。"""
             try:
-                blocked = await captcha_blocking(page)
-            except Exception:
-                blocked = False
-            try:
-                awaiting = await cf_solver.awaiting_token(page, after_click=True)
-            except Exception:
-                awaiting = False
-            if blocked or awaiting:
-                captcha_handled = True
-                await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0), after_click=True)
-                deadline = max(deadline, time.monotonic() + 15.0)
-        verdict = checkin_response_verdict(watcher)
-        if verdict is not None:
-            return confirmed_done_result(
-                f"abnt network confirm: {verdict['method']} {verdict['status']}", adapter="abnt",
-                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
-            )
-        try:
-            after = await page_text(page, 4000)
-        except Exception:
-            after = ""
-        if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
-            "立即签到" not in after and is_valid_checkin_confirm(after)
-        ):
-            return confirmed_done_result(
-                f"abnt check-in clicked ({btn}) confirm=yes(dom)", adapter="abnt",
-                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
-            )
-        checked, api_detail = await _abnt_api_checked_today()
-        if checked:
-            return confirmed_done_result(
-                f"abnt check-in clicked ({btn}) confirm=yes({api_detail})", adapter="abnt",
-                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
-            )
-        await asyncio.sleep(1.5)
-
-    # DOM 未翻 + API 未见已签:补点一次再短轮询(防丢击;幂等,已签时服务端不重复发)
-    try:
-        await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
-        for _ in range(6):
-            await asyncio.sleep(1.5)
-            checked, api_detail = await _abnt_api_checked_today()
-            if checked:
-                return confirmed_done_result(
-                    f"abnt check-in clicked (reclick) confirm=yes({api_detail})", adapter="abnt",
-                    action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+                ret = await page.evaluate(
+                    """async () => {
+                        const r = await fetch('/api/user/checkin?month=' +
+                            new Date().toISOString().slice(0,7), {credentials:'include'});
+                        if (!r.ok) return null;
+                        const j = await r.json().catch(() => null);
+                        return j && j.data && j.data.stats ? j.data.stats : null;
+                    }"""
                 )
+            except Exception:
+                return None, ""
+            if not isinstance(ret, dict):
+                return None, ""
+            rec = (ret.get("records") or [{}])[0] if ret.get("records") else {}
+            awarded = rec.get("quota_awarded")
+            detail = f"api:checked_in_today={ret.get('checked_in_today')}"
+            if awarded:
+                detail += f", quota_awarded={awarded}"
+            return bool(ret.get("checked_in_today")), detail
+
+        async def _abnt_network_ok(verdict: dict) -> CheckinResult:
+            sig = f"abnt network confirm: {verdict['method']} {verdict['status']} {verdict.get('message') or ''}".strip()
+            await cf_solver.settle_if_pending(page, ok=True)
+            return ok_result(
+                "OK",
+                adapter="abnt",
+                detail=f"{sig}{cf_solver.detail_suffix(page)}",
+                action=action,
+                confirmation=ConfirmationEvidence(
+                    kind="network_response",
+                    source="spa_api_response",
+                    summary=sig[:160],
+                    observed_at=datetime.now().isoformat(timespec="seconds"),
+                    checked_in_today=True,
+                ),
+                pre_state="PENDING",
+                post_state="DONE",
+                transition="PENDING_TO_DONE",
+                attribution="runner",
+            )
+
+        async def _abnt_has_unresolved_captcha() -> bool:
+            try:
+                if await captcha_blocking(page):
+                    return True
+            except Exception:
+                pass
+            if not cf_solver.lazy_modal_enabled():
+                try:
+                    return bool(await cf_solver.awaiting_token(page, after_click=True))
+                except Exception:
+                    pass
+            return False
+
+        deadline = time.monotonic() + 15.0
+        api_detail = ""
+        captcha_handled = False
+        while time.monotonic() < deadline:
+            if not captcha_handled:
+                try:
+                    blocked = await captcha_blocking(page)
+                except Exception:
+                    blocked = False
+                lazy_awaiting = ""
+                if cf_solver.lazy_modal_enabled():
+                    try:
+                        lazy_awaiting = await cf_solver.awaiting_token(page, after_click=True)
+                    except Exception:
+                        lazy_awaiting = ""
+                if blocked or lazy_awaiting:
+                    captcha_handled = True
+                    cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0), after_click=True)
+                    if cap == "INTERACTIVE":
+                        return fail_result(
+                            "interactive",
+                            detail=f"abnt captcha blocks check-in after click{cf_solver.detail_suffix(page)}",
+                            adapter="abnt",
+                            action=action,
+                            stage="protection",
+                        )
+                    deadline = max(deadline, time.monotonic() + 15.0)
+            verdict = checkin_response_verdict(watcher)
+            if verdict is not None:
+                return await _abnt_network_ok(verdict)
             try:
                 after = await page_text(page, 4000)
             except Exception:
@@ -2031,29 +2057,78 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
                 "立即签到" not in after and is_valid_checkin_confirm(after)
             ):
                 return confirmed_done_result(
-                    f"abnt check-in clicked (reclick) confirm=yes(dom)", adapter="abnt",
-                    action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+                    f"abnt check-in clicked ({btn}) confirm=yes(dom)", adapter="abnt",
+                    action=action,
                 )
-    except Exception:
-        pass
+            checked, api_detail = await _abnt_api_checked_today()
+            if checked:
+                return confirmed_done_result(
+                    f"abnt check-in clicked ({btn}) confirm=yes({api_detail})", adapter="abnt",
+                    action=action,
+                )
+            await asyncio.sleep(1.5)
 
-    # 有界一次 reload 重扫兜底(防新加坡节点/CF 代理回源翻转慢,只读不重点击)
-    try:
-        await _abnt_goto_profile(page)
-        after = await page_text(page, 4000)
-        checked, api_detail = await _abnt_api_checked_today()
-        if checked or any(ind in after for ind in ABNT_DONE_INDICATORS) or (
-            "立即签到" not in after and is_valid_checkin_confirm(after)
-        ):
-            return confirmed_done_result(
-                f"abnt check-in confirm=yes after reload({api_detail or 'dom'})", adapter="abnt",
-                action=ActionEvidence(kind="dom_click", target=btn, attempted_at=datetime.now().isoformat(timespec="seconds")),
+        # DOM 未翻 + API 未见已签:补点一次再短轮询(防丢击;幂等,已签时服务端不重复发)
+        try:
+            await click_first_visible(page, ABNT_SIGN_SELECTORS, timeout_each=1500)
+            for _ in range(6):
+                await asyncio.sleep(1.5)
+                verdict = checkin_response_verdict(watcher)
+                if verdict is not None:
+                    return await _abnt_network_ok(verdict)
+                checked, api_detail = await _abnt_api_checked_today()
+                if checked:
+                    return confirmed_done_result(
+                        f"abnt check-in clicked (reclick) confirm=yes({api_detail})", adapter="abnt",
+                        action=action,
+                    )
+                try:
+                    after = await page_text(page, 4000)
+                except Exception:
+                    after = ""
+                if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+                    "立即签到" not in after and is_valid_checkin_confirm(after)
+                ):
+                    return confirmed_done_result(
+                        f"abnt check-in clicked (reclick) confirm=yes(dom)", adapter="abnt",
+                        action=action,
+                    )
+        except Exception:
+            pass
+
+        pre_reload_unresolved = await _abnt_has_unresolved_captcha()
+
+        # 有界一次 reload 重扫兜底(防新加坡节点/CF 代理回源翻转慢,只读不重点击)
+        try:
+            await _abnt_goto_profile(page)
+            after = await page_text(page, 4000)
+            checked, api_detail = await _abnt_api_checked_today()
+            if checked or any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+                "立即签到" not in after and is_valid_checkin_confirm(after)
+            ):
+                return confirmed_done_result(
+                    f"abnt check-in confirm=yes after reload({api_detail or 'dom'})", adapter="abnt",
+                    action=action,
+                )
+        except Exception:
+            pass
+        if pre_reload_unresolved or await _abnt_has_unresolved_captcha():
+            return fail_result(
+                "interactive",
+                detail=f"abnt post-click turnstile/captcha unresolved{cf_solver.detail_suffix(page)}",
+                adapter="abnt",
+                action=action,
+                stage="protection",
             )
-    except Exception:
-        pass
-    return fail_result(
-        "no_confirm", detail=f"clicked {btn} but no done text (api={api_detail or 'n/a'})", adapter="abnt", stage="confirm",
-    )
+        return fail_result(
+            "no_confirm",
+            detail=f"clicked {btn} but no done text (api={api_detail or 'n/a'}){cf_solver.detail_suffix(page)}",
+            adapter="abnt",
+            action=action,
+            stage="confirm",
+        )
+    finally:
+        disarm_checkin_response_watcher(page, watcher)
 
 
 async def abnt_checkin(page, adapter, browser=None) -> CheckinResult:

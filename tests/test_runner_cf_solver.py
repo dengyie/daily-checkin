@@ -1177,6 +1177,49 @@ class TestFlowWiring(unittest.TestCase):
         self.assertIsNone(result)
         solve.assert_awaited_once()
 
+    def test_wait_out_captcha_after_click_without_proxy_ignores_cf_clearance(self):
+        """after_click=True 且未配 CF_SOLVER_PROXY 时，cf_clearance 同样不得跳过弹窗等待。"""
+        page = mock.Mock()
+        blocking = mock.AsyncMock(side_effect=[True, True, False])
+        gate_cleared = mock.AsyncMock(return_value=True)
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=0.0, CF_SOLVER_PROXY=""), \
+                mock.patch.object(confirm, "captcha_blocking", blocking), \
+                mock.patch.object(confirm, "_cf_gate_cleared", gate_cleared), \
+                mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="")), \
+                mock.patch.object(confirm, "try_click_challenge_widgets", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(cf_solver, "settle_if_pending", mock.AsyncMock()), \
+                mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=10.0, after_click=True))
+        self.assertIsNone(result)
+        gate_cleared.assert_not_awaited()
+        self.assertEqual(blocking.await_count, 3)
+
+    def test_wait_out_captcha_after_click_false_ignores_stale_cf_clearance_until_rotated(self):
+        """整页等待前已有旧 cf_clearance 时不提前放行，直到签发出新 Cookie 值。"""
+        page = mock.Mock()
+        page.url = "https://site.example/profile"
+        cookie_seq = [
+            [{"name": "cf_clearance", "value": "old_tok"}],
+            [{"name": "cf_clearance", "value": "old_tok"}],
+            [{"name": "cf_clearance", "value": "new_tok"}],
+        ]
+        page.context = mock.Mock()
+        page.context.cookies = mock.AsyncMock(side_effect=cookie_seq)
+        gate_cleared = mock.AsyncMock(return_value=True)
+        page_text = mock.AsyncMock(return_value="")
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=99.0, CF_SOLVER_PROXY=""), \
+                mock.patch.object(confirm, "page_url", mock.AsyncMock(return_value="https://site.example/profile")), \
+                mock.patch.object(confirm, "captcha_blocking", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(confirm, "_cf_gate_cleared", gate_cleared), \
+                mock.patch.object(confirm, "page_text", page_text), \
+                mock.patch.object(confirm, "try_click_challenge_widgets", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(cf_solver, "settle_if_pending", mock.AsyncMock()), \
+                mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=10.0, after_click=False))
+        self.assertIsNone(result)
+        gate_cleared.assert_awaited_once()
+        self.assertEqual(page_text.await_count, 1)
+
     def test_wait_out_cloudflare_reloads_after_clearance_solved(self):
         page = mock.Mock()
         urls = iter(["https://site.example/profile", "https://site.example/profile"])
@@ -1943,6 +1986,94 @@ class TestSsoCloudflareWiring(unittest.TestCase):
                         source.index('return "CLOUDFLARE"', source.index("CF on OAuth path")))
         # wait_out_cloudflare 与两个 SSO 循环共用同一条换 clearance 的路径
         self.assertIn("await _sso_cf_clearance(page, url)", inspect.getsource(sso.wait_out_cloudflare))
+
+
+class TestCheckinResponseWatcher(unittest.TestCase):
+    """CheckinResponseWatcher 按 HTTP 方法区分 GET 查询与 POST 提交响应。"""
+
+    def test_get_never_confirms_without_checked_in_today_true(self):
+        w = confirm.CheckinResponseWatcher()
+        w.records = [
+            {
+                "url": "https://site.example/api/user/checkin?month=2026-12",
+                "method": "GET",
+                "status": 200,
+                "body": {"success": True, "data": {"stats": {"checked_in_today": False}}},
+                "done": True,
+            }
+        ]
+        self.assertIsNone(w.verdict())
+
+    def test_get_confirms_when_checked_in_today_is_true_including_none_outer_field(self):
+        w = confirm.CheckinResponseWatcher()
+        w.records = [
+            {
+                "url": "https://site.example/api/user/checkin?month=2026-12",
+                "method": "GET",
+                "status": 200,
+                "body": {"success": True, "data": {"stats": {"checked_in_today": True}}},
+                "done": True,
+            }
+        ]
+        v = w.verdict()
+        self.assertIsNotNone(v)
+        self.assertEqual(v["method"], "GET")
+        self.assertTrue(v["checked"])
+
+        w2 = confirm.CheckinResponseWatcher()
+        w2.records = [
+            {
+                "url": "https://site.example/api/user/checkin?month=2026-12",
+                "method": "GET",
+                "status": 200,
+                "body": {"success": True, "data": {"checked_in_today": None, "stats": {"checked_in_today": True}}},
+                "done": True,
+            }
+        ]
+        v2 = w2.verdict()
+        self.assertIsNotNone(v2)
+        self.assertTrue(v2["checked"])
+
+    def test_post_confirms_success_true_and_rejects_checked_false_or_failure(self):
+        w_ok = confirm.CheckinResponseWatcher()
+        w_ok.records = [
+            {
+                "url": "https://site.example/api/user/checkin",
+                "method": "POST",
+                "status": 200,
+                "body": {"success": True, "message": "签到成功"},
+                "done": True,
+            }
+        ]
+        v = w_ok.verdict()
+        self.assertIsNotNone(v)
+        self.assertEqual(v["method"], "POST")
+        self.assertEqual(v["status"], 200)
+        self.assertTrue(v["success"])
+
+        w_false_checked = confirm.CheckinResponseWatcher()
+        w_false_checked.records = [
+            {
+                "url": "https://site.example/api/user/checkin",
+                "method": "POST",
+                "status": 200,
+                "body": {"success": True, "data": {"checked_in_today": False}},
+                "done": True,
+            }
+        ]
+        self.assertIsNone(w_false_checked.verdict())
+
+        w_fail = confirm.CheckinResponseWatcher()
+        w_fail.records = [
+            {
+                "url": "https://site.example/api/user/checkin",
+                "method": "POST",
+                "status": 200,
+                "body": {"success": False, "message": "failed"},
+                "done": True,
+            }
+        ]
+        self.assertIsNone(w_fail.verdict())
 
 
 if __name__ == "__main__":

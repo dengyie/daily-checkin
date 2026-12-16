@@ -1790,11 +1790,13 @@ class TestIsAbntSite(unittest.TestCase):
         with patch.object(m, "classify_page_block", return_value=None), \
              patch.object(m, "wait_turnstile_token", new_callable=AsyncMock, return_value=True), \
              patch.object(m, "arm_checkin_response_watcher", new_callable=AsyncMock, return_value=object()), \
+             patch.object(m, "disarm_checkin_response_watcher") as mock_disarm, \
              patch.object(m, "checkin_response_verdict", return_value=None), \
              patch.object(m, "click_first_visible", new_callable=AsyncMock, return_value=None), \
              patch.object(m, "wait_for_any_visible", side_effect=fake_wait_vis) as mock_wait_vis, \
              patch.object(m, "page_text", side_effect=fake_page_text), \
              patch.object(m, "captcha_blocking", new_callable=AsyncMock, return_value=False), \
+             patch.object(m.cf_solver, "lazy_modal_enabled", return_value=True), \
              patch.object(m.cf_solver, "note_cta_click", side_effect=fake_note_click), \
              patch.object(m.cf_solver, "awaiting_token", new_callable=AsyncMock, return_value=True) as mock_awaiting, \
              patch.object(m, "wait_out_captcha", new_callable=AsyncMock, return_value=None) as mock_wait_cap, \
@@ -1802,10 +1804,147 @@ class TestIsAbntSite(unittest.TestCase):
             res = asyncio.run(m._abnt_sign_current(fake_page, adapter))
         self.assertTrue(res.ok)
         self.assertEqual(mock_wait_vis.call_args.args[2], m.SIGN_WAIT_S)
-        self.assertLess(events.index("note_cta_click"), events.index("btn_click"))
+        wait_idx = events.index("wait_for_any_visible")
+        click_idx = events.index("btn_click")
+        post_wait_note_idx = events.index("note_cta_click", wait_idx)
+        self.assertLess(post_wait_note_idx, click_idx)
         self.assertTrue(mock_awaiting.call_args.kwargs.get("after_click"))
         mock_wait_cap.assert_awaited_once()
         self.assertTrue(mock_wait_cap.call_args.kwargs.get("after_click"))
+        mock_disarm.assert_called_once()
+
+    def test_abnt_sign_current_ignores_get_false_and_confirms_post_with_network_evidence(self):
+        """使用真实 CheckinResponseWatcher：GET checked_in_today=false 不得误判，POST success=true 按 network_response 确认。"""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        m = self.m
+        fake_page = MagicMock()
+        fake_page.url = "https://aeon.abnt.it/profile"
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
+
+        created_watchers = []
+        orig_arm = m.arm_checkin_response_watcher
+
+        async def track_arm(page):
+            w = await orig_arm(page)
+            created_watchers.append(w)
+            return w
+
+        eval_calls = {"n": 0}
+
+        async def fake_eval(*_a, **_k):
+            eval_calls["n"] += 1
+            w = created_watchers[0]
+            if eval_calls["n"] == 1:
+                w.records.append({
+                    "url": "https://aeon.abnt.it/api/user/checkin?month=2026-12",
+                    "method": "GET",
+                    "status": 200,
+                    "body": {"success": True, "data": {"stats": {"checked_in_today": False}}},
+                    "done": True,
+                })
+            else:
+                w.records.append({
+                    "url": "https://aeon.abnt.it/api/user/checkin",
+                    "method": "POST",
+                    "status": 200,
+                    "body": {"success": True, "message": "签到成功"},
+                    "done": True,
+                })
+            return {"checked_in_today": False}
+
+        fake_page.evaluate = AsyncMock(side_effect=fake_eval)
+
+        with patch.object(m, "classify_page_block", return_value=None), \
+             patch.object(m, "wait_turnstile_token", new_callable=AsyncMock, return_value=True), \
+             patch.object(m, "arm_checkin_response_watcher", side_effect=track_arm), \
+             patch.object(m, "click_first_visible", new_callable=AsyncMock, return_value='button:has-text("立即签到")'), \
+             patch.object(m, "page_text", new_callable=AsyncMock, return_value="个人中心"), \
+             patch.object(m, "captcha_blocking", new_callable=AsyncMock, return_value=False), \
+             patch.object(m.cf_solver, "lazy_modal_enabled", return_value=False), \
+             patch.object(m.cf_solver, "note_cta_click", new_callable=AsyncMock), \
+             patch.object(m.cf_solver, "settle_if_pending", new_callable=AsyncMock), \
+             patch.object(m.asyncio, "sleep", new_callable=AsyncMock):
+            res = asyncio.run(m._abnt_sign_current(fake_page, adapter))
+        self.assertTrue(res.ok)
+        self.assertEqual(eval_calls["n"], 2)
+        self.assertEqual(fake_page.evaluate.await_count, 2)
+        self.assertIsNotNone(res.confirmation)
+        self.assertEqual(res.confirmation.kind, "network_response")
+        self.assertEqual(res.confirmation.source, "spa_api_response")
+        self.assertIn("POST 200", res.detail)
+        fake_page.remove_listener.assert_called_once()
+
+    def test_abnt_sign_current_returns_interactive_on_wait_out_captcha_interactive(self):
+        """wait_out_captcha 返回 INTERACTIVE 时立即以 interactive 收口，不补点不重载且摘除 watcher。"""
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        m = self.m
+        fake_page = AsyncMock()
+        fake_page.url = "https://aeon.abnt.it/profile"
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
+
+        with patch.object(m, "classify_page_block", return_value=None), \
+             patch.object(m, "wait_turnstile_token", new_callable=AsyncMock, return_value=True), \
+             patch.object(m, "arm_checkin_response_watcher", new_callable=AsyncMock, return_value=object()), \
+             patch.object(m, "disarm_checkin_response_watcher") as mock_disarm, \
+             patch.object(m, "click_first_visible", new_callable=AsyncMock, return_value='button:has-text("立即签到")') as mock_click, \
+             patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock) as mock_goto, \
+             patch.object(m, "page_text", new_callable=AsyncMock, return_value="个人中心"), \
+             patch.object(m, "captcha_blocking", new_callable=AsyncMock, return_value=False), \
+             patch.object(m.cf_solver, "lazy_modal_enabled", return_value=True), \
+             patch.object(m.cf_solver, "note_cta_click", new_callable=AsyncMock), \
+             patch.object(m.cf_solver, "awaiting_token", new_callable=AsyncMock, return_value="widget"), \
+             patch.object(m, "wait_out_captcha", new_callable=AsyncMock, return_value="INTERACTIVE"), \
+             patch.object(m.asyncio, "sleep", new_callable=AsyncMock):
+            res = asyncio.run(m._abnt_sign_current(fake_page, adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "interactive")
+        self.assertEqual(res.stage, "protection")
+        mock_click.assert_awaited_once()
+        mock_goto.assert_not_awaited()
+        mock_disarm.assert_called_once()
+
+    def test_abnt_sign_current_returns_interactive_when_no_solver_proxy_and_modal_awaiting(self):
+        """无 CF_SOLVER_PROXY（如 home-win）且点击后弹窗在等 Turnstile token 时，不得误报 no_confirm，须报 interactive。"""
+        import asyncio
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock, patch
+        from checkin_runner.adapters import oauth_newapi as _oauth_mod
+
+        m = self.m
+        fake_page = AsyncMock()
+        fake_page.url = "https://aeon.abnt.it/profile"
+        fake_page.evaluate = AsyncMock(return_value=None)
+        adapter = m.resolve_site("abnt", "https://aeon.abnt.it/profile")
+
+        clock = {"t": 0.0}
+
+        def _tick():
+            clock["t"] += 20.0
+            return clock["t"]
+
+        with patch.object(m, "classify_page_block", return_value=None), \
+             patch.object(m, "wait_turnstile_token", new_callable=AsyncMock, return_value=True), \
+             patch.object(m, "arm_checkin_response_watcher", new_callable=AsyncMock, return_value=object()), \
+             patch.object(m, "disarm_checkin_response_watcher") as mock_disarm, \
+             patch.object(m, "checkin_response_verdict", return_value=None), \
+             patch.object(m, "click_first_visible", new_callable=AsyncMock, return_value='button:has-text("立即签到")'), \
+             patch.object(m, "_abnt_goto_profile", new_callable=AsyncMock), \
+             patch.object(m, "page_text", new_callable=AsyncMock, return_value="个人中心"), \
+             patch.object(m, "captcha_blocking", new_callable=AsyncMock, return_value=False), \
+             patch.object(m.cf_solver, "lazy_modal_enabled", return_value=False), \
+             patch.object(m.cf_solver, "note_cta_click", new_callable=AsyncMock), \
+             patch.object(m.cf_solver, "awaiting_token", new_callable=AsyncMock, return_value="widget"), \
+             patch.object(_oauth_mod, "time", SimpleNamespace(monotonic=_tick)), \
+             patch.object(m.asyncio, "sleep", new_callable=AsyncMock):
+            res = asyncio.run(m._abnt_sign_current(fake_page, adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "interactive")
+        self.assertEqual(res.stage, "protection")
+        mock_disarm.assert_called_once()
 
     def test_abnt_checkin_logged_out_calls_sso(self):
         """未登录态下(/sign-in 登录页)必须触发 try_linuxdo_sso。"""

@@ -200,13 +200,30 @@ async def glados_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     # 2026-12-16 实证: GLaDOS 新增 Cloudflare Turnstile 验证门禁,按钮初始为
     # button.ckb.is-locked (disabled=true, 文案 "Verification required")。
     # 绝不强点 disabled 按钮; 先走 wait_turnstile_token(6s 被动自愈 → 白鸽求解),
-    # 再轮询解锁或已签翻态。
+    # 再轮询解锁或已签翻态; 若 widget 晚于按钮才挂载, 最多等 5s 挂载后仍调求解。
+    async def _glados_done_if_visible():
+        try:
+            if await done_btn.count() > 0 and await done_btn.is_visible(timeout=300):
+                done_txt = (await done_btn.inner_text(timeout=300) or "").strip()
+                return confirmed_done_result(done_txt or "checkin button is-done", adapter=kind)
+        except Exception:
+            pass
+        return None
+
+    async def _glados_btn_unlocked() -> bool:
+        try:
+            cur_cls = str(await btn_loc.get_attribute("class", timeout=1000) or "")
+            cur_dis = bool(await btn_loc.is_disabled(timeout=1000))
+            return not cur_dis and "is-locked" not in cur_cls
+        except Exception:
+            return False
+
     try:
-        btn_cls = str(await btn_loc.get_attribute("class") or "")
+        btn_cls = str(await btn_loc.get_attribute("class", timeout=1000) or "")
     except Exception:
         btn_cls = ""
     try:
-        is_dis = bool(await btn_loc.is_disabled())
+        is_dis = bool(await btn_loc.is_disabled(timeout=1000))
     except Exception:
         is_dis = False
     has_ts = False
@@ -215,24 +232,33 @@ async def glados_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     except Exception:
         has_ts = False
     if "is-locked" in btn_cls or is_dis or has_ts:
-        ts_ok = await wait_turnstile_token(page)
+        ts_ok = False
         unlocked = False
-        for _ in range(20):
-            try:
-                if await done_btn.count() > 0 and await done_btn.is_visible(timeout=300):
-                    done_txt = (await done_btn.inner_text(timeout=300) or "").strip()
-                    return confirmed_done_result(done_txt or "checkin button is-done", adapter=kind)
-            except Exception:
-                pass
-            try:
-                cur_cls = str(await btn_loc.get_attribute("class") or "")
-                cur_dis = bool(await btn_loc.is_disabled())
-                if not cur_dis and "is-locked" not in cur_cls:
+        if not has_ts:
+            for _ in range(10):
+                done_res = await _glados_done_if_visible()
+                if done_res is not None:
+                    return done_res
+                if await _glados_btn_unlocked():
                     unlocked = True
                     break
-            except Exception:
-                pass
-            await asyncio.sleep(0.5)
+                try:
+                    has_ts = await page.locator('[name="cf-turnstile-response"]').count() > 0
+                except Exception:
+                    has_ts = False
+                if has_ts:
+                    break
+                await asyncio.sleep(0.5)
+        if not unlocked and has_ts:
+            ts_ok = await wait_turnstile_token(page)
+            for _ in range(20):
+                done_res = await _glados_done_if_visible()
+                if done_res is not None:
+                    return done_res
+                if await _glados_btn_unlocked():
+                    unlocked = True
+                    break
+                await asyncio.sleep(0.5)
         if not unlocked:
             return fail_result(
                 "interactive",

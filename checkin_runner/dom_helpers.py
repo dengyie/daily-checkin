@@ -14,6 +14,9 @@ from checkin_runner.confirm import (
     looks_logged_out,
     page_text,
 )
+from checkin_runner.predicates import (
+    is_catvideo_site,
+)
 
 # Probe for a populated, *visible* Cloudflare Turnstile token.
 _TURNSTILE_TOKEN_PROBE = """() => {
@@ -91,7 +94,7 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
 _DIALOG_DISMISS_JS = """() => {
   const candidates = [
     // 1. 语义化弹窗与模态对话框容器 (Base UI, Radix, ARIA, NewAPI, Element UI, AntD, Semi, Naive)
-    ...document.querySelectorAll('[data-slot="dialog-content"], [role="dialog"], dialog, .snowapi-dialog-content, div[class*="dialog-content"], div[class*="modal-content"], div[class*="modal-dialog"], div.ant-modal, div.ant-modal-content, div.el-dialog, div.semi-modal, div.n-modal, section.ann-pop, .ann-pop, .ann-mask'),
+    ...document.querySelectorAll('[data-slot="dialog-content"], [role="dialog"], dialog, .snowapi-dialog-content, div[class*="dialog-content"], div[class*="modal-content"], div[class*="modal-dialog"], div.ant-modal, div.ant-modal-content, div.el-dialog, div.semi-modal, div.n-modal, .ann-pop, .ann-mask'),
     // 2. 现代全屏固定遮罩层与居中公告容器 (Tailwind / Vue / React / Nuxt fixed overlays，如 fluxion welfare, 404api)
     ...document.querySelectorAll('div.fixed.inset-0, div.fixed.top-0.left-0, div[class*="fixed"][class*="inset-0"]'),
     // 3. 浮动置顶公告卡片与通告框 (如 404api 站点公告/通告浮窗)
@@ -99,6 +102,7 @@ _DIALOG_DISMISS_JS = """() => {
   ];
   const dialogs = [...new Set(candidates)];
   let closed = 0;
+  const clickedBtns = new Set();
   for (const d of dialogs) {
     if (d.getAttribute('aria-hidden') === 'true') continue;
     let style;
@@ -175,10 +179,11 @@ _DIALOG_DISMISS_JS = """() => {
 
     // 仅在具备真实关闭控件且符合公告特征或显式弹窗槽位时执行关闭
     if (btn && (looksAnnouncement || hasExplicitDismiss || (d.getAttribute('data-slot') === 'dialog-content') || (btn.getAttribute('data-slot') === 'dialog-close'))) {
-      if (!d.getAttribute('data-dismissed')) {
+      if (!d.getAttribute('data-dismissed') && !clickedBtns.has(btn)) {
         if (btn.disabled) {
           btn.removeAttribute('disabled');
         }
+        clickedBtns.add(btn);
         btn.click();
         d.setAttribute('data-dismissed', '1');
         closed++;
@@ -441,7 +446,7 @@ async def dismiss_obstructing_dialogs(page, stage: str = "interaction") -> int:
         if "amnew.dpdns.org" in url_str:
             # 2026-12-15 改版:签到卡在「福利与邀请」tab,默认 tab 不可见。
             await _amnew_open_welfare_tab(page)
-        if "ooyyh.x10.mx" in url_str:
+        if is_catvideo_site(url_str):
             # 2026-12-16 实证:#signInBtn 在「我的 · Profile」tab 内,默认 tab 不可见。
             await _catvideo_open_profile_tab(page)
         if "hiyo.top" in url_str:
@@ -560,18 +565,24 @@ async def _catvideo_open_profile_tab(page) -> None:
         nav = page.locator('.rail-btn:has-text("我的"), .rail-btn:has-text("Profile")').first
         if not await nav.is_visible(timeout=1500):
             return
-        if "active" in (await nav.get_attribute("class") or ""):
+        cls = await nav.get_attribute("class", timeout=1000) or ""
+        if "active" in cls.split():
             return
         await nav.click(timeout=2000)
         btn = page.locator("#signInBtn").first
+        opened = False
         for _ in range(8):
             try:
                 if await btn.is_visible(timeout=300):
+                    opened = True
                     break
             except Exception:
                 pass
             await asyncio.sleep(0.5)
-        print("  catvideo: profile tab opened", flush=True)
+        if opened:
+            print("  catvideo: profile tab opened", flush=True)
+        else:
+            print("  catvideo: profile tab clicked (#signInBtn not visible)", flush=True)
     except Exception as e:
         print(f"  catvideo profile tab note: {e}", flush=True)
 
