@@ -1698,6 +1698,23 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("anytoken_win"), "win")
 
+    def test_birdman_win_inherits_birdman_catalog_entry(self):
+        """birdman_win(台式机账号)2026-12-16 接入:两台机器各一个 LinuxDO 账号,
+        经 inherit: birdman 克隆 birdman_quest 通道(同 anytoken_win 先例);
+        dispatch 按命名约定 pin win,Mac staging DB 不登记防双跑。"""
+        from stealth_checkin_runner import SITE_ADAPTERS
+        base = next((x for x in SITE_ADAPTERS if x.name == "birdman"), None)
+        win = next((x for x in SITE_ADAPTERS if x.name == "birdman_win"), None)
+        self.assertIsNotNone(base, "sites.yaml 应有 birdman 条目")
+        self.assertIsNotNone(win, "sites.yaml 应有 birdman_win 条目(inherit: birdman)")
+        self.assertEqual(win.kind, "birdman_quest")
+        self.assertEqual(win.url, base.url)
+        self.assertEqual(win.sign_selectors, base.sign_selectors)
+        self.assertEqual(win.already_selectors, base.already_selectors)
+        self.assertTrue(win.prefer_catalog_url)
+        from checkin_core.dispatch import convention_node_for_site
+        self.assertEqual(convention_node_for_site("birdman_win"), "win")
+
     def test_yaml_registers_gogo_entry(self):
         """gogo(轻享AI,Sub2API 系 /api/v1 端点族)纯 UI 通道:API 要 Bearer,
         禁用 signin_api;补签按钮分离,already 断言不含宽词「签到」。"""
