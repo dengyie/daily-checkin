@@ -118,6 +118,25 @@ RELAYFOR_REPAY_POLL_S = 0.6
 RELAYFOR_REPAY_GRACE_S = 2.5
 
 
+# 进入页面先等限时活动卡片异步渲染的宽限 (token-loan 与 checkin-campaigns 独立并发加载)。
+RELAYFOR_CAMPAIGN_GRACE_S = 3.0
+
+
+# 限时活动/福利点击后的落账确认窗口。
+RELAYFOR_CAMPAIGN_CONFIRM_WAIT_S = 6.0
+
+
+_RELAYFOR_CLAIM_ATTRS = (
+    "data-checkin-claim",
+    "data-claim-unified-benefit",
+    "data-claim-benefit",
+    "data-token-loan-loss-pool-cut",
+)
+
+
+_RELAYFOR_CLAIM_TOASTS = ("签到成功", "补签成功", "领取成功", "助力成功")
+
+
 # 限时签到活动卡片状态探测(单一来源,避免 _relayfor_today_done 与 _relayfor_done_state 各自复制)。
 # 返回 '' 表示仍存在可见可点的活动签到/领奖按钮(未签);否则返回 'campaign:<文案>'。
 _RELAYFOR_CLAIM_ATTR_JS = ", ".join(f"{s}:not([disabled])" for s in RELAYFOR_CLAIM_ATTR_SELECTORS)
@@ -132,8 +151,23 @@ _RELAYFOR_CAMPAIGN_STATUS_JS = r"""() => {
     }
     const claimBtns = Array.from(document.querySelectorAll('%s')).filter(isVisible);
     if (claimBtns.length > 0) return "";
+    const bjToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
     const cards = Array.from(document.querySelectorAll('.checkin-user-card')).filter(isVisible);
     for (const c of cards) {
+        const dayCells = Array.from(c.querySelectorAll('.checkin-day')).filter(isVisible);
+        if (dayCells.length > 0) {
+            const todayCell = dayCells.find(d => ((d.querySelector('b')?.textContent || '').trim() === bjToday));
+            if (todayCell) {
+                const tags = todayCell.querySelectorAll('.tag.success');
+                for (const t of tags) {
+                    const txt = t.textContent.trim();
+                    if (txt.includes('已签到') || txt.includes('已补签')) {
+                        return 'campaign:' + txt;
+                    }
+                }
+                continue;
+            }
+        }
         const tags = c.querySelectorAll('.tag.success');
         for (const t of tags) {
             const txt = t.textContent.trim();
@@ -152,6 +186,42 @@ async def _relayfor_campaign_status(page) -> str:
         return await page.evaluate(_RELAYFOR_CAMPAIGN_STATUS_JS) or ""
     except Exception:
         return ""
+
+
+async def _relayfor_campaign_section_settled(page) -> bool:
+    """活动区 [data-user-checkin-section] 是否已完成渲染/已确定关闭.
+
+    relayfor 的词元贷与限时签到活动是两条独立异步接口并发加载;仅凭词元贷先
+    挂载就退出轮询,会漏掉稍晚渲染的限时活动卡片。evaluate 不可用/返回非 dict
+    (现有单测 FakePage)时返回 True,零延迟兼容旧测试。
+    """
+    try:
+        info = await page.evaluate("""() => {
+            const sec = document.querySelector('[data-user-checkin-section]');
+            const panel = document.querySelector('[data-panel="benefits"]');
+            const busy = panel ? panel.getAttribute('aria-busy') : null;
+            const cards = Array.from(document.querySelectorAll('.checkin-user-card')).filter(el => {
+                if (el.closest('.hidden')) return false;
+                return el.offsetParent !== null || el.offsetWidth > 0 || el.offsetHeight > 0;
+            });
+            return {
+                present: Boolean(sec),
+                hidden: sec ? sec.classList.contains('hidden') : false,
+                hasCard: cards.length > 0,
+                busy: busy,
+            };
+        }""")
+    except Exception:
+        return True
+    if not isinstance(info, dict):
+        return True
+    if info.get("hasCard"):
+        return True
+    if info.get("busy") == "true":
+        return False
+    if info.get("present") and info.get("hidden"):
+        return False
+    return True
 
 
 def _relayfor_card_settled(card_payload) -> bool:
@@ -303,12 +373,14 @@ async def _relayfor_disabled_button_evidence(page, loc) -> bool:
         return True
 
 
-async def _relayfor_today_done(page) -> bool:
+async def _relayfor_today_done(page, *, include_campaign: bool = True) -> bool:
     """站点「今日已签到 / 已还清 / 活动已签」在位且无待领按钮 → 今日已处理,不再借/还.
 
     实测(2026-09-19):当日还款完成后页面仍放出「确认借款」按钮(下一周期
     预告),仅按「动作按钮优先」会误点借款。完结态按钮存在时必须先于借/还
     决策返回 ALREADY。
+    include_campaign=False 时只检查词元贷借/还完结态,防止限时活动已签后误阻
+    未签的词元贷每日签到还款/借款。
     """
     # 第三个 selector 是「裸 disabled 无文案校验」的兜底:补偿 SPA 渲染瞬间
     # 按钮文案尚未挂载的完结态。为防冷却态/禁用中按钮被误判成已签(审计
@@ -342,7 +414,7 @@ async def _relayfor_today_done(page) -> bool:
                 continue
 
     # 检查限时签到活动卡片 (.checkin-user-card) 是否已签到 (且当前无待签到按钮)
-    if await _relayfor_campaign_status(page):
+    if include_campaign and await _relayfor_campaign_status(page):
         return True
 
     return False
@@ -502,6 +574,199 @@ async def _ensure_relayfor_benefits_panel(page):
         pass
 
 
+async def _relayfor_claim_confirmed(page, exact_sel: str, before_text: str) -> bool:
+    """确认限时活动/福利按钮点击后确实落账(按钮移除 / 非 busy 禁态 / 新 toast)."""
+    after_text = await _try_page_text(page, RELAYFOR_TEXT_WINDOW)
+    if any(tok in after_text and tok not in before_text for tok in _RELAYFOR_CLAIM_TOASTS):
+        return True
+    loc_all = page.locator(exact_sel)
+    try:
+        n = await loc_all.count()
+    except Exception:
+        n = 0
+    if n == 0:
+        # 可枚举但返回 0 说明 DOM 已重绘并移除按钮;若不支持 count() 则检查可见性
+        try:
+            first_loc = loc_all.first
+            if not await first_loc.is_visible(timeout=200):
+                return True
+            if await first_loc.is_disabled():
+                busy = None
+                if hasattr(first_loc, "get_attribute"):
+                    try:
+                        busy = await first_loc.get_attribute("data-busy")
+                    except Exception:
+                        busy = None
+                return busy != "true"
+            return False
+        except Exception:
+            return True
+    # 页面仍有匹配实例:仅当没有任何可见非 busy 的可点实例,且现有实例并非 in-flight data-busy="true"
+    for i in range(min(n, 10)):
+        loc = loc_all.nth(i)
+        try:
+            if not await loc.is_visible(timeout=200):
+                continue
+            busy = None
+            if hasattr(loc, "get_attribute"):
+                try:
+                    busy = await loc.get_attribute("data-busy")
+                except Exception:
+                    busy = None
+            if busy == "true":
+                return False
+            if not await loc.is_disabled():
+                return False
+        except Exception:
+            continue
+    return True
+
+
+async def _relayfor_claim_campaigns(page, adapter) -> tuple[list[str], ActionEvidence | None, str]:
+    """点击并核实所有未领取的限时活动/福利/助力按钮,返回 (actions, evidence, error)."""
+    actions_executed: list[str] = []
+    action_evidence: ActionEvidence | None = None
+    seen_claims: set[str] = set()
+
+    for _ in range(5):
+        c_sel = await _relayfor_available_button(page, RELAYFOR_CAMPAIGN_SELECTORS)
+        if not c_sel:
+            break
+        try:
+            loc = await _relayfor_pick_visible(page, c_sel)
+            if loc is None:
+                loc = page.locator(c_sel).first
+            matched_attr_name = ""
+            matched_attr_val = ""
+            if hasattr(loc, "get_attribute"):
+                for aname in _RELAYFOR_CLAIM_ATTRS:
+                    try:
+                        val = await loc.get_attribute(aname)
+                    except Exception:
+                        val = None
+                    if val is not None:
+                        matched_attr_name = aname
+                        matched_attr_val = str(val)
+                        break
+            claim_attr = matched_attr_val or matched_attr_name or c_sel
+            if claim_attr in seen_claims:
+                break
+            seen_claims.add(claim_attr)
+
+            before_text = await _try_page_text(page, RELAYFOR_TEXT_WINDOW)
+            print(f"  relayfor: clicking campaign/benefit claim ({claim_attr})...", flush=True)
+            await loc.click(timeout=5000, force=True)
+            action_evidence = ActionEvidence(
+                kind="native_click" if adapter.use_native_click else "dom_click",
+                target=f"{c_sel}[{claim_attr}]",
+                attempted_at=datetime.now().isoformat(timespec="seconds"),
+            )
+
+            if matched_attr_name:
+                exact_sel = (
+                    f'button[{matched_attr_name}="{matched_attr_val}"]'
+                    if matched_attr_val
+                    else f"button[{matched_attr_name}]"
+                )
+                confirmed = False
+                confirm_deadline = time.monotonic() + RELAYFOR_CAMPAIGN_CONFIRM_WAIT_S
+                while time.monotonic() < confirm_deadline:
+                    await asyncio.sleep(0.5)
+                    if await _relayfor_claim_confirmed(page, exact_sel, before_text):
+                        confirmed = True
+                        break
+                if not confirmed:
+                    return (
+                        actions_executed,
+                        action_evidence,
+                        f"relayfor 活动签到({claim_attr})点击后未见落账变化",
+                    )
+            else:
+                await asyncio.sleep(1.5)
+
+            # 文案按 selector 归类(claim_attr 可能是属性值如 "go",不能作为签到/领奖判据)
+            action_desc = (
+                "活动签到成功"
+                if ("checkin" in c_sel or "立即签到" in c_sel or "补签" in c_sel)
+                else f"领取福利成功({claim_attr})"
+            )
+            actions_executed.append(action_desc)
+        except Exception as e:
+            print(f"  ! relayfor campaign claim click: {e}", flush=True)
+            break
+
+    return actions_executed, action_evidence, ""
+
+
+async def _relayfor_execute_loan_action(page, adapter, kind: str, action_sel: str) -> tuple[list[str], ActionEvidence | None, CheckinResult | None]:
+    """执行词元贷借款(含同日补还款)或还款;失败返回 CheckinResult."""
+    is_borrow = any(bs in action_sel for bs in RELAYFOR_BORROW_SELECTORS)
+    if is_borrow:
+        # 点借款前最后一次复查还款(评审 P1):动作在第 2 步就锁定,而活动签到/
+        # 慢渲染可能再耗数秒,期间「今日签到还款」才挂载/解禁。待还未结清时
+        # 「确认借款」只是下周期预告,点下去要么多开一个周期,要么被站点吞掉
+        # (no_confirm)反而漏掉当天签到。
+        repay_wait = RELAYFOR_REPAY_GRACE_S
+        pending_amt = _relayfor_pending_amount(
+            await _try_page_text(page, RELAYFOR_TEXT_WINDOW)
+        )
+        if (pending_amt or 0.0) > 0:
+            repay_wait = RELAYFOR_REPAY_READY_WAIT_S
+        late_repay = await _wait_relayfor_repay_button(page, repay_wait)
+        if late_repay:
+            action_sel, is_borrow = late_repay, False
+    which = "借款" if is_borrow else "还款"
+    reason, err, action = await _relayfor_click_and_confirm(
+        page, action_sel, which,
+        wait_s=(RELAYFOR_ACTION_CONFIRM_WAIT_S if is_borrow else max(RELAYFOR_ACTION_CONFIRM_WAIT_S, RELAYFOR_REPAY_CONFIRM_WAIT_S if which == "还款" else 0)),
+        evidence_native_click=adapter.use_native_click,
+    )
+    if reason == "no_click":
+        return [], action, fail_result("no_click", detail=f"relayfor 点击{which}失败: {err}", adapter=kind, action=action)
+    if reason == "no_confirm":
+        return [], action, fail_result(
+            "no_confirm",
+            detail=f"relayfor 点击{which}后未见落账变化",
+            adapter=kind,
+            action=action,
+        )
+    executed = [f"{which}成功"]
+    last_action = action
+
+    if is_borrow:
+        repay_sel = await _wait_relayfor_repay_button(page)
+        if not repay_sel:
+            return executed, last_action, fail_result(
+                "no_button",
+                detail=f"relayfor 借款成功但 {RELAYFOR_REPAY_READY_WAIT_S:.0f}s 内未见今日签到还款按钮",
+                adapter=kind,
+                action=action,
+            )
+        reason, err, repay_action = await _relayfor_click_and_confirm(
+            page, repay_sel, "还款",
+            wait_s=RELAYFOR_REPAY_CONFIRM_WAIT_S,
+            evidence_native_click=adapter.use_native_click,
+        )
+        if reason == "no_click":
+            return executed, repay_action, fail_result(
+                "no_click",
+                detail=f"relayfor 借款后点击还款失败: {err}",
+                adapter=kind,
+                action=repay_action,
+            )
+        if reason == "no_confirm":
+            return executed, repay_action, fail_result(
+                "no_confirm",
+                detail="relayfor 借款成功但今日还款未落账",
+                adapter=kind,
+                action=repay_action,
+            )
+        executed.append("还款成功")
+        last_action = repay_action
+
+    return executed, last_action, None
+
+
 async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
     """relayfor.xyz 词元贷每日自动借/还 + 限时签到活动:按 DOM 自判借/还/已处理。复用登录态,不配账密。"""
     kind = adapter.kind or "relayfor"
@@ -525,9 +790,10 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
     await _ensure_relayfor_benefits_panel(page)
 
     # 2. 轮询等待动作按钮挂载 (兼顾限时活动签到与词元贷借/还)
-    # 2026-10-03 实证:国庆活动卡片(RelayFor Checkin)首次渲染延迟超 12s,导致
-    # 限时签到按钮未被及时捕获而误判为"词元贷已结清"。放宽到 25s 兜底慢渲染。
+    # 2026-10-03 实证:活动卡片首次渲染延迟超 12s,且与词元贷并发加载;若词元贷
+    # 先就绪则给活动区 RELAYFOR_CAMPAIGN_GRACE_S 宽限,防漏掉冬至等限时活动。
     deadline = time.monotonic() + max(SIGN_WAIT_S, 25.0)
+    campaign_grace_deadline = time.monotonic() + RELAYFOR_CAMPAIGN_GRACE_S
     action_sel = None
     campaign_sel = None
     done = ""
@@ -537,72 +803,36 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
         borrow = await _relayfor_available_button(page, RELAYFOR_BORROW_SELECTORS)
         repay = await _relayfor_available_button(page, RELAYFOR_REPAY_SELECTORS)
         if borrow or repay:
-            # 还款优先:词元贷的「每日签到」就是还款,借款只开出新周期。
-            # 待还未结清期间站点也可能放出「确认借款」(下一周期预告),先点借款
-            # 会把当天的签到漏掉(2026-10-30 事故)。
             if borrow and not repay:
-                # 只见借款不代表该借:本轮的「今日签到还款」可能晚一拍挂载,
-                # 先给它一个短宽限,等到还款就不借(2026-10-30 残留竞态)。
                 repay = await _wait_relayfor_repay_button(page, RELAYFOR_REPAY_GRACE_S)
             action_sel = repay or borrow
 
-        if campaign_sel or action_sel:
+        if campaign_sel:
             break
         done = await _relayfor_done_state(page)
-        if await _relayfor_today_done(page):
-            break
+        loan_or_camp_done = await _relayfor_today_done(page)
+        if action_sel or loan_or_camp_done:
+            if await _relayfor_campaign_section_settled(page) or time.monotonic() >= campaign_grace_deadline:
+                break
         if time.monotonic() >= deadline:
             break
         await asyncio.sleep(0.5)
 
-    actions_executed = []
-    action_evidence = None
+    actions_executed: list[str] = []
+    action_evidence: ActionEvidence | None = None
 
-    # 3. 执行限时活动签到 (循环点击所有未领取的活动/会员签到, 覆盖 RelayFor Checkin、RelayFor Go 等多活动)
-    seen_claims = set()
-    for _ in range(5):
-        c_sel = await _relayfor_available_button(page, RELAYFOR_CAMPAIGN_SELECTORS)
-        if not c_sel:
-            break
-        try:
-            loc = await _relayfor_pick_visible(page, c_sel)
-            if loc is None:
-                loc = page.locator(c_sel).first
-            claim_attr = c_sel
-            if hasattr(loc, "get_attribute"):
-                try:
-                    claim_attr = (
-                        (await loc.get_attribute("data-checkin-claim"))
-                        or (await loc.get_attribute("data-claim-unified-benefit"))
-                        or (await loc.get_attribute("data-claim-benefit"))
-                        or (await loc.get_attribute("data-token-loan-loss-pool-cut"))
-                        or c_sel
-                    )
-                except Exception:
-                    pass
-            if claim_attr in seen_claims:
-                break
-            seen_claims.add(claim_attr)
+    # 3. 执行限时活动签到 (循环点击并确认所有未领取的活动/会员签到)
+    camp_actions, camp_ev, camp_err = await _relayfor_claim_campaigns(page, adapter)
+    actions_executed.extend(camp_actions)
+    if camp_ev is not None:
+        action_evidence = camp_ev
+    if camp_err and not actions_executed:
+        return fail_result("no_confirm", detail=camp_err, adapter=kind, action=camp_ev)
 
-            print(f"  relayfor: clicking campaign/benefit claim ({claim_attr})...", flush=True)
-            await loc.click(timeout=5000, force=True)
-            action_evidence = ActionEvidence(
-                kind="native_click" if adapter.use_native_click else "dom_click",
-                target=f"{c_sel}[{claim_attr}]",
-                attempted_at=datetime.now().isoformat(timespec="seconds"),
-            )
-            await asyncio.sleep(1.5)
-            # 文案按 selector 归类(claim_attr 可能是属性值如 "go",不能作为签到/领奖判据)
-            action_desc = "活动签到成功" if ("checkin" in c_sel or "立即签到" in c_sel or "补签" in c_sel) else f"领取福利成功({claim_attr})"
-            actions_executed.append(action_desc)
-        except Exception as e:
-            print(f"  ! relayfor campaign claim click: {e}", flush=True)
-            break
-
-    # 5. 今日完结态优先:当日还款后页面仍可能预告「确认借款」按钮,
-    # 「今日已签到」disabled 按钮在位时必须先于借款返回(2026-09-19 实证)
-    today_done = await _relayfor_today_done(page)
-    if not actions_executed and today_done:
+    # 5. 词元贷完结态单独判定(include_campaign=False): 限时活动已签到绝不跳过待签词元贷还款!
+    loan_done = await _relayfor_today_done(page, include_campaign=False)
+    campaign_done = await _relayfor_campaign_status(page)
+    if not actions_executed and loan_done:
         return ok_result(
             "ALREADY",
             adapter=kind,
@@ -615,8 +845,8 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             attribution="precheck",
         )
 
-    # 6. 若未完结且有借/还动作按钮未解析,重新抓取一次(可能在活动签到后挂载)
-    if not today_done and not action_sel:
+    # 6. 若词元贷未完结且尚未解析借/还按钮,重新抓取一次(可能在活动签到后挂载)
+    if not loan_done and not action_sel:
         borrow = await _relayfor_available_button(page, RELAYFOR_BORROW_SELECTORS)
         repay = await _relayfor_available_button(page, RELAYFOR_REPAY_SELECTORS)
         if borrow or repay:
@@ -625,77 +855,19 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             action_sel = repay or borrow
 
     # 7. 执行词元贷借款 / 还款
-    if not today_done and action_sel:
-        is_borrow = any(bs in action_sel for bs in RELAYFOR_BORROW_SELECTORS)
-        if is_borrow:
-            # 点借款前最后一次复查还款(评审 P1):动作在第 2 步就锁定,而活动签到/
-            # 慢渲染可能再耗数秒,期间「今日签到还款」才挂载/解禁。待还未结清时
-            # 「确认借款」只是下周期预告,点下去要么多开一个周期,要么被站点吞掉
-            # (no_confirm)反而漏掉当天签到。
-            repay_wait = RELAYFOR_REPAY_GRACE_S
-            pending_amt = _relayfor_pending_amount(
-                await _try_page_text(page, RELAYFOR_TEXT_WINDOW)
-            )
-            if (pending_amt or 0.0) > 0:
-                # 页面已有未结清金额 → 借款只是预告,等满还款按钮的挂载窗口;
-                # 真正的新周期(待还=0/无)只给短宽限,不白白拖慢借款日。
-                repay_wait = RELAYFOR_REPAY_READY_WAIT_S
-            late_repay = await _wait_relayfor_repay_button(page, repay_wait)
-            if late_repay:
-                action_sel, is_borrow = late_repay, False
-        which = "借款" if is_borrow else "还款"
-        reason, err, action = await _relayfor_click_and_confirm(
-            page, action_sel, which,
-            wait_s=RELAYFOR_ACTION_CONFIRM_WAIT_S,
-            evidence_native_click=adapter.use_native_click,
-        )
-        if reason == "no_click":
-            return fail_result("no_click", detail=f"relayfor 点击{which}失败: {err}", adapter=kind, action=action)
-        if reason == "no_confirm":
-            return fail_result(
-                "no_confirm",
-                detail=f"relayfor 点击{which}后未见落账变化",
-                adapter=kind,
-                action=action,
-            )
-        actions_executed.append(f"{which}成功")
-        action_evidence = action
+    if not loan_done and action_sel:
+        loan_actions, loan_ev, loan_fail = await _relayfor_execute_loan_action(page, adapter, kind, action_sel)
+        if loan_fail is not None:
+            return loan_fail
+        actions_executed.extend(loan_actions)
+        if loan_ev is not None:
+            action_evidence = loan_ev
 
-        # 借款只开出本周期;词元贷的「每日签到」是还款,借出当天必须再还一次,
-        # 否则当天没有签到记录(2026-10-30 事故:08:18 借出 $1.00 就返回 OK,
-        # 页面仍是待还 $1.00 / 签到进度 0/7,直到人工点「今日签到还款」才落账)。
-        if is_borrow:
-            repay_sel = await _wait_relayfor_repay_button(page)
-            if not repay_sel:
-                return fail_result(
-                    "no_button",
-                    detail=f"relayfor 借款成功但 {RELAYFOR_REPAY_READY_WAIT_S:.0f}s 内未见今日签到还款按钮",
-                    adapter=kind,
-                    action=action,
-                )
-            reason, err, repay_action = await _relayfor_click_and_confirm(
-                page, repay_sel, "还款",
-                wait_s=RELAYFOR_REPAY_CONFIRM_WAIT_S,
-                evidence_native_click=adapter.use_native_click,
-            )
-            if reason == "no_click":
-                return fail_result(
-                    "no_click",
-                    detail=f"relayfor 借款后点击还款失败: {err}",
-                    adapter=kind,
-                    action=repay_action,
-                )
-            if reason == "no_confirm":
-                return fail_result(
-                    "no_confirm",
-                    detail="relayfor 借款成功但今日还款未落账",
-                    adapter=kind,
-                    action=repay_action,
-                )
-            actions_executed.append("还款成功")
-            action_evidence = repay_action
+    # 7b. 若活动落账后出现失败(已有动作后第二项未落账),也不掩盖
+    if camp_err:
+        return fail_result("no_confirm", detail=camp_err, adapter=kind, action=camp_ev or action_evidence)
 
-    # 7. 若执行了任何动作，直接返回 OK
+    # 8. 若执行了任何动作，直接返回 OK
     if actions_executed:
         detail_msg = "relayfor " + ", ".join(actions_executed)
         return ok_result(
@@ -710,7 +882,8 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             attribution="runner",
         )
 
-    # 8. 没有动作按钮时：检查已处理态
+    # 8b. 没有动作按钮时：检查已处理态
+    done = done or campaign_done
     if done:
         return ok_result(
             "ALREADY",
@@ -767,7 +940,7 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             status = await try_linuxdo_sso(page, origin_host="relayfor.xyz", browser=browser)
             if status != "OK":
                 return result_from_sso_failure(status, kind)
-            # SSO 成功后回到福利面板重探一轮(按钮/完结态/结清)
+            # SSO 成功后回到福利面板重探一轮(活动签到 + 词元贷借/还 + 完结/结清)
             try:
                 await page.goto(RELAYFOR_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
             except Exception:
@@ -778,76 +951,86 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
                 pass
             await dismiss_obstructing_dialogs(page)
             await _ensure_relayfor_benefits_panel(page)
-            borrow = await _relayfor_available_button(page, RELAYFOR_BORROW_SELECTORS)
-            repay = await _relayfor_available_button(page, RELAYFOR_REPAY_SELECTORS)
-            if borrow or repay:
-                if borrow and not repay:
-                    repay = await _wait_relayfor_repay_button(page, RELAYFOR_REPAY_GRACE_S)
-                action_sel = repay or borrow
-            if action_sel:
-                if repay == action_sel:
-                    which = "repay"
-                else:
-                    which = "borrow"
-                err, detail_e, act = await _relayfor_click_and_confirm(
-                    page, action_sel, which,
-                    wait_s=(
-                        RELAYFOR_REPAY_CONFIRM_WAIT_S
-                        if which == "repay"
-                        else RELAYFOR_ACTION_CONFIRM_WAIT_S
-                    ),
-                )
-                if err:
-                    return fail_result(
-                        "no_confirm" if err == "no_confirm" else "action_failed",
-                        detail=f"relayfor SSO 后{('还款' if which == 'repay' else '借款')}失败: {detail_e[:120]}",
-                        adapter=kind,
-                        action=act,
-                    )
-                actions_executed.append("SSO 修复后还款成功" if which == "repay" else "SSO 修复后借款成功")
-                action_evidence = act
-            else:
-                done = await _relayfor_done_state(page)
-                if await _relayfor_today_done(page):
-                    return ok_result(
-                        "ALREADY",
-                        adapter=kind,
-                        detail="relayfor SSO 修复后今日已处理",
-                        action=ActionEvidence(kind="none"),
-                        confirmation=dom_confirmation(done or "今日已处理", done_state=True),
-                        pre_state="DONE",
-                        post_state="DONE",
-                        transition="NONE",
-                        attribution="runner",
-                    )
-                try:
-                    card_payload = await page.evaluate("""() => {
-                        const card = document.querySelector("[data-token-loan-card]");
-                        const remaining = document.querySelector("[data-token-loan-remaining]");
-                        return {
-                            present: Boolean(card),
-                            hidden: card ? card.classList.contains("hidden") : false,
-                            remaining: (remaining && remaining.textContent) || "",
-                        };
-                    }""")
-                except Exception:
-                    card_payload = None
-                if _relayfor_card_settled(card_payload):
-                    return ok_result(
-                        "ALREADY",
-                        detail="relayfor SSO 修复后无可借/无待还(词元贷已结清)",
-                        adapter=kind,
-                        confirmation=dom_confirmation("词元贷已结清", done_state=True),
-                        pre_state="DONE",
-                        post_state="DONE",
-                        transition="NONE",
-                        attribution="runner",
-                    )
-                return fail_result(
-                    "auth_required",
-                    detail="relayfor SSO 后仍未找到借/还/活动按钮且未见已处理证据",
+            camp_actions, camp_ev, camp_err = await _relayfor_claim_campaigns(page, adapter)
+            actions_executed.extend(camp_actions)
+            if camp_ev is not None:
+                action_evidence = camp_ev
+            if camp_err and not actions_executed:
+                return fail_result("no_confirm", detail=camp_err, adapter=kind, action=camp_ev)
+
+            loan_done_sso = await _relayfor_today_done(page, include_campaign=False)
+            if not loan_done_sso:
+                borrow = await _relayfor_available_button(page, RELAYFOR_BORROW_SELECTORS)
+                repay = await _relayfor_available_button(page, RELAYFOR_REPAY_SELECTORS)
+                if borrow or repay:
+                    if borrow and not repay:
+                        repay = await _wait_relayfor_repay_button(page, RELAYFOR_REPAY_GRACE_S)
+                    action_sel = repay or borrow
+                if action_sel:
+                    loan_actions, loan_ev, loan_fail = await _relayfor_execute_loan_action(page, adapter, kind, action_sel)
+                    if loan_fail is not None:
+                        return loan_fail
+                    actions_executed.extend(loan_actions)
+                    if loan_ev is not None:
+                        action_evidence = loan_ev
+
+            if camp_err:
+                return fail_result("no_confirm", detail=camp_err, adapter=kind, action=camp_ev or action_evidence)
+
+            if actions_executed:
+                detail_msg = "relayfor " + ", ".join(actions_executed)
+                return ok_result(
+                    "OK",
                     adapter=kind,
+                    detail=detail_msg,
+                    action=action_evidence or ActionEvidence(kind="none"),
+                    confirmation=dom_confirmation(detail_msg, done_state=True),
+                    pre_state="PENDING",
+                    post_state="DONE",
+                    transition="PENDING_TO_DONE",
+                    attribution="runner",
                 )
+            done = await _relayfor_done_state(page)
+            if await _relayfor_today_done(page):
+                return ok_result(
+                    "ALREADY",
+                    adapter=kind,
+                    detail="relayfor SSO 修复后今日已处理",
+                    action=ActionEvidence(kind="none"),
+                    confirmation=dom_confirmation(done or "今日已处理", done_state=True),
+                    pre_state="DONE",
+                    post_state="DONE",
+                    transition="NONE",
+                    attribution="runner",
+                )
+            try:
+                card_payload = await page.evaluate("""() => {
+                    const card = document.querySelector("[data-token-loan-card]");
+                    const remaining = document.querySelector("[data-token-loan-remaining]");
+                    return {
+                        present: Boolean(card),
+                        hidden: card ? card.classList.contains("hidden") : false,
+                        remaining: (remaining && remaining.textContent) || "",
+                    };
+                }""")
+            except Exception:
+                card_payload = None
+            if _relayfor_card_settled(card_payload):
+                return ok_result(
+                    "ALREADY",
+                    detail="relayfor SSO 修复后无可借/无待还(词元贷已结清)",
+                    adapter=kind,
+                    confirmation=dom_confirmation("词元贷已结清", done_state=True),
+                    pre_state="DONE",
+                    post_state="DONE",
+                    transition="NONE",
+                    attribution="runner",
+                )
+            return fail_result(
+                "auth_required",
+                detail="relayfor SSO 后仍未找到借/还/活动按钮且未见已处理证据",
+                adapter=kind,
+            )
 
     # 10. 既无可操作按钮，又无任何已处理/结清证据 → 判定为 no_button，不再静默假阳性 ALREADY
     return fail_result(

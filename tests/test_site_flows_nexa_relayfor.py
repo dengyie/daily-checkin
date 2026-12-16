@@ -1054,6 +1054,412 @@ class TestRelayForLoanCycle(unittest.TestCase):
         self.assertEqual(bal.amount, 279.90)
         self.assertIsNone(bal.reward_text, "奖励>余额应被丢弃")
 
+    def test_campaign_and_loan_repay_both_execute_same_run(self):
+        """冬至等限时活动签到完成后(卡片翻 campaign:已签到), 仍须继续执行待还词元贷签到还款."""
+        m = self.m
+        state = {"claimed": False, "repaid": False, "text": "冬至签到\n当前待还\n$0.44\n今日签到还款"}
+        clicks = []
+
+        class DualLoc:
+            def __init__(self, sel):
+                self.sel = sel
+
+            async def count(self):
+                if "data-checkin-claim" in self.sel:
+                    return 0 if state["claimed"] else 1
+                if "今日签到还款" in self.sel:
+                    return 1
+                return 0
+
+            def nth(self, i):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            async def get_attribute(self, attr):
+                if "data-checkin-claim" in self.sel and attr == "data-checkin-claim":
+                    return "10|2026-12-16"
+                return None
+
+            async def is_visible(self, timeout=800):
+                if "data-checkin-claim" in self.sel:
+                    return not state["claimed"]
+                if "今日签到还款" in self.sel:
+                    return not state["repaid"]
+                return False
+
+            async def is_disabled(self):
+                if "今日签到还款" in self.sel:
+                    return state["repaid"]
+                return False
+
+            async def click(self, **kw):
+                clicks.append(self.sel)
+                if "data-checkin-claim" in self.sel:
+                    state["claimed"] = True
+                    state["text"] += "\n签到成功：永久余额 $1.50"
+                elif "今日签到还款" in self.sel:
+                    state["repaid"] = True
+                    state["text"] = "冬至签到\n当前待还\n$0.16\n今日已签到"
+
+        class DualPage:
+            url = "https://relayfor.xyz/console/#benefits"
+
+            async def goto(self, *a, **k):
+                return ""
+
+            async def evaluate(self, js):
+                if "checkin-user-card" in js and "hasCard" in js:
+                    return {"present": True, "hidden": False, "hasCard": True, "busy": "false"}
+                if "checkin-user-card" in js:
+                    return "campaign:已签到" if state["claimed"] else ""
+                if "classList.contains('active')" in js:
+                    return True
+                if "aria-busy" in js:
+                    return "false"
+                return ""
+
+            def locator(self, sel):
+                return DualLoc(sel)
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dis(*a, **k):
+            return None
+
+        async def fake_text(page, n=2000):
+            return state["text"]
+
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(s):
+            await orig_sleep(0.005)
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dis), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "RELAYFOR_CAMPAIGN_CONFIRM_WAIT_S", 0.2), \
+             mock.patch.object(m, "RELAYFOR_REPAY_CONFIRM_WAIT_S", 0.2), \
+             mock.patch.object(m, "RELAYFOR_ACTION_CONFIRM_WAIT_S", 0.2), \
+             mock.patch("asyncio.sleep", fast_sleep):
+            res = self.asyncio.run(m.relayfor_checkin(DualPage(), self._adapter()))
+
+        self.assertEqual(res.status, "OK", res.detail)
+        self.assertIn("活动签到成功", res.detail)
+        self.assertIn("还款成功", res.detail)
+        self.assertEqual(len(clicks), 2)
+        self.assertIn("data-checkin-claim", clicks[0])
+        self.assertIn("今日签到还款", clicks[1])
+
+    def test_campaign_claim_unconfirmed_returns_no_confirm(self):
+        """活动按钮点击后仍留在 DOM(未变成已签且无 toast) → FAIL:no_confirm."""
+        m = self.m
+
+        class StuckLoc:
+            def __init__(self, sel):
+                self.sel = sel
+
+            async def count(self):
+                return 1 if "data-checkin-claim" in self.sel else 0
+
+            def nth(self, i):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            async def get_attribute(self, attr):
+                if "data-checkin-claim" in self.sel and attr == "data-checkin-claim":
+                    return "10|2026-12-16"
+                return None
+
+            async def is_visible(self, timeout=800):
+                return "data-checkin-claim" in self.sel
+
+            async def is_disabled(self):
+                return False
+
+            async def click(self, **kw):
+                return None
+
+        class StuckPage:
+            url = "https://relayfor.xyz/console/#benefits"
+
+            async def goto(self, *a, **k):
+                return ""
+
+            async def evaluate(self, js):
+                if "hasCard" in js:
+                    return {"present": True, "hidden": False, "hasCard": True, "busy": "false"}
+                if "classList.contains('active')" in js:
+                    return True
+                return ""
+
+            def locator(self, sel):
+                return StuckLoc(sel)
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dis(*a, **k):
+            return None
+
+        async def fake_text(page, n=2000):
+            return "冬至签到"
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dis), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "RELAYFOR_CAMPAIGN_CONFIRM_WAIT_S", 0.05):
+            res = self.asyncio.run(m.relayfor_checkin(StuckPage(), self._adapter()))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "no_confirm")
+        self.assertIn("未见落账变化", res.detail)
+
+    def test_campaign_done_does_not_skip_pending_loan_repay(self):
+        """活动已签(campaign:已签到)但词元贷「今日签到还款」仍待点 → 不得误判 ALREADY,须点还款."""
+        m = self.m
+        state = {"repaid": False, "text": "冬至签到\n已签到\n当前待还\n$0.44\n今日签到还款"}
+        clicks = []
+
+        class CampDoneLoanPendingLoc:
+            def __init__(self, sel):
+                self.sel = sel
+
+            async def count(self):
+                return 1 if "今日签到还款" in self.sel else 0
+
+            def nth(self, i):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=800):
+                return "今日签到还款" in self.sel and not state["repaid"]
+
+            async def is_disabled(self):
+                return state["repaid"]
+
+            async def click(self, **kw):
+                clicks.append(self.sel)
+                state["repaid"] = True
+                state["text"] = "冬至签到\n已签到\n当前待还\n$0.16\n今日已签到"
+
+        class CampDonePage:
+            url = "https://relayfor.xyz/console/#benefits"
+
+            async def goto(self, *a, **k):
+                return ""
+
+            async def evaluate(self, js):
+                if "hasCard" in js:
+                    return {"present": True, "hidden": False, "hasCard": True, "busy": "false"}
+                if "checkin-user-card" in js:
+                    return "campaign:已签到"
+                if "classList.contains('active')" in js:
+                    return True
+                return ""
+
+            def locator(self, sel):
+                return CampDoneLoanPendingLoc(sel)
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dis(*a, **k):
+            return None
+
+        async def fake_text(page, n=2000):
+            return state["text"]
+
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(s):
+            await orig_sleep(0.005)
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dis), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "RELAYFOR_REPAY_CONFIRM_WAIT_S", 0.2), \
+             mock.patch("asyncio.sleep", fast_sleep):
+            res = self.asyncio.run(m.relayfor_checkin(CampDonePage(), self._adapter()))
+
+        self.assertEqual(res.status, "OK", res.detail)
+        self.assertIn("还款成功", res.detail)
+        self.assertTrue(any("今日签到还款" in c for c in clicks))
+
+    def test_sso_recovery_claims_campaign_and_confirms_chinese_repay(self):
+        """第 9.5 步 SSO 恢复后同时执行活动签到并传中文 '还款' 确认词元贷."""
+        m = self.m
+        state = {"logged_in": False, "claimed": False, "repaid": False, "text": "请登录"}
+        clicks = []
+
+        class SsoLoc:
+            def __init__(self, sel):
+                self.sel = sel
+
+            async def count(self):
+                if not state["logged_in"]:
+                    return 0
+                if "data-checkin-claim" in self.sel:
+                    return 0 if state["claimed"] else 1
+                if "今日签到还款" in self.sel:
+                    return 1
+                return 0
+
+            def nth(self, i):
+                return self
+
+            @property
+            def first(self):
+                return self
+
+            async def get_attribute(self, attr):
+                if state["logged_in"] and "data-checkin-claim" in self.sel and attr == "data-checkin-claim":
+                    return "10|2026-12-16"
+                return None
+
+            async def is_visible(self, timeout=800):
+                if not state["logged_in"]:
+                    return False
+                if "data-checkin-claim" in self.sel:
+                    return not state["claimed"]
+                if "今日签到还款" in self.sel:
+                    return not state["repaid"]
+                return False
+
+            async def is_disabled(self):
+                return state["repaid"] if "今日签到还款" in self.sel else False
+
+            async def click(self, **kw):
+                clicks.append(self.sel)
+                if "data-checkin-claim" in self.sel:
+                    state["claimed"] = True
+                    state["text"] += "\n签到成功：+$1.20"
+                elif "今日签到还款" in self.sel:
+                    state["repaid"] = True
+                    state["text"] = "冬至签到\n当前待还\n$0.16\n今日已签到"
+
+        class SsoPage:
+            @property
+            def url(self):
+                return "https://relayfor.xyz/console/#benefits" if state["logged_in"] else "https://relayfor.xyz/auth/?mode=login"
+
+            async def goto(self, *a, **k):
+                return ""
+
+            async def evaluate(self, js):
+                if not state["logged_in"]:
+                    return {"present": False, "hidden": False, "hasCard": False, "busy": "false"} if "hasCard" in js else ""
+                if "hasCard" in js:
+                    return {"present": True, "hidden": False, "hasCard": True, "busy": "false"}
+                if "checkin-user-card" in js:
+                    return "campaign:已签到" if state["claimed"] else ""
+                if "classList.contains('active')" in js:
+                    return True
+                return ""
+
+            def locator(self, sel):
+                return SsoLoc(sel)
+
+        async def fake_sso(*a, **k):
+            state["logged_in"] = True
+            state["text"] = "冬至签到\n当前待还\n$0.44\n今日签到还款"
+            return "OK"
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dis(*a, **k):
+            return None
+
+        async def fake_text(page, n=2000):
+            return state["text"]
+
+        orig_sleep = asyncio.sleep
+
+        async def fast_sleep(s):
+            await orig_sleep(0.005)
+
+        class SmartTime:
+            def __init__(self):
+                self.t = 0.0
+            def monotonic(self):
+                # Before SSO restores login, advance rapidly past Step 2 25s wait loop;
+                # after login succeeds, advance gently so confirm loops run cleanly.
+                self.t += 0.02 if state["logged_in"] else 15.0
+                return self.t
+
+        seen_whiches = []
+        orig_confirm = m._relayfor_click_and_confirm
+
+        async def spy_confirm(page, sel, which, **kw):
+            seen_whiches.append(which)
+            return await orig_confirm(page, sel, which, **kw)
+
+        with mock.patch.object(m, "try_linuxdo_sso", fake_sso), \
+             mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dis), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "_relayfor_click_and_confirm", spy_confirm), \
+             mock.patch.object(m, "RELAYFOR_CAMPAIGN_CONFIRM_WAIT_S", 0.3), \
+             mock.patch.object(m, "RELAYFOR_REPAY_CONFIRM_WAIT_S", 0.3), \
+             mock.patch.object(m, "time", SmartTime()), \
+             mock.patch("asyncio.sleep", fast_sleep):
+            res = self.asyncio.run(m.relayfor_checkin(SsoPage(), self._adapter()))
+
+        self.assertEqual(res.status, "OK", res.detail)
+        self.assertIn("活动签到成功", res.detail)
+        self.assertIn("还款成功", res.detail)
+        self.assertEqual(seen_whiches, ["还款"])
+        self.assertEqual(len(clicks), 2)
+
+    def test_yaml_registers_relayfor_mac_inherit(self):
+        """sites.yaml 的 relayfor_mac 条目 inherit: relayfor 且按命名约定路由 mac 节点."""
+        import yaml
+        from checkin_core.dispatch import convention_node_for_site
+        yaml_path = ROOT / "sites.yaml"
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "relayfor_mac"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 relayfor_mac 条目")
+        self.assertEqual(entry.get("inherit"), "relayfor")
+        from stealth_checkin_runner import SITE_ADAPTERS, resolve_site
+        base = next((x for x in SITE_ADAPTERS if x.name == "relayfor"), None)
+        mac = next((x for x in SITE_ADAPTERS if x.name == "relayfor_mac"), None)
+        self.assertIsNotNone(base, "SITE_ADAPTERS 应包含 relayfor")
+        self.assertIsNotNone(mac, "SITE_ADAPTERS 应包含 relayfor_mac")
+        self.assertEqual(mac.kind, "relayfor")
+        self.assertEqual(mac.url, base.url)
+        self.assertEqual(mac.sign_selectors, base.sign_selectors)
+        self.assertEqual(mac.already_selectors, base.already_selectors)
+        resolved = resolve_site("relayfor_mac", "")
+        self.assertEqual(resolved.kind, "relayfor")
+        self.assertEqual(convention_node_for_site("relayfor_mac"), "mac")
+
 
 class TestRelayForGoCheckin(unittest.TestCase):
     """relayfor-go (RelayFor Go 会员每日签到) 独立任务测试套件."""

@@ -567,8 +567,12 @@ async def _extract_relayfor_balance(page) -> BalanceEvidence | None:
                 }
             }
             let reward = '';
-            const successDay = document.querySelector('.checkin-day:has(.tag.success), .checkin-day .tag.success');
-            const dayContainer = successDay ? (successDay.closest('.checkin-day') || successDay.parentElement) : null;
+            const bjToday = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10);
+            const doneDays = Array.from(document.querySelectorAll('.checkin-day')).filter(
+                d => d.querySelector('.tag.success')
+            );
+            const todayCell = doneDays.find(d => ((d.querySelector('b')?.textContent || '').trim() === bjToday));
+            const dayContainer = todayCell || (doneDays.length ? doneDays[doneDays.length - 1] : null);
             if (dayContainer) {
                 const text = dayContainer.textContent || '';
                 // 优先取显式增量「+$N」;否则退化为该容器首个 $N

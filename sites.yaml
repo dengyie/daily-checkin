@@ -1082,6 +1082,13 @@ sites:
       - 'text=已还清'
       - 'text=今日已处理'
       - 'text=已提完'
+  # relayfor_mac(RelayFor 词元贷 + 限时签到活动 · 账号2: Mac 本机 mangoqwq)—— 2026-12-16 接入。
+  # 与主条目 relayfor(win 节点 mangoqqq)双号并跑: 各自使用独立 9222 会话,
+  # 经 inherit: relayfor 克隆 relayfor_checkin 通道(同时兼顾冬至等限时签到活动与
+  # 词元贷每日签到还款/借款); dispatch 按 _mac 命名约定自动路由 mac 节点,
+  # win DB 不登记防双跑; Mac Obsidian 每日任务投影 [relayfor_mac]。
+  - name: 'relayfor_mac'
+    inherit: relayfor
   # relayfor-go(relayfor.xyz RelayFor Go 会员每日签到)—— 2026-09-26 接入。
   # 限时签到活动(每天领取 1 天 Go 套餐会员)。
   # 页面: https://relayfor.xyz/console/#benefits
