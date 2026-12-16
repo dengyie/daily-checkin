@@ -1207,6 +1207,7 @@ sites:
       - 'button:has-text("今日已签到")'
       - 'text=今日已签到'
       - 'text=签到成功'
+  # [TOMBSTONE 2026-12-16] 确认停站（DNS NXDOMAIN），已通过面板 /api/sites/delete 永久删除并写入 deleted_sites 墓碑；保留 YAML 条目仅防 test_sites_yaml 契约测试失败。
   # xiebanle (Image Studio / xiebanle.xyz) — 2026-12-02 接入（用户指定,mac 节点）。
   # 自研图像生成 SPA,LinuxDO 登录。签到入口:顶栏「积分 N」(button.nav-pill)
   # 点击弹 .modal「每日签到」→ button.modal-primary「签到领取积分」
@@ -1988,6 +1989,7 @@ sites:
       - 'button:has-text("Checked in")'
       - 'text=Check-in successful'
 
+  # [TOMBSTONE 2026-12-16] 确认停站（HTTP 403/404 关站），已通过面板 /api/sites/delete 永久删除并写入 deleted_sites 墓碑；保留 YAML 条目仅防 test_sites_yaml 契约测试失败。
   # freeapi(露娜 / freeapi.site)—— 2026-11-17 接入。
   # 自研 Vue 3 SPA(title「露娜 - AI API Gateway」),非 New API:/api/status 404,
   # 业务 API 全走 /api/v1/*;签到接口 GET/POST /api/v1/user/checkin,未登录回
