@@ -1947,6 +1947,70 @@ class DailyCheckinRegressionTests(unittest.TestCase):
         self.assertEqual(m_sso.await_count, 1)
         m_click.assert_awaited_once()
 
+    def test_runtime_registers_slider_station_and_cron_skips_ai_retry(self):
+        from checkin_runner import _runtime, engine
+        self.assertIn("checkin_runner.slider_station", _runtime.SUBMODULE_NAMES)
+        self.assertFalse(engine.should_run_ai_auto_retry_subprocess("cron", retry_auto_fail=False))
+        self.assertFalse(engine.should_run_ai_auto_retry_subprocess("cron", retry_auto_fail=True))
+        self.assertFalse(engine.should_run_ai_auto_retry_subprocess("cli", retry_auto_fail=True))
+        self.assertTrue(engine.should_run_ai_auto_retry_subprocess("cli", retry_auto_fail=False))
+        self.assertTrue(engine.should_run_ai_auto_retry_subprocess("web", retry_auto_fail=False))
+
+    def test_db_runtime_config_overrides_precedence_and_restore(self):
+        import inspect
+        from checkin_core.store import SystemStore
+        from checkin_runner import cdp, confirm, engine, sso
+
+        # Dynamic default-arg checks so sync_symbol takes effect when max_s/timeout omitted
+        self.assertIsNone(inspect.signature(sso.wait_out_cloudflare).parameters["max_s"].default)
+        self.assertIsNone(inspect.signature(confirm.wait_out_captcha).parameters["max_s"].default)
+        self.assertIsNone(inspect.signature(sso.try_github_oauth).parameters["timeout"].default)
+
+        with tempfile.TemporaryDirectory() as td:
+            store = SystemStore(Path(td) / "sys.db")
+            # Implicit defaults do NOT override runner defaults (SITE_TIMEOUT_S=120)
+            args_implicit = engine.parse_cli_args([])
+            st, bt, restore = engine.apply_runtime_config_overrides(store, args_implicit)
+            try:
+                self.assertEqual(st, engine.SITE_TIMEOUT_S)
+                self.assertEqual(bt, engine.BATCH_TIMEOUT_S)
+            finally:
+                restore()
+
+            # Explicit DB values override implicit CLI defaults and sync submodules
+            store.set_configs({
+                "site_timeout_s": "140",
+                "batch_timeout_s": "3600",
+                "sso_timeout_s": "55",
+                "cf_wait_s": "95",
+                "captcha_wait_s": "65",
+                "connect_retries": "5",
+            })
+            orig_cf = sso.CF_WAIT_S
+            orig_retries = cdp.CONNECT_RETRIES
+            args_implicit2 = engine.parse_cli_args([])
+            st2, bt2, restore2 = engine.apply_runtime_config_overrides(store, args_implicit2)
+            try:
+                self.assertEqual(st2, 140.0)
+                self.assertEqual(bt2, 3600.0)
+                self.assertEqual(sso.CF_WAIT_S, 95.0)
+                self.assertEqual(confirm.CAPTCHA_WAIT_S, 65.0)
+                self.assertEqual(sso.SSO_TIMEOUT_S, 55.0)
+                self.assertEqual(cdp.CONNECT_RETRIES, 5)
+
+                # Explicit CLI flags beat DB values
+                args_cli = engine.parse_cli_args(["--site-timeout", "200", "--batch-timeout", "1800"])
+                st3, bt3, restore3 = engine.apply_runtime_config_overrides(store, args_cli)
+                try:
+                    self.assertEqual(st3, 200.0)
+                    self.assertEqual(bt3, 1800.0)
+                finally:
+                    restore3()
+            finally:
+                restore2()
+            self.assertEqual(sso.CF_WAIT_S, orig_cf)
+            self.assertEqual(cdp.CONNECT_RETRIES, orig_retries)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -7,6 +7,7 @@ import math
 import os
 import secrets
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import asdict, is_dataclass
 from datetime import datetime
@@ -79,14 +80,25 @@ DEFAULT_DB = default_db_path()
 SCHEMA_VERSION = 11
 logger = logging.getLogger("checkin.store")
 
+_MIGRATED_DB_KEYS: set[tuple[str, int, int, int]] = set()
+_MIGRATE_LOCK = threading.Lock()
+_MAX_MIGRATED_CACHE = 512
+_EXPORT_OMITTED_CONFIG_KEYS: frozenset[str] = frozenset({
+    "tg_bot_token",
+    "ai_inspector_api_key",
+    "ai_inspector_fallback_api_key",
+    "vision_api_key",
+    "ai_inspector_channels",
+})
+
 DEFAULT_SYSTEM_CONFIGS: dict[str, str] = {
     "schedule_cron_time": "08:10",
     "batch_timeout_s": "7200",
     "site_timeout_s": "60",
-    "cf_wait_s": "30",
-    "captcha_wait_s": "30",
-    "sso_timeout_s": "30",
-    "connect_retries": "2",
+    "cf_wait_s": "80",
+    "captcha_wait_s": "40",
+    "sso_timeout_s": "45",
+    "connect_retries": "3",
     "tg_notify_enabled": "true",
     "tg_bot_token": "",
     "tg_chat_id": "",
@@ -234,6 +246,31 @@ class SystemStore:
             db.close()
 
     def migrate(self) -> None:
+        resolved = str(self.path.resolve())
+        try:
+            st = os.stat(resolved)
+        except OSError:
+            st = None
+        if st is not None and st.st_size > 0:
+            birthtime_ns = getattr(st, "st_birthtime_ns", None)
+            cache_key = (resolved, int(st.st_dev), int(st.st_ino), int(birthtime_ns or 0))
+            with _MIGRATE_LOCK:
+                hit = cache_key in _MIGRATED_DB_KEYS
+            if hit:
+                if birthtime_ns is not None:
+                    return
+                try:
+                    ro = sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=5)
+                    try:
+                        ver_row = ro.execute(
+                            "SELECT value FROM meta WHERE key='schema_version'"
+                        ).fetchone()
+                        if ver_row is not None and int(ver_row[0]) >= SCHEMA_VERSION:
+                            return
+                    finally:
+                        ro.close()
+                except Exception:
+                    pass
         with self.connect() as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=NORMAL")
@@ -457,6 +494,21 @@ class SystemStore:
                     "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                     (str(SCHEMA_VERSION),),
                 )
+        try:
+            st_after = os.stat(resolved)
+            birthtime_after = getattr(st_after, "st_birthtime_ns", None)
+            key_after = (
+                resolved,
+                int(st_after.st_dev),
+                int(st_after.st_ino),
+                int(birthtime_after or 0),
+            )
+            with _MIGRATE_LOCK:
+                if len(_MIGRATED_DB_KEYS) >= _MAX_MIGRATED_CACHE:
+                    _MIGRATED_DB_KEYS.clear()
+                _MIGRATED_DB_KEYS.add(key_after)
+        except OSError:
+            pass
 
     @staticmethod
     def _migrate_column(db, table: str, col_name: str, col_def: str) -> None:
@@ -1579,10 +1631,10 @@ class SystemStore:
             "schedule_cron_time": "08:10",
             "batch_timeout_s": os.environ.get("BATCH_TIMEOUT_S", "7200"),
             "site_timeout_s": os.environ.get("SITE_TIMEOUT_S", "60"),
-            "cf_wait_s": os.environ.get("CF_WAIT_S", "30"),
-            "captcha_wait_s": os.environ.get("CAPTCHA_WAIT_S", "30"),
-            "sso_timeout_s": os.environ.get("SSO_TIMEOUT_S", "30"),
-            "connect_retries": os.environ.get("CONNECT_RETRIES", "2"),
+            "cf_wait_s": os.environ.get("CF_WAIT_S", "80"),
+            "captcha_wait_s": os.environ.get("CAPTCHA_WAIT_S", "40"),
+            "sso_timeout_s": os.environ.get("SSO_TIMEOUT_S", "45"),
+            "connect_retries": os.environ.get("CONNECT_RETRIES", "3"),
             "tg_notify_enabled": "true" if os.environ.get("DAILY_CHECKIN_TG_BOT_TOKEN") else "false",
             "tg_bot_token": os.environ.get("DAILY_CHECKIN_TG_BOT_TOKEN", ""),
             "tg_chat_id": os.environ.get("DAILY_CHECKIN_TG_CHAT_ID", ""),
@@ -1652,6 +1704,12 @@ class SystemStore:
                     enabled=True,
                 ))
         return channels
+
+    def get_explicit_configs(self) -> dict[str, str]:
+        """Return only configs explicitly persisted in system_config (excluding fallbacks)."""
+        with self.connect() as db:
+            rows = db.execute("SELECT key, value FROM system_config").fetchall()
+        return {str(r["key"]): str(r["value"]) for r in rows}
 
     def get_all_configs(self) -> dict[str, str]:
         """Return all merged system configs with defaults and environment fallbacks."""
@@ -1884,11 +1942,11 @@ class SystemStore:
                                        WHERE id=?""",
                                     (amount, amount, raw_text, raw_text, currency, currency, reward_text, reward_text, ev_ts, site_id),
                                 )
-                            if reward_text:
-                                db.execute(
-                                    "UPDATE daily_tasks SET last_reward_text=? WHERE day=? AND site_id=?",
-                                    (reward_text, day, site_id),
-                                )
+                                if reward_text:
+                                    db.execute(
+                                        "UPDATE daily_tasks SET last_reward_text=? WHERE day=? AND site_id=?",
+                                        (reward_text, day, site_id),
+                                    )
                             db.execute(
                                 """INSERT INTO account_balances(site_id, day, amount, raw_text, currency, source,
                                                                 reward_amount, reward_text, created_at)
@@ -2061,7 +2119,14 @@ class SystemStore:
             "acked_event_ids": acked,
         }
 
-    def export_node_delta(self, node: str, *, since: str = "", day: str = "") -> dict[str, Any]:
+    def export_node_delta(
+        self,
+        node: str,
+        *,
+        since: str = "",
+        day: str = "",
+        include_secrets: bool = False,
+    ) -> dict[str, Any]:
         """Export panel-side mutations relevant to `node` since optional ISO timestamp."""
         clean_node = str(node or "").strip()
         since_ts = str(since or "").strip()
@@ -2080,8 +2145,8 @@ class SystemStore:
                 task_rows = db.execute(
                     f"""SELECT s.name, dt.day, dt.status, dt.source, dt.last_reason, dt.updated_at
                         FROM daily_tasks dt JOIN sites s ON s.id=dt.site_id
-                        WHERE dt.day=? AND {task_node_filter} AND dt.updated_at >= ?""",
-                    (day_str, *node_params, since_ts),
+                        WHERE {task_node_filter} AND dt.updated_at >= ?""",
+                    (*node_params, since_ts),
                 ).fetchall()
                 del_rows = db.execute(
                     "SELECT name, deleted_at, reason FROM deleted_sites WHERE deleted_at >= ?",
@@ -2105,6 +2170,10 @@ class SystemStore:
                 ).fetchall()
                 del_rows = db.execute("SELECT name, deleted_at, reason FROM deleted_sites").fetchall()
                 cfg_rows = db.execute("SELECT key, value, updated_at FROM system_config").fetchall()
+        filtered_cfgs = [
+            dict(r) for r in cfg_rows
+            if include_secrets or str(r["key"]) not in _EXPORT_OMITTED_CONFIG_KEYS
+        ]
         return {
             "ok": True,
             "node": clean_node,
@@ -2113,7 +2182,7 @@ class SystemStore:
             "sites": [dict(r) for r in site_rows],
             "tasks": [dict(r) for r in task_rows],
             "deleted_sites": [dict(r) for r in del_rows],
-            "configs": [dict(r) for r in cfg_rows],
+            "configs": filtered_cfgs,
         }
 
     def apply_panel_delta(self, delta: dict[str, Any]) -> dict[str, int]:

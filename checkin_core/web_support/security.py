@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import secrets
 import socket
@@ -26,6 +27,91 @@ CORS_ALLOW_METHODS = "GET, POST, OPTIONS"
 CORS_ALLOW_HEADERS = "Authorization, Content-Type, X-CSRF-Token, X-DailyCheckin-Password"
 
 _MAX_SITE_NAME_LEN = 120
+SECRET_MASK = "********"
+SECRET_CONFIG_KEYS: frozenset[str] = frozenset({
+    "tg_bot_token",
+    "ai_inspector_api_key",
+    "ai_inspector_fallback_api_key",
+    "vision_api_key",
+})
+
+
+def mask_config_secrets(configs: dict[str, object]) -> dict[str, object]:
+    """Return a copy of `configs` with non-empty API keys/tokens replaced by SECRET_MASK."""
+    out = dict(configs)
+    for k in SECRET_CONFIG_KEYS:
+        if k in out and str(out[k] or "").strip():
+            out[k] = SECRET_MASK
+    raw_channels = out.get("ai_inspector_channels")
+    if isinstance(raw_channels, str) and raw_channels.strip() not in ("", "[]"):
+        try:
+            items = json.loads(raw_channels)
+            if isinstance(items, list):
+                masked_items = []
+                for item in items:
+                    if isinstance(item, dict) and str(item.get("api_key") or "").strip():
+                        copied = dict(item)
+                        copied["api_key"] = SECRET_MASK
+                        masked_items.append(copied)
+                    else:
+                        masked_items.append(item)
+                out["ai_inspector_channels"] = json.dumps(masked_items, ensure_ascii=False)
+        except Exception:
+            pass
+    return out
+
+
+def unmask_incoming_config_secrets(
+    mapping: dict[str, object],
+    existing_configs: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Drop unchanged masked sentinels and restore channel keys from `existing_configs`."""
+    out: dict[str, object] = {}
+    existing = existing_configs or {}
+
+    existing_channels: list[dict[str, object]] = []
+    raw_existing_ch = existing.get("ai_inspector_channels")
+    if isinstance(raw_existing_ch, str) and raw_existing_ch.strip():
+        try:
+            parsed = json.loads(raw_existing_ch)
+            if isinstance(parsed, list):
+                existing_channels = [x for x in parsed if isinstance(x, dict)]
+        except Exception:
+            existing_channels = []
+
+    for k, v in mapping.items():
+        if k in SECRET_CONFIG_KEYS:
+            if str(v or "").strip() == SECRET_MASK:
+                continue
+            out[k] = v
+            continue
+        if k == "ai_inspector_channels":
+            raw_list = v
+            if isinstance(v, str):
+                try:
+                    raw_list = json.loads(v)
+                except Exception:
+                    out[k] = v
+                    continue
+            if isinstance(raw_list, list):
+                restored = []
+                by_name = {
+                    str(c.get("name") or ""): c for c in existing_channels if c.get("name")
+                }
+                for idx, item in enumerate(raw_list):
+                    if isinstance(item, dict) and str(item.get("api_key") or "").strip() == SECRET_MASK:
+                        copied = dict(item)
+                        src = by_name.get(str(item.get("name") or ""))
+                        if src is None and idx < len(existing_channels):
+                            src = existing_channels[idx]
+                        copied["api_key"] = str(src.get("api_key") or "") if src else ""
+                        restored.append(copied)
+                    else:
+                        restored.append(item)
+                out[k] = json.dumps(restored, ensure_ascii=False)
+                continue
+        out[k] = v
+    return out
 
 
 def load_or_create_csrf(csrf_path: Path) -> str:
@@ -119,6 +205,9 @@ def include_cors_headers(handler) -> None:
 class _AuthRateLimiter:
     """Thread-safe per-IP sliding-window brute-force limiter for web auth."""
 
+    _MAX_TRACKED_IPS = 2048
+    _PRUNE_THRESHOLD = 512
+
     def __init__(self, window_s: float = 60.0):
         self.window_s = window_s
         self._lock = threading.Lock()
@@ -131,6 +220,18 @@ class _AuthRateLimiter:
             return max(0, int(raw))
         except ValueError:
             return 15
+
+    def _prune_locked(self, cutoff: float) -> None:
+        if len(self._failures) >= self._PRUNE_THRESHOLD:
+            stale = [
+                k for k, stamps in self._failures.items()
+                if not any(t >= cutoff for t in stamps)
+            ]
+            for k in stale:
+                self._failures.pop(k, None)
+        while len(self._failures) >= self._MAX_TRACKED_IPS:
+            oldest = next(iter(self._failures))
+            self._failures.pop(oldest, None)
 
     def is_limited(self, ip: str) -> bool:
         limit = self.max_attempts()
@@ -152,13 +253,24 @@ class _AuthRateLimiter:
         now = time.monotonic()
         cutoff = now - self.window_s
         with self._lock:
-            stamps = [t for t in self._failures.get(ip, []) if t >= cutoff]
+            self._prune_locked(cutoff)
+            stamps = [t for t in self._failures.pop(ip, []) if t >= cutoff]
             stamps.append(now)
             self._failures[ip] = stamps
 
     def reset(self, ip: str) -> None:
         with self._lock:
             self._failures.pop(ip, None)
+
+
+_PRIVATE_SSRF_NETS = (
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("100.64.0.0/10"),
+    ipaddress.ip_network("fc00::/7"),
+)
+_TUN_FAKE_IP_NET = ipaddress.ip_network("198.18.0.0/15")
 
 
 def _validate_ai_test_url(base_url: str, *, stored_url: str = "") -> None:
@@ -178,18 +290,32 @@ def _validate_ai_test_url(base_url: str, *, stored_url: str = "") -> None:
             raise ValueError("禁止探测本地回环地址")
         return
 
+    candidates: list[str] = []
+    host_is_literal = False
     try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except OSError:
-        return
+        ipaddress.ip_address(host)
+        candidates.append(host)
+        host_is_literal = True
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+            candidates.extend(sockaddr[0].split("%", 1)[0] for *_rest, sockaddr in infos)
+        except OSError:
+            return
 
-    for _fam, _type, _proto, _canon, sockaddr in infos:
-        ip_str = sockaddr[0].split("%", 1)[0]
+    for ip_str in candidates:
         try:
             ip = ipaddress.ip_address(ip_str)
         except ValueError:
             continue
+        if ip.is_loopback:
+            if not (allow_local or is_stored):
+                raise ValueError("禁止探测本地回环地址")
+            continue
         if ip.is_link_local or ip.is_unspecified or ip.is_multicast:
             raise ValueError(f"禁止访问受限/元数据地址 ({ip})")
-        if ip.is_loopback and not (allow_local or is_stored):
-            raise ValueError("禁止探测本地回环地址")
+        is_rfc_private = any(ip in net for net in _PRIVATE_SSRF_NETS) or (
+            host_is_literal and ip in _TUN_FAKE_IP_NET
+        )
+        if is_rfc_private and not (allow_local or is_stored):
+            raise ValueError(f"禁止探测内网保留地址 ({ip})")

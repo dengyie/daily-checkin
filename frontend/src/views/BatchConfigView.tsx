@@ -29,12 +29,12 @@ const NUMERIC_CONFIG_BOUNDS: Record<string, [number, number, string]> = {
 
 const DEFAULT_CONFIGS: SystemConfigs = {
   schedule_cron_time: "08:10",
-  batch_timeout_s: "2400",
+  batch_timeout_s: "7200",
   site_timeout_s: "60",
-  sso_timeout_s: "30",
-  cf_wait_s: "30",
-  captcha_wait_s: "30",
-  connect_retries: "2",
+  sso_timeout_s: "45",
+  cf_wait_s: "80",
+  captcha_wait_s: "40",
+  connect_retries: "3",
   tg_notify_enabled: "false",
   tg_bot_token: "",
   tg_chat_id: "",
@@ -340,11 +340,12 @@ export const BatchConfigView: React.FC = () => {
               key: "schedule_cron_time" as const,
               label: "每日自动签到时刻",
               placeholder: "08:10",
+              hint: "仅作面板记录展示；实际调度仍以 macOS launchd / Windows 任务计划为准。",
             },
             {
               key: "batch_timeout_s" as const,
               label: "整批运行总超时 (秒)",
-              placeholder: "2400",
+              placeholder: "7200",
             },
             {
               key: "site_timeout_s" as const,
@@ -354,22 +355,22 @@ export const BatchConfigView: React.FC = () => {
             {
               key: "sso_timeout_s" as const,
               label: "OAuth / SSO 登录超时 (秒)",
-              placeholder: "30",
+              placeholder: "45",
             },
             {
               key: "cf_wait_s" as const,
               label: "Cloudflare 等待超时 (秒)",
-              placeholder: "30",
+              placeholder: "80",
             },
             {
               key: "captcha_wait_s" as const,
               label: "人机验证码等待 (秒)",
-              placeholder: "30",
+              placeholder: "40",
             },
             {
               key: "connect_retries" as const,
               label: "网络瞬断重试次数",
-              placeholder: "2",
+              placeholder: "3",
             },
           ].map((field) => (
             <div key={field.key}>
@@ -387,6 +388,11 @@ export const BatchConfigView: React.FC = () => {
                 placeholder={field.placeholder}
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs text-zinc-900 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100"
               />
+              {"hint" in field && field.hint ? (
+                <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  {field.hint}
+                </p>
+              ) : null}
             </div>
           ))}
         </div>

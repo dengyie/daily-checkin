@@ -7,12 +7,16 @@ import os
 import re
 import time
 import urllib.request
+from collections.abc import Callable
 from datetime import datetime
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+import argparse
 import cdp_launch
+from checkin_runner import _runtime as _rt
+from checkin_runner import config as _cfg
 from checkin_core.models import ActionEvidence
 from checkin_core.models import ConfirmationEvidence
 from checkin_core.models import evidence_is_confirming
@@ -1287,9 +1291,20 @@ def is_concurrency_safe(adapter: SiteAdapter) -> bool:
     return str(getattr(adapter, "kind", "browser") or "browser") in CONCURRENCY_SAFE_KINDS
 
 
-def parse_cli_args(argv: list[str] | None = None):
-    import argparse
+class _ExplicitFloatAction(argparse.Action):
+    """Record explicitly provided CLI numeric overrides alongside the parsed value."""
 
+    def __call__(self, parser, namespace, values, option_string=None):
+        val = float(values)
+        setattr(namespace, self.dest, val)
+        explicit = getattr(namespace, "_explicit_args", None)
+        if explicit is None:
+            explicit = set()
+            setattr(namespace, "_explicit_args", explicit)
+        explicit.add(self.dest)
+
+
+def parse_cli_args(argv: list[str] | None = None):
     ap = argparse.ArgumentParser(
         description="Daily check-in on existing Chrome CDP (auto-discover; not hard-coded to 9222)"
     )
@@ -1325,14 +1340,14 @@ def parse_cli_args(argv: list[str] | None = None):
     )
     ap.add_argument(
         "--site-timeout",
-        type=float,
+        action=_ExplicitFloatAction,
         default=SITE_TIMEOUT_S,
         help=f"Per-site wall-clock timeout in seconds (default {SITE_TIMEOUT_S:g}). "
         "A stuck site fails with reason=timeout and the batch continues.",
     )
     ap.add_argument(
         "--batch-timeout",
-        type=float,
+        action=_ExplicitFloatAction,
         default=BATCH_TIMEOUT_S,
         help=f"Whole-batch deadline in seconds (default {BATCH_TIMEOUT_S:g}); "
         "must finish before the outer scheduler timeout.",
@@ -1627,6 +1642,92 @@ def warn_if_task_file_resurrected(
     )
 
 
+_RUNTIME_CONFIG_SPECS: dict[str, tuple[str, int, int, type]] = {
+    "sso_timeout_s": ("SSO_TIMEOUT_S", 5, 300, float),
+    "cf_wait_s": ("CF_WAIT_S", 5, 300, float),
+    "captcha_wait_s": ("CAPTCHA_WAIT_S", 5, 300, float),
+    "connect_retries": ("CONNECT_RETRIES", 0, 10, int),
+}
+
+
+def should_run_ai_auto_retry_subprocess(source: str, *, retry_auto_fail: bool = False) -> bool:
+    """Suppress detached AI auto-retry subprocess when outer cron or --retry-auto-fail owns retries."""
+    return str(source or "").strip().lower() != "cron" and not bool(retry_auto_fail)
+
+
+def apply_runtime_config_overrides(
+    store: Any, args: Any
+) -> tuple[float, float, Callable[[], None]]:
+    """Apply bounded explicit system_config timeout overrides (CLI explicit > DB > env/default).
+
+    Returns `(site_timeout, batch_timeout, restore_fn)` where `restore_fn()` restores
+    any mutated submodule globals cleanly at batch exit.
+    """
+    explicit_cli = set(getattr(args, "_explicit_args", ()) or ())
+    site_timeout = float(getattr(args, "site_timeout", SITE_TIMEOUT_S) or 0) or SITE_TIMEOUT_S
+    batch_timeout = float(getattr(args, "batch_timeout", BATCH_TIMEOUT_S) or 0) or BATCH_TIMEOUT_S
+
+    explicit_db: dict[str, str] = {}
+    if store is not None and hasattr(store, "get_explicit_configs"):
+        try:
+            raw = store.get_explicit_configs()
+            if isinstance(raw, dict):
+                explicit_db = {str(k): str(v) for k, v in raw.items()}
+        except Exception:
+            explicit_db = {}
+
+    if not explicit_db:
+        return site_timeout, batch_timeout, lambda: None
+
+    saved: list[tuple[str, Any]] = []
+
+    def _parse_bounded(key: str, lo: int, hi: int, caster: type) -> float | int | None:
+        if key not in explicit_db:
+            return None
+        try:
+            val = caster(int(explicit_db[key]))
+        except (TypeError, ValueError):
+            return None
+        if not (lo <= val <= hi):
+            return None
+        return val
+
+    def _sync_with_backup(sym: str, val: Any) -> None:
+        if sym in _cfg.__dict__ and all(k != sym for k, _ in saved):
+            saved.append((sym, _cfg.__dict__[sym]))
+        _rt.sync_symbol(sym, val)
+
+    applied_labels: list[str] = []
+    if "site_timeout" not in explicit_cli:
+        db_site = _parse_bounded("site_timeout_s", 10, 600, float)
+        if db_site is not None:
+            site_timeout = float(db_site)
+            _sync_with_backup("SITE_TIMEOUT_S", site_timeout)
+            applied_labels.append(f"site_timeout_s={int(site_timeout)}")
+
+    if "batch_timeout" not in explicit_cli:
+        db_batch = _parse_bounded("batch_timeout_s", 60, 7200, float)
+        if db_batch is not None:
+            batch_timeout = float(db_batch)
+            _sync_with_backup("BATCH_TIMEOUT_S", batch_timeout)
+            applied_labels.append(f"batch_timeout_s={int(batch_timeout)}")
+
+    for cfg_key, (sym, lo, hi, caster) in _RUNTIME_CONFIG_SPECS.items():
+        val = _parse_bounded(cfg_key, lo, hi, caster)
+        if val is not None:
+            _sync_with_backup(sym, val)
+            applied_labels.append(f"{cfg_key}={val}")
+
+    if applied_labels:
+        print(f"DB runtime overrides applied: {', '.join(applied_labels)}", flush=True)
+
+    def _restore() -> None:
+        for sym, old_val in reversed(saved):
+            _rt.sync_symbol(sym, old_val)
+
+    return site_timeout, batch_timeout, _restore
+
+
 async def run(argv: list[str] | None = None) -> int:
     """Run check-in batch. Returns process exit code (0/1/2)."""
     args = parse_cli_args(argv)
@@ -1642,6 +1743,39 @@ async def run(argv: list[str] | None = None) -> int:
     today_str = datetime.now().strftime("%Y-%m-%d")
     task_file_path = args.task_file or default_task_file_path(today_str)
     store = store_from_env()
+    site_timeout_cfg, batch_timeout_cfg, _restore_runtime_cfg = apply_runtime_config_overrides(store, args)
+    try:
+        return await _run_batch_with_store(
+            args,
+            store,
+            run_started=run_started,
+            source=source,
+            only=only,
+            run_scope=run_scope,
+            target_sites=target_sites,
+            today_str=today_str,
+            task_file_path=task_file_path,
+            site_timeout_cfg=site_timeout_cfg,
+            batch_timeout_cfg=batch_timeout_cfg,
+        )
+    finally:
+        _restore_runtime_cfg()
+
+
+async def _run_batch_with_store(
+    args: Any,
+    store: Any,
+    *,
+    run_started: float,
+    source: str,
+    only: set[str],
+    run_scope: str,
+    target_sites: list[str],
+    today_str: str,
+    task_file_path: str,
+    site_timeout_cfg: float,
+    batch_timeout_cfg: float,
+) -> int:
     tasks_content = ""
     projection_available = False
     try:
@@ -1887,8 +2021,8 @@ async def run(argv: list[str] | None = None) -> int:
     parallel_sites_count = 0
     serial_sites_count = 0
     emit_outbox = outbox_enabled() or sync_mode() in ("events", "dual")
-    site_timeout = float(getattr(args, "site_timeout", SITE_TIMEOUT_S) or 0) or SITE_TIMEOUT_S
-    batch_timeout = float(getattr(args, "batch_timeout", BATCH_TIMEOUT_S) or 0) or BATCH_TIMEOUT_S
+    site_timeout = float(site_timeout_cfg or 0) or float(getattr(args, "site_timeout", SITE_TIMEOUT_S) or 0) or SITE_TIMEOUT_S
+    batch_timeout = float(batch_timeout_cfg or 0) or float(getattr(args, "batch_timeout", BATCH_TIMEOUT_S) or 0) or BATCH_TIMEOUT_S
     batch_deadline = run_started + batch_timeout
 
     # Startup watchdog: the Playwright driver spawn and the first CDP connect
@@ -2474,26 +2608,36 @@ async def run(argv: list[str] | None = None) -> int:
                             or store.get_config("ai_auto_retry_enabled", "true")
                         ).lower() in ("true", "1", "yes", "on")
                         if auto_retry_enabled and ai_report.auto_retry_targets:
-                            max_retry_raw = (
-                                os.environ.get("CHECKIN_AI_AUTO_RETRY_MAX")
-                                or store.get_config("ai_auto_retry_max", "3")
-                            )
-                            try:
-                                max_targets = max(0, int(max_retry_raw))
-                            except (TypeError, ValueError):
-                                max_targets = 3
-                            scheduled = RemediationEngine.schedule_retries(
-                                ai_report.auto_retry_targets,
-                                today_str,
-                                store,
-                                max_targets=max_targets,
-                            )
-                            for r_site in scheduled:
-                                remediation_records.append({
-                                    "site_name": r_site,
-                                    "action": "retry",
-                                    "status": "scheduled",
-                                })
+                            if not should_run_ai_auto_retry_subprocess(
+                                source,
+                                retry_auto_fail=bool(getattr(args, "retry_auto_fail", False)),
+                            ):
+                                print(
+                                    f"  AI auto-retry subprocess skipped (source={source}; "
+                                    "managed by batch --retry-auto-fail)",
+                                    flush=True,
+                                )
+                            else:
+                                max_retry_raw = (
+                                    os.environ.get("CHECKIN_AI_AUTO_RETRY_MAX")
+                                    or store.get_config("ai_auto_retry_max", "3")
+                                )
+                                try:
+                                    max_targets = max(0, int(max_retry_raw))
+                                except (TypeError, ValueError):
+                                    max_targets = 3
+                                scheduled = RemediationEngine.schedule_retries(
+                                    ai_report.auto_retry_targets,
+                                    today_str,
+                                    store,
+                                    max_targets=max_targets,
+                                )
+                                for r_site in scheduled:
+                                    remediation_records.append({
+                                        "site_name": r_site,
+                                        "action": "retry",
+                                        "status": "scheduled",
+                                    })
                         if remediation_records and hasattr(store, "update_latest_ai_remediation_log"):
                             try:
                                 store.update_latest_ai_remediation_log(today_str, remediation_records)

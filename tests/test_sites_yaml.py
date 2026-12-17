@@ -3321,6 +3321,36 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIn("button.chat-assets-entry", src)
         self.assertIn("|| document.querySelector('button.chat-asset-navigation')", src)
 
+    def test_custom_kind_branches_preserve_site_timeout_and_login_url(self):
+        """Non-browser kinds in sites.yaml must not silently drop site_timeout_s or login_url."""
+        p = self._write_yaml("""sites:
+  - name: bq_test
+    url: https://bq.example/quest
+    kind: birdman_quest
+    site_timeout_s: 150
+    login_url: https://bq.example/custom-login
+  - name: pool_test
+    url: https://pool.example/
+    kind: pool
+    site_timeout_s: 135
+    login_url: https://pool.example/auth
+  - name: sub_iframe_test
+    url: https://sub.example/
+    kind: sub2api_iframe
+    iframe_url_hint: /ops
+    iframe_btn_id: '#checkin'
+    site_timeout_s: 110
+    login_url: https://sub.example/login
+""")
+        adapters = self.m.load_sites_from_yaml(p)
+        by_name = {a.name: a for a in adapters}
+        self.assertEqual(by_name["bq_test"].site_timeout_s, 150.0)
+        self.assertEqual(by_name["bq_test"].login_url, "https://bq.example/custom-login")
+        self.assertEqual(by_name["pool_test"].site_timeout_s, 135.0)
+        self.assertEqual(by_name["pool_test"].login_url, "https://pool.example/auth")
+        self.assertEqual(by_name["sub_iframe_test"].site_timeout_s, 110.0)
+        self.assertEqual(by_name["sub_iframe_test"].login_url, "https://sub.example/login")
+
 
 if __name__ == "__main__":
     unittest.main()

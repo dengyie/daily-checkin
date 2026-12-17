@@ -31,6 +31,7 @@ SUBMODULE_NAMES: tuple[str, ...] = (
     "checkin_runner.adapters.relayfor_nexa",
     "checkin_runner.adapters.spin_and_web",
     "checkin_runner.adapters.slider_captcha",
+    "checkin_runner.slider_station",
     "checkin_runner.adapters.direct_api",
     "checkin_runner.engine",
 )

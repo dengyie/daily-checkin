@@ -159,6 +159,27 @@ class WinLauncherContractTests(unittest.TestCase):
         self.assertIn("launch-dispatch-agent-win.ps1", text)
         self.assertIn("WScript.Quit", text)
 
+    def test_windows_launchers_and_doctor_share_log_dir(self):
+        """Windows batch runner, dispatch agent, and doctor must use the exact
+        same DAILY_CHECKIN_LOG_DIR so runner_lock_probe() and acquire_run_lock()
+        share the same daily-checkin.lock file (no split lock files)."""
+        expected_log_dir = '$env:DAILY_CHECKIN_LOG_DIR = "E:\\project\\daily-checkin\\data\\logs"'
+        self.assertIn(expected_log_dir, _read("run-checkin-win.ps1"))
+        self.assertIn(expected_log_dir, _read("launch-dispatch-agent-win.ps1"))
+        doctor_ps1 = _read("doctor-win.ps1")
+        self.assertIn(expected_log_dir, doctor_ps1)
+        self.assertIn("conda\\python.exe", doctor_ps1)
+
+    def test_sync_db_to_panel_ps1_hydrates_callback_tunnel_vars(self):
+        text = _read("sync-db-to-panel.ps1")
+        self.assertIn("DAILY_CHECKIN_DISPATCH_CALLBACK_URL", text)
+        self.assertIn("DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT", text)
+
+    def test_env_example_cf_solver_bases_not_duplicated(self):
+        env_ex = (ROOT / "config" / "env.example").read_text(encoding="utf-8")
+        self.assertIn("10.144.144.9:8077,http://10.144.144.1:8077", env_ex)
+        self.assertNotIn("10.144.144.9:8077,http://10.144.144.9:8077", env_ex)
+
 
 if __name__ == "__main__":
     unittest.main()

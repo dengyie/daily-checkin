@@ -21,7 +21,7 @@ if (-not $Db -or -not (Test-Path $Db)) {
 }
 
 # Hydrate unset User-scope v2 env vars for manual / interactive PowerShell invocations.
-foreach ($k in @("DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_PANEL_AUTHORITY", "DAILY_CHECKIN_DISPATCH_TOKEN", "DAILY_CHECKIN_NODE_NAME")) {
+foreach ($k in @("DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_PANEL_AUTHORITY", "DAILY_CHECKIN_DISPATCH_TOKEN", "DAILY_CHECKIN_NODE_NAME", "DAILY_CHECKIN_DISPATCH_CALLBACK_URL", "DAILY_CHECKIN_CALLBACK_TUNNEL_LOCAL_PORT")) {
     if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
         $v = [Environment]::GetEnvironmentVariable($k, "User")
         if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }

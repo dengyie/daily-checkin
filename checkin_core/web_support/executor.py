@@ -44,6 +44,8 @@ class JobExecutor:
             job_id, names = self._queue.get()
             try:
                 self._run(job_id, names)
+            except Exception:
+                logging.exception("job worker failed for job #%s", job_id)
             finally:
                 self._queue.task_done()
 
@@ -149,7 +151,10 @@ class JobExecutor:
             )
         except Exception as exc:
             logging.exception("runner launch failed (job %s)", job_id)
-            self.store.update_job(
-                job_id, "failed", finished_at=self.store.now(), exit_code=2,
-                message=f"runner failed: {type(exc).__name__}",
-            )
+            try:
+                self.store.update_job(
+                    job_id, "failed", finished_at=self.store.now(), exit_code=2,
+                    message=f"runner failed: {type(exc).__name__}",
+                )
+            except Exception:
+                logging.exception("failed to mark job #%s as failed", job_id)

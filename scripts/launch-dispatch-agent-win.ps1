@@ -21,7 +21,7 @@ $env:DAILY_CHECKIN_DB = "E:\project\daily-checkin\data\system.db"
 $env:DAILY_CHECKIN_TASKS_DIR = "E:\project\daily-checkin\data\tasks"
 $env:DAILY_CHECKIN_CREDENTIALS_FILE = "E:\project\daily-checkin\data\credentials.json"
 $env:DAILY_CHECKIN_CREDENTIAL_BACKEND = "file"
-$env:DAILY_CHECKIN_LOG_DIR = "E:\project\daily-checkin\log"
+$env:DAILY_CHECKIN_LOG_DIR = "E:\project\daily-checkin\data\logs"
 
 # --- dispatch agent wiring (panel pushes jobs here via the ssh -R tunnel) ---
 if (-not $env:DAILY_CHECKIN_DISPATCH_TOKEN) {

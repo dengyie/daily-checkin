@@ -21,6 +21,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
+import urllib.request
 
 from checkin_core.keychain import CredentialStore, make_ref, credential_store_from_env
 from checkin_core.notify import _send_telegram_raw
@@ -34,6 +35,7 @@ from checkin_core.store import (
 from checkin_core.dispatch import (
     DeliveryWorker,
     DispatchStore,
+    _NoRedirectHandler,
     convention_node_for_site,
     dispatch_db_path,
     dispatch_mode,
@@ -51,6 +53,7 @@ from checkin_core.web_support.security import (
     CORS_ALLOW_METHODS,
     CORS_ORIGINS_ENV,
     CSRF_FILENAME,
+    SECRET_MASK,
     TOKEN_FILENAME,
     WEB_PASSWORD_ENV,
     _AuthRateLimiter,
@@ -61,8 +64,23 @@ from checkin_core.web_support.security import (
     include_cors_headers,
     load_or_create_csrf,
     load_or_create_token,
+    mask_config_secrets,
+    unmask_incoming_config_secrets,
     web_password,
 )
+
+_STDLIB_URLOPEN = urllib.request.urlopen
+
+
+def _open_ai_test_request(req, *, timeout: float, context):
+    """Send `/api/ai/test` request without following redirects (unless mocked in tests)."""
+    if urllib.request.urlopen is not _STDLIB_URLOPEN:
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+    opener = urllib.request.build_opener(
+        _NoRedirectHandler(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+    return opener.open(req, timeout=timeout)
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWED_CRED_KINDS = {"token", "cookie", "password"}
@@ -255,8 +273,19 @@ class CheckinWebApp:
                 return secrets.compare_digest(self.headers.get("X-CSRF-Token", ""), app.csrf)
 
             def _client_ip(self) -> str:
-                fwd = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
-                return fwd or (self.client_address[0] if self.client_address else "unknown")
+                peer = (self.client_address[0] if self.client_address else "").split("%", 1)[0].strip()
+                trust_proxy = os.environ.get("DAILY_CHECKIN_TRUST_PROXY", "").strip() == "1"
+                peer_is_loopback = False
+                if peer:
+                    try:
+                        peer_is_loopback = ipaddress.ip_address(peer).is_loopback
+                    except ValueError:
+                        peer_is_loopback = peer in ("127.0.0.1", "::1", "localhost")
+                if peer_is_loopback or trust_proxy:
+                    fwd = (self.headers.get("CF-Connecting-IP") or self.headers.get("X-Forwarded-For") or "").split(",", 1)[0].strip()
+                    if fwd:
+                        return fwd
+                return peer or "unknown"
 
             def _auth_attempt_present(self) -> bool:
                 return bool(
@@ -603,7 +632,7 @@ class CheckinWebApp:
                     return
                 if path == "/api/config":
                     configs = app.store.get_all_configs()
-                    self.send_json({"ok": True, "configs": configs})
+                    self.send_json({"ok": True, "configs": mask_config_secrets(configs)})
                     return
                 if path == "/api/ai/latest":
                     parsed = urlparse(self.path)
@@ -1106,19 +1135,43 @@ class CheckinWebApp:
                                         raise ValueError(f"{k} must be between {min_v} and {max_v}")
                                 except (ValueError, TypeError):
                                     raise ValueError(f"{k} must be an integer between {min_v} and {max_v}")
+                        existing_cfg = (
+                            app.store.get_all_configs()
+                            if hasattr(app.store, "get_all_configs")
+                            else None
+                        )
+                        clean_mapping = unmask_incoming_config_secrets(mapping, existing_cfg)
                         if app.dispatch_mode == "remote":
-                            if panel_authority() == "single_db":
-                                app.store.set_configs(mapping)
-                            # Batch/runtime configs are consumed by the runner
-                            # on the executor node (cron schedule, timeouts,
-                            # AI inspector...) — the write must land there.
+                            if panel_authority() == "single_db" and clean_mapping:
+                                app.store.set_configs(clean_mapping)
+                            # Batch/runtime configs are consumed by runner processes across
+                            # all executor nodes — fan out update_config so every node stays synced.
+                            nodes = [
+                                str(n["name"])
+                                for n in (app.dispatch.nodes() if app.dispatch else [])
+                                if n.get("name")
+                            ]
+                            if len(nodes) > 1:
+                                jobs_info = [
+                                    app._dispatch_write(
+                                        "update_config",
+                                        {"configs": clean_mapping},
+                                        node_hint=target_node,
+                                    )
+                                    for target_node in nodes
+                                ]
+                                self.send_json(
+                                    {**jobs_info[0], "jobs": jobs_info},
+                                    HTTPStatus.ACCEPTED,
+                                )
+                                return
                             self.send_json(
-                                app._dispatch_write("update_config", {"configs": mapping}),
+                                app._dispatch_write("update_config", {"configs": clean_mapping}),
                                 HTTPStatus.ACCEPTED,
                             )
                             return
-                        updated = app.store.set_configs(mapping)
-                        self.send_json({"ok": True, "configs": updated})
+                        updated = app.store.set_configs(clean_mapping)
+                        self.send_json({"ok": True, "configs": mask_config_secrets(updated)})
                         return
                     if path == "/api/ai/test":
                         channel_name = str(body.get("channel_name") or body.get("name") or "Primary").strip()
@@ -1131,6 +1184,8 @@ class CheckinWebApp:
                         req_base_url = str(body.get("base_url") or body.get(url_key) or "").strip().rstrip("/")
                         base_url = (req_base_url or stored_url).strip().rstrip("/")
                         req_api_key = str(body.get("api_key") or body.get(key_key) or "").strip()
+                        if req_api_key == SECRET_MASK:
+                            req_api_key = ""
                         if req_base_url and stored_url and req_base_url != stored_url and not req_api_key:
                             raise ValueError(f"[{channel_name}] 更换自定义 Base URL 时必须显式提供 API Key")
                         if req_base_url and not stored_url and not req_api_key:
@@ -1151,7 +1206,7 @@ class CheckinWebApp:
                             raise ValueError(f"[{channel_name}] API Key 不能为空")
                         _validate_ai_test_url(base_url, stored_url=stored_url)
 
-                        import urllib.request, urllib.error
+                        import urllib.error
                         from checkin_core.ai_inspector import create_ssl_context
                         test_url = f"{base_url}/chat/completions"
                         test_payload = {
@@ -1172,7 +1227,7 @@ class CheckinWebApp:
                         ctx = create_ssl_context()
                         t0 = time.monotonic()
                         try:
-                            with urllib.request.urlopen(req, timeout=12.0, context=ctx) as resp:
+                            with _open_ai_test_request(req, timeout=12.0, context=ctx) as resp:
                                 resp_data = json.loads(resp.read().decode("utf-8"))
                                 latency_ms = int((time.monotonic() - t0) * 1000)
                                 choices = resp_data.get("choices", [])
@@ -1194,7 +1249,10 @@ class CheckinWebApp:
                         except Exception as test_exc:
                             raise ValueError(f"[{channel_name}] 模型调用失败: {test_exc}")
                     if path == "/api/notify/test":
-                        token = str(body.get("tg_bot_token") or app.store.get_config("tg_bot_token") or "").strip()
+                        req_tg_token = str(body.get("tg_bot_token") or "").strip()
+                        if req_tg_token == SECRET_MASK:
+                            req_tg_token = ""
+                        token = req_tg_token or str(app.store.get_config("tg_bot_token") or "").strip()
                         chat_id = str(body.get("tg_chat_id") or app.store.get_config("tg_chat_id") or "").strip()
                         if not token or not chat_id:
                             raise ValueError("TG Bot Token and Chat ID are required for test")

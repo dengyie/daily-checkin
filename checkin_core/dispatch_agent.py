@@ -42,6 +42,7 @@ except ImportError:
     msvcrt = None
 
 from checkin_core.outbox import EventOutbox, enqueue_best_effort
+from checkin_core.web_support.security import unmask_incoming_config_secrets
 from checkin_core.sync_protocol import (
     current_node_name,
     panel_authority,
@@ -829,8 +830,11 @@ class DispatchAgent:
                             raise ValueError(f"{k} must be between {min_v} and {max_v}")
                     except (ValueError, TypeError):
                         return "failed", 2, f"{k} must be an integer between {min_v} and {max_v}"
-            store.set_configs(mapping)
-            return "done", 0, json.dumps({"ok": True, "action": "update_config", "keys": sorted(mapping.keys())}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
+            existing_cfg = store.get_all_configs() if hasattr(store, "get_all_configs") else None
+            clean_mapping = unmask_incoming_config_secrets(mapping, existing_cfg)
+            if clean_mapping:
+                store.set_configs(clean_mapping)
+            return "done", 0, json.dumps({"ok": True, "action": "update_config", "keys": sorted(clean_mapping.keys())}, ensure_ascii=False)[:_MAX_MESSAGE_LEN]
 
         if kind == "update_balance":
             name = str(payload.get("site") or "").strip()

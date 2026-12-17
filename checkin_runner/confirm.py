@@ -396,7 +396,7 @@ async def _cf_gate_cleared(page) -> bool:
 
 
 async def wait_out_captcha(
-    page, max_s: float = CAPTCHA_WAIT_S, *, after_click: bool = False,
+    page, max_s: float | None = None, *, after_click: bool = False,
 ) -> str | None:
     """
     Wait for human (or auto-pass) captcha on the selected headed Chrome CDP.
@@ -413,6 +413,7 @@ async def wait_out_captcha(
     （上限 ``CF_SOLVER_RENDER_WAIT_S``）再交给打码站；等加载的时间不占站点超时。
     这条路只在配了同出口 ``CF_SOLVER_PROXY`` 时启用（``cf_solver.lazy_modal_enabled``）。
     """
+    max_s = float(CAPTCHA_WAIT_S) if max_s is None else float(max_s)
     awaiting = ""
 
     async def _blocked() -> bool:

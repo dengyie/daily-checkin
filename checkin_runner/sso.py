@@ -116,7 +116,7 @@ async def bypass_chrome_interstitial_if_needed(page) -> bool:
     return False
 
 
-async def wait_out_cloudflare(page, max_s: float = CF_WAIT_S) -> str | None:
+async def wait_out_cloudflare(page, max_s: float | None = None) -> str | None:
     """
     Wait for managed CF / Turnstile on real Chrome.
     Best-effort click challenge widgets; do NOT exit immediately.
@@ -126,6 +126,7 @@ async def wait_out_cloudflare(page, max_s: float = CF_WAIT_S) -> str | None:
     写回本 host 并对齐 UA，重载后继续由本循环判定是否放行（需 ``CF_SOLVER_PROXY``：
     clearance 绑定解题出口 IP，不配则打码站解出的 Cookie 本机用不了，直接跳过）。
     """
+    max_s = float(CF_WAIT_S) if max_s is None else float(max_s)
     started = time.monotonic()
     saw = False
     last_click = 0.0
@@ -950,7 +951,7 @@ async def maybe_sso_if_needed(
     return await try_linuxdo_sso(page, origin_host=host, browser=browser)
 
 
-async def try_github_oauth(page, timeout: float = SSO_TIMEOUT_S, browser=None, return_host: str = "agentrouter.org") -> str:
+async def try_github_oauth(page, timeout: float | None = None, browser=None, return_host: str = "agentrouter.org") -> str:
     """Serialize GitHub OAuth so parallel workers never clobber shared OAuth popups."""
     async with _get_sso_lock():
         return await _try_github_oauth_locked(
@@ -958,7 +959,7 @@ async def try_github_oauth(page, timeout: float = SSO_TIMEOUT_S, browser=None, r
         )
 
 
-async def _try_github_oauth_locked(page, timeout: float = SSO_TIMEOUT_S, browser=None, return_host: str = "agentrouter.org") -> str:
+async def _try_github_oauth_locked(page, timeout: float | None = None, browser=None, return_host: str = "agentrouter.org") -> str:
     """GitHub OAuth authorization handoff (仿 try_linuxdo_sso 模式).
 
     Called AFTER the site CTA pointed us at github.com/oauth/authorize. The
@@ -973,7 +974,7 @@ async def _try_github_oauth_locked(page, timeout: float = SSO_TIMEOUT_S, browser
     filled here, "CLOUDFLARE" on a CF wall, and "TIMEOUT" otherwise. All
     non-OK returns are failures; never treat them as a successful sign-in.
     """
-    deadline = time.monotonic() + float(timeout)
+    deadline = time.monotonic() + float(SSO_TIMEOUT_S if timeout is None else timeout)
     saw_authorize = False
     authorize_clicks = 0
     cloudflare_since = None

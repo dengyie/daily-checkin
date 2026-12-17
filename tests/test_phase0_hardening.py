@@ -232,6 +232,126 @@ class WebAgentNotifyStoreHardeningTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 _validate_ai_test_url(bad)
 
+        # Private / CG-NAT IPs must be rejected unless explicitly allowed or matching stored_url
+        for priv in ("http://10.144.144.1:8077/v1", "http://192.168.1.20/v1", "http://100.64.0.1:8000/v1", "http://198.18.0.97/v1"):
+            with self.assertRaises(ValueError):
+                _validate_ai_test_url(priv)
+        _validate_ai_test_url("http://10.144.144.5:8000/v1", stored_url="http://10.144.144.5:8000/v1")
+        # TUN fake-IP resolved from a real hostname (Clash/Mihomo 198.18.0.0/15) must stay allowed
+        with mock.patch("checkin_core.web_support.security.socket.getaddrinfo", return_value=[(2, 1, 6, "", ("198.18.0.97", 443))]):
+            _validate_ai_test_url("https://api.openai.com/v1")
+
+        # Rate limiter must bound tracked IPs so spoofed flood headers cannot leak RAM
+        flood_limiter = _AuthRateLimiter(window_s=60.0)
+        for idx in range(2600):
+            flood_limiter.record_failure(f"198.51.100.{idx}")
+        self.assertLessEqual(len(flood_limiter._failures), 2048)
+
+    def test_web_ai_test_refuses_redirects_executor_survives_error_and_client_ip_trust(self):
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.request
+        from checkin_core.keychain import credential_store_from_env
+        from checkin_core.web import CheckinWebApp
+        from checkin_core.web_support.executor import JobExecutor
+
+        # 1. JobExecutor worker survives transient exceptions in _run and continues processing
+        with TemporaryDirectory() as td:
+            store = SystemStore(Path(td) / "exec.db")
+            ex = JobExecutor(store, start_worker=False)
+            seen: list[int] = []
+            done_ev = threading.Event()
+
+            def flaky_run(job_id: int, names: list[str]) -> None:
+                seen.append(job_id)
+                if job_id == 1:
+                    raise sqlite3.OperationalError("simulated transient failure")
+                done_ev.set()
+
+            import sqlite3
+            ex._run = flaky_run  # type: ignore[method-assign]
+            ex._queue.put((1, []))
+            ex._queue.put((2, ["a"]))
+            t = threading.Thread(target=ex._work, daemon=True)
+            t.start()
+            self.assertTrue(done_ev.wait(timeout=2.0), f"worker thread died before second job; seen={seen}")
+            ex._queue.join()
+            self.assertEqual(seen, [1, 2])
+            self.assertTrue(t.is_alive())
+
+        # 2. _client_ip trusts forwarded headers from loopback peer only (or DAILY_CHECKIN_TRUST_PROXY=1)
+        class _FakeHandler:
+            def __init__(self, peer: str, headers: dict[str, str]):
+                self.client_address = (peer, 12345)
+                self.headers = headers
+
+        with TemporaryDirectory() as td:
+            app = CheckinWebApp(store=SystemStore(Path(td) / "web.db"), require_auth=False)
+            handler_cls = app.handler()
+            # Direct non-loopback peer cannot spoof CF-Connecting-IP
+            fake_remote = SimpleNamespace(
+                client_address=("10.144.144.8", 4444),
+                headers={"CF-Connecting-IP": "1.1.1.1", "X-Forwarded-For": "2.2.2.2"},
+            )
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("DAILY_CHECKIN_TRUST_PROXY", None)
+                self.assertEqual(handler_cls._client_ip(fake_remote), "10.144.144.8")
+            fake_loopback = SimpleNamespace(
+                client_address=("127.0.0.1", 4444),
+                headers={"CF-Connecting-IP": "203.0.113.9"},
+            )
+            self.assertEqual(handler_cls._client_ip(fake_loopback), "203.0.113.9")
+
+        # 3. /api/ai/test blocks HTTP 302 redirects (e.g. to cloud metadata IP)
+        redirect_hits = []
+
+        class _RedirectHandler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                redirect_hits.append(self.path)
+                self.send_response(302)
+                self.send_header("Location", "http://169.254.169.254/latest/meta-data/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+        rsrv = ThreadingHTTPServer(("127.0.0.1", 0), _RedirectHandler)
+        rthr = threading.Thread(target=rsrv.serve_forever, daemon=True)
+        rthr.start()
+        try:
+            with TemporaryDirectory() as td, mock.patch.dict(os.environ, {"DAILY_CHECKIN_ALLOW_LOCAL_AI_TEST": "1"}):
+                app = CheckinWebApp(store=SystemStore(Path(td) / "ssrf.db"), require_auth=False)
+                wsrv = ThreadingHTTPServer(("127.0.0.1", 0), app.handler())
+                wthr = threading.Thread(target=wsrv.serve_forever, daemon=True)
+                wthr.start()
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{wsrv.server_port}/api/ai/test",
+                        data=json.dumps({
+                            "base_url": f"http://127.0.0.1:{rsrv.server_port}/v1",
+                            "api_key": "sk-test",
+                            "model": "gpt-4o-mini",
+                        }).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-CSRF-Token": app.csrf},
+                        method="POST",
+                    )
+                    import urllib.error
+                    with self.assertRaises(urllib.error.HTTPError) as exc:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(exc.exception.code, 400)
+                    err_body = json.loads(exc.exception.read().decode("utf-8"))
+                    self.assertIn("302", err_body["error"])
+                    self.assertEqual(len(redirect_hits), 1)
+                finally:
+                    wsrv.shutdown()
+                    wsrv.server_close()
+                    wthr.join(2)
+        finally:
+            rsrv.shutdown()
+            rsrv.server_close()
+            rthr.join(2)
+
     def test_dispatch_agent_sync_checks_exit_code_and_timeout(self):
         with mock.patch.dict(os.environ, {"DAILY_CHECKIN_DISPATCH_TOKEN": "tok"}):
             agent = DispatchAgent()

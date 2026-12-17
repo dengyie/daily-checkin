@@ -1095,3 +1095,60 @@ def test_credential_ref_sync_events_and_sso_lock_serialization(
     out = asyncio.run(_run_both())
     assert out == ["OK:a.test", "OK:b.test"]
     assert max_active == 1
+
+
+def test_balance_recorded_stale_guard_midnight_delta_and_secret_filter(tmp_path: Path) -> None:
+    db_path = tmp_path / "panel_sync_fix.db"
+    panel = SystemStore(db_path)
+    panel.upsert_task("2026-12-07", "late_site", "https://late.example.com", status="done", node="win")
+    panel.apply_sync_events(
+        "win",
+        [
+            {
+                "event_id": "ev-bal-new",
+                "kind": "balance_recorded",
+                "created_at": "2026-12-07T23:58:00",
+                "payload": {
+                    "day": "2026-12-07",
+                    "site": "late_site",
+                    "balance": {"amount": 20.0, "reward_text": "+5 USD"},
+                },
+            },
+            {
+                "event_id": "ev-bal-old",
+                "kind": "balance_recorded",
+                "created_at": "2026-12-07T08:00:00",
+                "payload": {
+                    "day": "2026-12-07",
+                    "site": "late_site",
+                    "balance": {"amount": 10.0, "reward_text": "+1 USD"},
+                },
+            },
+        ],
+    )
+    rows = {r["name"]: r for r in panel.tasks("2026-12-07")}
+    assert rows["late_site"]["last_reward_text"] == "+5 USD"
+
+    panel.set_configs({
+        "site_timeout_s": "88",
+        "tg_bot_token": "bot:super-secret",
+        "ai_inspector_api_key": "sk-secret",
+    })
+    with panel.connect() as db:
+        db.execute(
+            "UPDATE daily_tasks SET updated_at=? WHERE day='2026-12-07'",
+            ("2026-12-07T23:59:30",),
+        )
+
+    delta = panel.export_node_delta("win", since="2026-12-07T23:55:00", day="2026-12-08")
+    assert any(t["name"] == "late_site" and t["day"] == "2026-12-07" for t in delta["tasks"])
+    cfg_keys = {c["key"] for c in delta["configs"]}
+    assert "site_timeout_s" in cfg_keys
+    assert "tg_bot_token" not in cfg_keys
+    assert "ai_inspector_api_key" not in cfg_keys
+
+    # Subsequent SystemStore() opens hit migration cache instead of opening a write transaction
+    from unittest import mock
+    with mock.patch.object(SystemStore, "connect", side_effect=AssertionError("migrate cache missed")):
+        SystemStore(db_path)
+    assert SystemStore(db_path).get_config("site_timeout_s") == "88"

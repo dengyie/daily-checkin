@@ -143,7 +143,22 @@ def _adapter_from_yaml_entry(
     except (TypeError, ValueError):
         print(f"  sites.yaml: bad site_timeout_s for {name!r}; using batch default", flush=True)
         site_timeout = 0.0
+    return _finalize_yaml_adapter_common(
+        entry, name, url, kind, signs, already, rr, site_timeout
+    )
 
+
+def _build_yaml_kind_adapter(
+    entry: dict,
+    name: str,
+    url: str,
+    kind: str,
+    signs: list[str] | None,
+    already: list[str] | None,
+    rr: int,
+    site_timeout: float,
+) -> SiteAdapter:
+    """Instantiate a SiteAdapter for one explicit non-inherit sites.yaml entry."""
     if kind == "bohe":
         return _A(name, url, list(signs or []), list(already or []), kind="bohe", ready_rounds=rr)
     if kind == "arkengine":
@@ -579,6 +594,29 @@ def _adapter_from_yaml_entry(
         site_timeout_s=site_timeout,
         login_prep_selectors=list(entry.get("login_prep_selectors") or []),
     )
+
+
+def _finalize_yaml_adapter_common(
+    entry: dict,
+    name: str,
+    url: str,
+    kind: str,
+    signs: list[str] | None,
+    already: list[str] | None,
+    rr: int,
+    site_timeout: float,
+) -> SiteAdapter:
+    """Forward common optional overrides consistently across all adapter kinds."""
+    adapter = _build_yaml_kind_adapter(
+        entry, name, url, kind, signs, already, rr, site_timeout
+    )
+    overrides: dict[str, object] = {}
+    if site_timeout > 0 and adapter.site_timeout_s <= 0.0:
+        overrides["site_timeout_s"] = site_timeout
+    login_url = str(entry.get("login_url", "") or "").strip()
+    if login_url and not adapter.login_url:
+        overrides["login_url"] = login_url
+    return replace(adapter, **overrides) if overrides else adapter
 
 
 def load_sites_from_yaml(path: Path | None = None) -> list[SiteAdapter]:

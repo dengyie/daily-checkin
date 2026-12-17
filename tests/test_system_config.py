@@ -50,6 +50,16 @@ class TestSystemConfigStore(unittest.TestCase):
         self.assertEqual(res["tg_notify_enabled"], "false")
         self.assertEqual(res["tg_chat_id"], "12345678")
 
+    def test_get_explicit_configs_and_aligned_runner_defaults(self):
+        self.assertEqual(self.store.get_explicit_configs(), {})
+        configs = self.store.get_all_configs()
+        self.assertEqual(configs["sso_timeout_s"], "45")
+        self.assertEqual(configs["cf_wait_s"], "80")
+        self.assertEqual(configs["captcha_wait_s"], "40")
+        self.assertEqual(configs["connect_retries"], "3")
+        self.store.set_config("cf_wait_s", "95")
+        self.assertEqual(self.store.get_explicit_configs(), {"cf_wait_s": "95"})
+
 
 class TestNotifyWithDynamicConfig(unittest.TestCase):
     def setUp(self):
@@ -242,3 +252,66 @@ class TestConfigWebApi(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertTrue(res["ok"])
             raw.assert_called_once()
+
+    def test_config_api_masks_secrets_and_preserves_masked_updates(self):
+        import urllib.error
+        self.app.store.set_configs({
+            "tg_bot_token": "bot123:secret",
+            "tg_chat_id": "998877",
+            "ai_inspector_base_url": "https://api.example.com/v1",
+            "ai_inspector_api_key": "sk-primary-real",
+            "ai_inspector_fallback_api_key": "sk-fb-real",
+            "ai_inspector_channels": json.dumps([
+                {"name": "Primary", "base_url": "https://api.example.com/v1", "api_key": "sk-ch-1", "model": "m1"}
+            ]),
+        })
+
+        status, data = self._get("/api/config")
+        self.assertEqual(status, 200)
+        cfgs = data["configs"]
+        self.assertNotIn("bot123:secret", json.dumps(data))
+        self.assertNotIn("sk-primary-real", json.dumps(data))
+        self.assertNotIn("sk-fb-real", json.dumps(data))
+        self.assertNotIn("sk-ch-1", json.dumps(data))
+        self.assertEqual(cfgs["tg_bot_token"], "********")
+        self.assertEqual(cfgs["ai_inspector_api_key"], "********")
+
+        # Updating a non-secret field while submitting masked sentinels keeps secrets intact
+        status, upd = self._post("/api/config/update", {
+            "configs": {
+                "site_timeout_s": "85",
+                "tg_bot_token": "********",
+                "ai_inspector_api_key": "********",
+                "ai_inspector_fallback_api_key": "********",
+                "ai_inspector_channels": json.dumps([
+                    {"name": "Primary", "base_url": "https://api.example.com/v1", "api_key": "********", "model": "m1"}
+                ]),
+            }
+        })
+        self.assertEqual(status, 200)
+        self.assertEqual(upd["configs"]["site_timeout_s"], "85")
+        self.assertEqual(upd["configs"]["tg_bot_token"], "********")
+        raw_db = self.app.store.get_all_configs()
+        self.assertEqual(raw_db["tg_bot_token"], "bot123:secret")
+        self.assertEqual(raw_db["ai_inspector_api_key"], "sk-primary-real")
+        self.assertEqual(raw_db["ai_inspector_fallback_api_key"], "sk-fb-real")
+        self.assertEqual(json.loads(raw_db["ai_inspector_channels"])[0]["api_key"], "sk-ch-1")
+
+        # /api/notify/test with masked token resolves stored tg_bot_token
+        with mock.patch("checkin_core.web._send_telegram_raw", return_value=True) as raw:
+            status, res = self._post("/api/notify/test", {
+                "tg_bot_token": "********",
+                "tg_chat_id": "998877",
+            })
+            self.assertEqual(status, 200)
+            self.assertTrue(res["ok"])
+            self.assertEqual(raw.call_args[0][0], "bot123:secret")
+
+        # /api/ai/test rejects changing base_url when only masked key sentinel is provided
+        with self.assertRaises(urllib.error.HTTPError) as exc:
+            self._post("/api/ai/test", {
+                "base_url": "https://attacker.example/v1",
+                "api_key": "********",
+                "model": "gpt-4o-mini",
+            })
+        self.assertEqual(exc.exception.code, 400)

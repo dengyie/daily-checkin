@@ -272,6 +272,21 @@ class WebRemoteSingleDbContractTests(unittest.TestCase):
         self.assertEqual(len(delete_jobs), 1)
         self.assertEqual(delete_jobs[0]["node"], "win")
 
+    def test_remote_update_config_fans_out_to_all_registered_nodes(self):
+        _, state = self._req("GET", "/api/state")
+        csrf = state["csrf"]
+        status, res = self._req(
+            "POST",
+            "/api/config/update",
+            {"configs": {"site_timeout_s": "95"}},
+            csrf=csrf,
+        )
+        self.assertEqual(status, 202)
+        self.assertTrue(res["queued"])
+        self.assertEqual(self.store.get_config("site_timeout_s"), "95")
+        cfg_jobs = [j for j in self.app.dispatch.jobs() if j["kind"] == "update_config"]
+        self.assertEqual({j["node"] for j in cfg_jobs}, {"mac", "win"})
+
 
 if __name__ == "__main__":
     unittest.main()
