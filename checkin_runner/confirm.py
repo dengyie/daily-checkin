@@ -662,6 +662,12 @@ def classify_page_block(text: str, url: str = "") -> tuple[str, str] | None:
         eligibility_blob,
     ):
         return "business_ineligible", (text or "business eligibility unmet")[:160]
+    if re.search(
+        r"今日(?:的)?(?:签到)?奖励已领取?完|今日已发放（?已领完）?|"
+        r"today'?s\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed",
+        blob,
+    ) and not is_valid_checkin_confirm(text or ""):
+        return "daily_quota_exhausted", (text or "daily quota exhausted")[:160]
     return None
 
 
@@ -755,6 +761,15 @@ def is_valid_checkin_confirm(text: str) -> bool:
         "未签状态",
         weak_text,
     )
+    weak_text = re.sub(
+        r"今日(?:的)?(?:签到)?奖励已领取?完(?:，|。|,|\s|$)[^\n]*"
+        r"|今日已发放（?已领完）?"
+        r"|已领取完"
+        r"|Today's\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed[^\n]*",
+        "奖池已领完",
+        weak_text,
+        flags=re.I,
+    )
     if any(k in weak_text for k in WEAK_NEED_TODAY):
         if re.search(r"今日|今天|today", weak_text, re.I):
             if re.search(r"今日已签|今天已签|今日签到成功|今天签到成功|今日已领取", weak_text):
@@ -780,8 +795,8 @@ def is_valid_checkin_confirm(text: str) -> bool:
             ):
                 return True
             if re.search(
-                r"已领取(?!\s*\d+\s*(?:天|次|个))(?:[\s\S]{0,40}?(?:今天|今日))"
-                r"|(?:今天|今日)[\s\S]{0,40}?已领取(?!\s*\d+\s*(?:天|次|个))",
+                r"已领取(?!\s*(?:完|\d+\s*(?:天|次|个)))(?:[\s\S]{0,40}?(?:今天|今日))"
+                r"|(?:今天|今日)[\s\S]{0,40}?已领取(?!\s*(?:完|\d+\s*(?:天|次|个)))",
                 weak_text,
             ):
                 return True

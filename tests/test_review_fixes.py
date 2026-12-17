@@ -2011,6 +2011,26 @@ class DailyCheckinRegressionTests(unittest.TestCase):
             self.assertEqual(sso.CF_WAIT_S, orig_cf)
             self.assertEqual(cdp.CONNECT_RETRIES, orig_retries)
 
+    def test_daily_reward_pool_exhausted_never_triggers_today_weak_false_positive(self):
+        from checkin_runner import confirm
+
+        exhausted_samples = [
+            "今日签到奖励已领取完，请第二天早上 8 点再来",
+            "每日签到\n今日签到奖励已领取完，请第二天早上 8 点再来\n奖励已领完\n$500\n今日已发放（已领完）\n共 $500",
+            "Today's check-in rewards have all been claimed. Please come back tomorrow at 08:00",
+        ]
+        for txt in exhausted_samples:
+            self.assertFalse(confirm.is_valid_checkin_confirm(txt), txt)
+            self.assertEqual(confirm.confirm_signal(txt), "", txt)
+            blk = confirm.classify_page_block(txt, "https://gy.linuxdo.si/profile")
+            self.assertIsNotNone(blk, txt)
+            self.assertEqual(blk[0], "daily_quota_exhausted", txt)
+
+        # Genuine personal check-in remains valid even if daily pool caption also appears later
+        genuine_done = "每日签到\n已签到\n今天 +$2.85\n今日签到奖励已领取完，请第二天早上 8 点再来"
+        self.assertTrue(confirm.is_valid_checkin_confirm(genuine_done))
+        self.assertIsNone(confirm.classify_page_block(genuine_done, "https://gy.linuxdo.si/profile"))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
