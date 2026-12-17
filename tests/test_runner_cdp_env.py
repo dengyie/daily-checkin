@@ -462,7 +462,7 @@ class TestWakeSuspendedCdpTabs(_CleanEnvMixin, unittest.TestCase):
                 return _Resp(b"Target activated")
             raise AssertionError(f"unexpected URL: {url}")
 
-        def fake_probe(ws_url, timeout=0.45):
+        def fake_probe(ws_url, timeout=1.0):
             if ws_url == "ws://frz1" and json_round[0] == 1:
                 return "frozen"
             return "hidden"
@@ -478,8 +478,8 @@ class TestWakeSuspendedCdpTabs(_CleanEnvMixin, unittest.TestCase):
             [
                 "http://127.0.0.1:9222/json",
                 "http://127.0.0.1:9222/json/activate/FRZ1",
-                "http://127.0.0.1:9222/json/activate/MAIN",
                 "http://127.0.0.1:9222/json",
+                "http://127.0.0.1:9222/json/activate/MAIN",
             ],
         )
         self.assertGreaterEqual(m_sleep.call_count, 2)

@@ -917,24 +917,27 @@ def _activate_cdp_tab(base_url: str, tid: str) -> bool:
 def wake_suspended_cdp_tabs(
     cdp_http: str,
     *,
-    max_rounds: int = 6,
-    max_wait_s: float = 18.0,
+    max_rounds: int = 10,
+    max_wait_s: float = 30.0,
 ) -> int:
     """Wake up tabs suspended/frozen by Chrome Memory Saver.
 
     Precision defense:
     1. Probes each page tab via lightweight CDP websocket Runtime.evaluate.
-    2. Identifies the user's currently active/visible tab ('visible') to preserve focus.
+    2. Captures the user's original active/visible tab once before touching focus.
     3. Identifies ONLY tabs that are genuinely frozen/timed out ('frozen').
     4. Activates frozen tabs with a brief dwell so discarded renderers actually
-       begin resuming instead of being immediately re-throttled, then restores focus.
-    5. Repeats boundedly until all page tabs respond or the budget expires; when 0
-       tabs are frozen on the first probe, zero activations and zero sleeps occur.
+       begin resuming, repeats boundedly until all page tabs respond or the
+       budget expires, and restores original focus once at the end (keeping
+       focus off thawing tabs inside intermediate rounds avoids re-throttling).
+    5. When 0 tabs are frozen on the first probe, 0 activations and 0 sleeps occur.
     """
     base_url = cdp_http.rstrip("/")
     deadline = time.monotonic() + max(0.0, float(max_wait_s))
     total_woken = 0
     rounds = max(1, int(max_rounds))
+    restore_tab_id: str | None = None
+    woke_any = False
 
     try:
         for round_idx in range(rounds):
@@ -944,7 +947,7 @@ def wake_suspended_cdp_tabs(
                 tabs = json.loads(resp.read().decode("utf-8", "replace"))
             page_tabs = [t for t in tabs if t.get("type") == "page" and "id" in t]
             if not page_tabs:
-                return total_woken
+                break
 
             visible_id: str | None = None
             first_hidden_page_id: str | None = None
@@ -955,7 +958,7 @@ def wake_suspended_cdp_tabs(
             for tab in page_tabs:
                 tid = tab["id"]
                 ws_url = tab.get("webSocketDebuggerUrl")
-                state = probe_tab_visibility_and_liveness(ws_url, timeout=0.45)
+                state = probe_tab_visibility_and_liveness(ws_url, timeout=1.0)
                 if state == "visible":
                     if visible_id is None:
                         visible_id = tid
@@ -970,39 +973,41 @@ def wake_suspended_cdp_tabs(
                 elif state == "frozen":
                     frozen_tab_ids.append(tid)
 
-            active_tab_id = _pick_restore_tab_id(
-                page_tabs, visible_id, first_hidden_page_id, first_hidden_any_id
-            )
+            if restore_tab_id is None:
+                restore_tab_id = _pick_restore_tab_id(
+                    page_tabs, visible_id, first_hidden_page_id, first_hidden_any_id
+                )
 
             # If probe failed across all tabs (e.g. strict firewall), fall back once
             fallback_unprobed = responsive_count == 0 and not frozen_tab_ids
             if fallback_unprobed:
-                frozen_tab_ids = [t["id"] for t in page_tabs if t["id"] != active_tab_id]
+                frozen_tab_ids = [t["id"] for t in page_tabs if t["id"] != restore_tab_id]
 
             if not frozen_tab_ids:
-                return total_woken
+                break
 
-            round_woken = 0
             for tid in frozen_tab_ids:
                 if _activate_cdp_tab(base_url, tid):
-                    round_woken += 1
+                    total_woken += 1
+                    woke_any = True
                     if not fallback_unprobed:
                         # Discarded/frozen Windows renderers cancel thaw if focus moves away in <50ms.
-                        time.sleep(0.25)
+                        time.sleep(0.35)
 
-            if active_tab_id:
-                _activate_cdp_tab(base_url, active_tab_id)
-
-            total_woken += round_woken
             if fallback_unprobed or round_idx + 1 >= rounds:
                 break
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 break
-            time.sleep(min(0.9, remaining))
+            time.sleep(min(1.0, remaining))
+
+        if woke_any and restore_tab_id:
+            _activate_cdp_tab(base_url, restore_tab_id)
 
         return total_woken
     except Exception:
+        if woke_any and restore_tab_id:
+            _activate_cdp_tab(base_url, restore_tab_id)
         return total_woken
 
 
