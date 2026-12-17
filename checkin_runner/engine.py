@@ -131,6 +131,7 @@ from checkin_runner.cdp import (
     silent_open_tab,
 )
 from checkin_runner.confirm import (
+    _enabled_sign_cta_visible,
     already_done,
     arm_checkin_response_watcher,
     captcha_blocking,
@@ -312,6 +313,25 @@ async def _run_site_with_timeout(coro, timeout: float, page) -> CheckinResult:
                 pass
         raise
 
+async def _weak_preexisting_without_progress(
+    page,
+    sig: str,
+    *,
+    pre_click_sig: str,
+    watcher,
+    adapter: SiteAdapter,
+) -> bool:
+    """Reject weak 'today+weak' confirm when it already existed pre-click,
+    no server check-in POST succeeded, and an enabled sign CTA remains visible."""
+    if sig != "today+weak" or pre_click_sig != "today+weak":
+        return False
+    if checkin_response_verdict(watcher):
+        return False
+    return bool(
+        await _enabled_sign_cta_visible(page, sign_selectors=adapter.sign_selectors)
+    )
+
+
 async def _click_cta_and_confirm(
     page, btn, used, adapter: SiteAdapter, action: ActionEvidence,
     attempt: int = 0,
@@ -361,6 +381,11 @@ async def _click_cta_and_confirm(
                 adapter=kind,
                 stage="protection",
             )
+    try:
+        pre_click_text = await page_text(page, 2000)
+    except Exception:
+        pre_click_text = ""
+    pre_click_sig = confirm_signal(pre_click_text)
     watcher = await arm_checkin_response_watcher(page)
     if adapter.use_native_click:
         # wxiai uses a Semi/React delegated handler. Under CDP,
@@ -423,7 +448,9 @@ async def _click_cta_and_confirm(
         text2 = await page_text(page, 900)
         if is_valid_checkin_confirm(text2):
             sig = confirm_signal(text2)
-            if not sig:
+            if not sig or await _weak_preexisting_without_progress(
+                page, sig, pre_click_sig=pre_click_sig, watcher=watcher, adapter=adapter
+            ):
                 await asyncio.sleep(0.8)
                 continue
             print(f"  confirm: {sig}", flush=True)
@@ -448,7 +475,9 @@ async def _click_cta_and_confirm(
             trusted_already=adapter.trusted_already_selectors,
             sign_selectors=adapter.sign_selectors,
         )
-        if already_sig:
+        if already_sig and not await _weak_preexisting_without_progress(
+            page, already_sig, pre_click_sig=pre_click_sig, watcher=watcher, adapter=adapter
+        ):
             print(f"  confirm(already): {already_sig}", flush=True)
             await cf_solver.settle_if_pending(page, ok=True)
             disarm_checkin_response_watcher(page, watcher)
@@ -487,22 +516,27 @@ async def _click_cta_and_confirm(
                 text_r = await page_text(page, 2000)
                 if is_valid_checkin_confirm(text_r):
                     sig = confirm_signal(text_r)
-                    print(f"  confirm(after reload): {sig}", flush=True)
-                    summary_line = confirm_signal_line(text_r, sig)
-                    await cf_solver.settle_if_pending(page, ok=True)
-                    return ok_result(
-                        "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
-                        confirmation=dom_confirmation(reward_context_summary(text_r, summary_line)),
-                        pre_state="PENDING", post_state="DONE",
-                        transition="PENDING_TO_DONE", attribution="runner",
-                    )
+                    if sig and not await _weak_preexisting_without_progress(
+                        page, sig, pre_click_sig=pre_click_sig, watcher=watcher, adapter=adapter
+                    ):
+                        print(f"  confirm(after reload): {sig}", flush=True)
+                        summary_line = confirm_signal_line(text_r, sig)
+                        await cf_solver.settle_if_pending(page, ok=True)
+                        return ok_result(
+                            "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
+                            confirmation=dom_confirmation(reward_context_summary(text_r, summary_line)),
+                            pre_state="PENDING", post_state="DONE",
+                            transition="PENDING_TO_DONE", attribution="runner",
+                        )
                 already_r = await already_done(
                     page,
                     adapter.already_selectors,
                     trusted_already=adapter.trusted_already_selectors,
                     sign_selectors=adapter.sign_selectors,
                 )
-                if already_r:
+                if already_r and not await _weak_preexisting_without_progress(
+                    page, already_r, pre_click_sig=pre_click_sig, watcher=watcher, adapter=adapter
+                ):
                     print(f"  confirm(already after reload): {already_r}", flush=True)
                     return await _postclick_enriched_done_result(
                         page, already_r, kind=kind, action=action

@@ -720,41 +720,33 @@ async def is_auth_page(page, text: str = "") -> bool:
     return is_auth_page_url(url) or looks_logged_out(text)
 
 
-def is_valid_checkin_confirm(text: str) -> bool:
-    """True only with explicit check-in feedback (not calendar history alone).
+_CHECKIN_NEGATION_RE = re.compile(
+    r"(?:尚未|没有|还未|请先|未能|未)(?:今日|今天)?(?:已签到|已签|已领取|签到成功)"
+    r"|(?:未签到|未领取)"
+    r"|(?:not|haven'?t|hasn'?t|didn'?t)\s+checked\s+in",
+    re.I,
+)
+_CHECKIN_EXHAUSTED_RE = re.compile(
+    r"今日(?:的)?(?:签到|活动)?(?:奖励|额度|名额)?已领(?:取|发)?(?:完|满|上限)[^\n]*"
+    r"|今日已签(?:到)?(?:完|满|上限)[^\n]*"
+    r"|今日已发放（?已领完）?"
+    r"|已领(?:取)?(?:完|满|上限)"
+    r"|已签满"
+    r"|Today's\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed[^\n]*",
+    re.I,
+)
+_BARE_LEGEND_ONLY_RE = re.compile(
+    r"(?:[●•▪■□✓]\s*)?(?:(?:已签到|已领取)\s+(?:[●•▪■□]\s*)?今(?:天|日)|今(?:天|日)\s+(?:[●•▪■□✓]\s*)?(?:已签到|已领取))"
+)
 
-    Redline: bare 「签到」 CTA text is NOT success. 「今天 +¥」 alone is NOT
-    success either — must pair with done-state (已签到/已领取/…), never with
-    the mere word 「签到」 (every New-API page has 每日签到/立即签到).
-    """
-    t = text or ""
-    if not t:
-        return False
-    for pat in STRONG_SUCCESS_PATTERNS:
-        if re.search(pat, t, re.I):
-            return True
-    # 7x-style after check-in: 「已签到」+「今天 +¥20」(may be multi-line)
-    # MUST require 已签到/已领取/今日已签… — never bare 「签到」 or short 「已签」
-    # (「已签」 matches 已签名 etc.; false positive on non-checkin copy).
-    money_today = re.search(r"今天\s*\+\s*[¥￥$]?\s*[\d.]+", t)
-    money_jr = re.search(r"今日\s*\+\s*[¥￥$]?\s*[\d.]+", t)
-    done_for_money = bool(
-        re.search(r"已签到|已领取|今日已签|今天已签", t)
-    )
-    if money_today and done_for_money:
-        return True
-    if money_jr and done_for_money:
-        return True
-    # weak token + today context (allow newlines between)
-    # 日历图例防假阳性: 未签页也常驻「今日 / 11 月签到日历 / ● 已签到」这类
-    # 图例(innerText 逐块换行),会让下面的 today+已签到 弱启发式在首屏就命中
-    # (ajimage 2026-11-12 实证: 未领取却 ALREADY 4.2s,真实按钮没点)。
-    # 把 签到日历 之后 40 字内的图例词中性化(跨行);真正的已签标题
-    # 「今日已签到」不带 签到日历,仍然正常命中。
+
+def _neutralize_weak_checkin_noise(text: str) -> str:
+    """Scrub calendar legends, cumulative day counters, negations, and exhausted-pool
+    copy before checking weak/card check-in heuristics."""
     weak_text = re.sub(
         r"签到日历[\s\S]{0,40}?(?:已签到|已领取)",
         lambda m: re.sub(r"已签到|已领取", "日历状态", m.group(0)),
-        t,
+        text or "",
     )
     # Calendar legend without explicit「签到日历」title: standalone legend lines
     # "已签到" / "未签到" adjacent to bare "今天"/"今日" (no reward like "+$..." on
@@ -773,21 +765,43 @@ def is_valid_checkin_confirm(text: str) -> bool:
         "今天\n日历状态",
         weak_text,
     )
-    weak_text = re.sub(
-        r"(?:尚未|没有|还未|请先|未能|未)(?:今日|今天)?(?:已签到|已签|已领取|签到成功)",
-        "未签状态",
-        weak_text,
+    weak_text = _CHECKIN_NEGATION_RE.sub("未签状态", weak_text)
+    weak_text = _CHECKIN_EXHAUSTED_RE.sub("奖池已领完", weak_text)
+    weak_text = re.sub(r"(?:累计|本月|连续|总共|共)?已签到\s*\d+\s*(?:天|次)", "签到统计", weak_text)
+    return weak_text
+
+
+def is_valid_checkin_confirm(text: str) -> bool:
+    """True only with explicit check-in feedback (not calendar history alone).
+
+    Redline: bare 「签到」 CTA text is NOT success. 「今天 +¥」 alone is NOT
+    success either — must pair with done-state (已签到/已领取/…), never with
+    the mere word 「签到」 (every New-API page has 每日签到/立即签到).
+    """
+    t = text or ""
+    if not t:
+        return False
+    for pat in STRONG_SUCCESS_PATTERNS:
+        if re.search(pat, t, re.I):
+            return True
+    # Neutralize legends, negations, exhausted-pool notices, and cumulative day
+    # counters BEFORE ANY weak/card heuristic runs (including money_today / money_jr).
+    weak_text = _neutralize_weak_checkin_noise(t)
+    # 7x-style after check-in: 「已签到」+「今天 +¥20」(may be multi-line)
+    # MUST require 已签到/已领取/今日已签… — never bare 「签到」 or short 「已签」
+    # (「已签」 matches 已签名 etc.; false positive on non-checkin copy).
+    money_today = re.search(r"今天\s*\+\s*[¥￥$]?\s*[\d.]+", weak_text)
+    money_jr = re.search(r"今日\s*\+\s*[¥￥$]?\s*[\d.]+", weak_text)
+    done_for_money = bool(
+        re.search(
+            r"已签到(?!\s*\d+\s*(?:天|次))(?!日期)"
+            r"|已领取(?!\s*(?:完|上限|满|空|\d+\s*(?:天|次|个)))"
+            r"|今日已签|今天已签",
+            weak_text,
+        )
     )
-    weak_text = re.sub(
-        r"今日(?:的)?(?:签到|活动)?(?:奖励|额度|名额)?已领(?:取)?(?:完|满|上限)[^\n]*"
-        r"|今日已签(?:到)?(?:完|满|上限)[^\n]*"
-        r"|今日已发放（?已领完）?"
-        r"|已领取完"
-        r"|Today's\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed[^\n]*",
-        "奖池已领完",
-        weak_text,
-        flags=re.I,
-    )
+    if (money_today or money_jr) and done_for_money:
+        return True
     if any(k in weak_text for k in WEAK_NEED_TODAY):
         if re.search(r"今日|今天|today", weak_text, re.I):
             if re.search(
@@ -1641,14 +1655,20 @@ def done_button_signal(lab: str, disabled: bool = False) -> str:
     Strict done-state from a single button label.
     - 今日已签到: OK
     - bare 已签到/已领取: only if disabled
-    - multi-line card with 已签到 + 今天/今日: OK
+    - multi-line card with 已签到 + 今天/今日: OK (unless bare calendar legend / negation / stats)
     Empty string = not a done signal (do NOT mark).
     """
-    t = (lab or "").strip()
+    raw = (lab or "").strip()
+    if not raw:
+        return ""
+    if re.search(r"还未|尚未|未签到|未领取|haven'?t\s+checked\s+in|not\s+checked\s+in", raw, re.I):
+        return ""
+    t = _neutralize_weak_checkin_noise(raw).strip()
     if not t:
         return ""
     # collapse whitespace for exact-ish matches
     compact = re.sub(r"\s+", "", t)
+    norm = re.sub(r"\s+", " ", t).strip()
     if compact in ("今日已签到", "今天已签到", "今日已领取", "今天已领取"):
         return f"btn:{compact}"
     if t in ("今日已签到", "今天已签到", "今日已领取") or compact in (
@@ -1663,6 +1683,8 @@ def done_button_signal(lab: str, disabled: bool = False) -> str:
     compact_lower = compact.lower()
     if compact_lower in ("checkedin", "alreadycheckedin") or t_lower in ("checked in", "already checked in"):
         return f"btn:disabled:{compact or t}" if disabled else ""
+    if not disabled and _BARE_LEGEND_ONLY_RE.fullmatch(norm):
+        return ""
     # card: 每日签到\n已签到\n今天 +¥20
     if "已签到" in t and ("今天" in t or "今日" in t):
         return "btn:card:today"
@@ -1791,17 +1813,31 @@ async def already_done(
 ) -> str:
     """
     Return non-empty confirm/detail signal if already checked in, else "".
-    STRICT: bare enabled 「已签到」 is NOT enough.
+    STRICT: bare enabled 「已签到」 is NOT enough; weak/card confirms and
+    substring selectors never beat a visible, enabled sign CTA.
     """
+    cta_enabled_cache: bool | None = None
+
+    async def _has_enabled_cta() -> bool:
+        nonlocal cta_enabled_cache
+        if cta_enabled_cache is None:
+            cta_enabled_cache = await _enabled_sign_cta_visible(
+                page, sign_selectors=sign_selectors
+            )
+        return cta_enabled_cache
+
     sig = await scan_done_dom_signal(page)
     if sig:
-        return sig
+        if not sig.startswith("btn:card:") or not await _has_enabled_cta():
+            return sig
 
     text = await page_text(page, 2000)
     if "开始转动" in text:
         return ""
     if is_valid_checkin_confirm(text):
-        return confirm_signal(text) or "text-confirm"
+        text_sig = confirm_signal(text) or "text-confirm"
+        if text_sig != "today+weak" or not await _has_enabled_cta():
+            return text_sig
 
     for sel in already_selectors:
         s = (sel or "").replace(" ", "")
@@ -1824,27 +1860,31 @@ async def already_done(
                 disabled = bool(await loc.is_disabled())
             except Exception:
                 disabled = False
+            if lab and (_CHECKIN_EXHAUSTED_RE.search(lab) or _CHECKIN_NEGATION_RE.search(lab)):
+                continue
             if lab:
                 node_sig = done_button_signal(lab, disabled)
                 if node_sig:
-                    return node_sig
+                    if not node_sig.startswith("btn:card:") or not await _has_enabled_cta():
+                        return node_sig
             if trusted_already:
                 # Curated adapter phrase matched a visible element — that is
                 # the site's own done-state indicator (今日签到获得鸡腿N个).
-                # Body confirm first; when the body carries NO business confirm
-                # at all, a bare substring match must not beat an enabled sign
-                # CTA (the page is declaring itself unchecked — zerocat 2026-10-27).
+                # Strong body confirm first; weak today+weak or bare substring
+                # match must NEVER beat an enabled sign CTA (zerocat / qingniao).
                 body = await page_text(page, 2000)
                 body_sig = confirm_signal(body)
-                if body_sig:
+                if body_sig and (body_sig != "today+weak" or not await _has_enabled_cta()):
                     return body_sig
-                if await _enabled_sign_cta_visible(page, sign_selectors=sign_selectors):
+                if await _has_enabled_cta():
                     continue
                 return f"sel:{sel}"
             # text selectors still need body confirm for weak labels
             untrusted_body = await page_text(page, 2000)
             if is_valid_checkin_confirm(untrusted_body):
-                return confirm_signal(untrusted_body) or "sel-confirm"
+                untrusted_sig = confirm_signal(untrusted_body) or "sel-confirm"
+                if untrusted_sig != "today+weak" or not await _has_enabled_cta():
+                    return untrusted_sig
         except Exception:
             continue
     return ""
@@ -1854,6 +1894,9 @@ def _extract_reward_from_text(text: str) -> str:
     """Extract check-in reward/gain text (e.g. '+BTC 0.84', '+$0.50', '罐头+49.71', '+1 积分')."""
     if not text:
         return ""
+    # Strip timezone offsets (UTC+8, GMT+8, UTC+08:00) so Beijing timezone copy never
+    # parses as a phantom "+8" reward (fluxion system.db empirical fix).
+    text = re.sub(r"(?:UTC|GMT)\s*[+-]\s*\d+(?::\d{2})?", " ", text, flags=re.I)
     # 特别处理 ilovecat 双项 (摸猫+占卜) 罐头累加
     cans = re.findall(r"罐头\+([\d.]+)", text)
     if cans:

@@ -2161,6 +2161,159 @@ class DailyCheckinRegressionTests(unittest.TestCase):
             mock_click.assert_awaited_once()
             self.assertEqual(res.status, "OK")
 
+    def test_done_button_signal_rejects_negation_exhausted_stats_and_legend(self):
+        from checkin_runner.confirm import done_button_signal
+
+        for false_pos in (
+            "今天还未签到\n已签到 4 天",
+            "今天未签到 · 累计已签到 10 天",
+            "haven't checked in today",
+            "Not checked in today",
+            "今日签到奖励已领取完",
+            "已签到\n今天",
+            "已签到 今天",
+        ):
+            self.assertEqual(done_button_signal(false_pos, disabled=False), "", false_pos)
+
+        # Genuine done signals remain intact
+        self.assertEqual(done_button_signal("每日签到\n已签到\n今天 +¥20", disabled=False), "btn:card:today")
+        self.assertEqual(done_button_signal("已签到 今天 +Epoch 12.71", disabled=False), "btn:card:today")
+        self.assertEqual(done_button_signal("已签到", disabled=True), "btn:disabled:已签到")
+        self.assertEqual(done_button_signal("Checked in today", disabled=False), "btn:card:checkedin")
+
+    def test_is_valid_checkin_confirm_money_today_respects_legend_and_exhausted(self):
+        from checkin_runner.confirm import is_valid_checkin_confirm
+
+        for bad in (
+            "每日签到\n今日 +10 积分\n签到日历\n● 已签到",
+            "每日签到\n今天 +5\n已签到\n今天\n累计签到 3 天",
+            "每日签到\n今日 +10 积分\n尚未已签到，请点击",
+            "每日签到\n今日 +50\n今日签到奖励已领取完",
+            "每日签到\n今日 +10\n已签到 4 天",
+        ):
+            self.assertFalse(is_valid_checkin_confirm(bad), bad)
+
+        for good in (
+            "今天 +¥20 已签到",
+            "每日签到\n已签到\n\n今天 +¥20",
+            "今日 +$5 今日已签",
+        ):
+            self.assertTrue(is_valid_checkin_confirm(good), good)
+
+    def test_already_done_suppresses_weak_text_and_exhausted_when_cta_enabled(self):
+        from checkin_runner import confirm
+        from tests._support import make_fake_selector_page
+
+        # Enabled CTA present alongside unhandled weak text ("今日特惠" + "已签到") or
+        # an enabled card/pill containing "今日 累计已签到": MUST NOT return ALREADY.
+        page_with_cta = make_fake_selector_page(
+            "每日签到\n立即签到\n已签到\n今日特惠",
+            {
+                'button:has-text("立即签到")': dict(count=1, visible=True, disabled=False, label="立即签到"),
+                "text=已签到": dict(count=1, visible=True, disabled=False, label="已签到"),
+            },
+        )
+        self.assertEqual(
+            asyncio.run(confirm.already_done(
+                page_with_cta, ["text=已签到"], trusted_already=True,
+                sign_selectors=['button:has-text("立即签到")'],
+            )),
+            "",
+        )
+
+        # Even with NO CTA found, exhausted/negated matched label in trusted_already must be rejected
+        exhausted_page = make_fake_selector_page(
+            "今日已领完，明日再来",
+            {"text=今日已领": dict(count=1, visible=True, disabled=False, label="今日已领完，明日再来")},
+        )
+        self.assertEqual(
+            asyncio.run(confirm.already_done(
+                exhausted_page, ["text=今日已领"], trusted_already=True,
+                sign_selectors=['button:has-text("立即领取")'],
+            )),
+            "",
+        )
+
+    def test_postclick_delta_guard_rejects_preexisting_weak_confirm_when_cta_stays_enabled(self):
+        from checkin_runner import engine
+        from checkin_runner.catalog import resolve_site
+        from checkin_core.models import ActionEvidence
+
+        adapter = resolve_site("qingniaocoding", "https://qingniaocoding.space/wallet")
+        fake_page = mock.AsyncMock()
+        fake_page.url = adapter.url
+        fake_btn = FakeLocator()
+        static_weak = "每日签到\n立即签到\n已签到\n今日特惠"
+        action = ActionEvidence(kind="dom_click", target='button:has-text("立即签到")')
+
+        with mock.patch.object(engine, "wait_turnstile_token", new_callable=mock.AsyncMock, return_value=True), \
+             mock.patch.object(engine.cf_solver, "note_cta_click", new_callable=mock.AsyncMock), \
+             mock.patch.object(engine, "dismiss_obstructing_dialogs", new_callable=mock.AsyncMock), \
+             mock.patch.object(engine, "maybe_select_fengwind_validity", new_callable=mock.AsyncMock), \
+             mock.patch.object(engine, "wait_cta_ready_if_disabled", new_callable=mock.AsyncMock, return_value=""), \
+             mock.patch.object(engine, "arm_checkin_response_watcher", new_callable=mock.AsyncMock, return_value=object()), \
+             mock.patch.object(engine, "disarm_checkin_response_watcher"), \
+             mock.patch.object(engine, "checkin_response_verdict", return_value=None), \
+             mock.patch.object(engine, "handle_post_click_dialogs_if_needed", new_callable=mock.AsyncMock), \
+             mock.patch.object(engine, "_postclick_blocked", new_callable=mock.AsyncMock, return_value=False), \
+             mock.patch.object(engine, "captcha_blocking", new_callable=mock.AsyncMock, return_value=False), \
+             mock.patch.object(engine, "classify_page_block", return_value=None), \
+             mock.patch.object(engine, "_enabled_sign_cta_visible", new_callable=mock.AsyncMock, return_value=True), \
+             mock.patch.object(engine, "already_done", new_callable=mock.AsyncMock, return_value=""), \
+             mock.patch.object(engine, "wait_text_ready", new_callable=mock.AsyncMock), \
+             mock.patch.object(engine, "wait_for_any_visible", new_callable=mock.AsyncMock, return_value=(None, None)), \
+             mock.patch.object(engine, "page_text", new_callable=mock.AsyncMock, return_value=static_weak), \
+             mock.patch.object(engine, "page_url", new_callable=mock.AsyncMock, return_value=adapter.url), \
+             mock.patch.object(engine.asyncio, "sleep", new_callable=mock.AsyncMock):
+            res = asyncio.run(engine._click_cta_and_confirm(
+                fake_page, fake_btn, 'button:has-text("立即签到")', adapter, action, attempt=1,
+            ))
+            self.assertNotEqual(res.status, "OK")
+            self.assertFalse(res.ok)
+
+    def test_extract_reward_from_text_ignores_timezone_utc_gmt(self):
+        from checkin_runner.confirm import _extract_reward_from_text
+
+        self.assertEqual(
+            _extract_reward_from_text("今日已签到\n5. 时区固定为北京时间（UTC+8）。"),
+            "",
+        )
+        self.assertEqual(
+            _extract_reward_from_text("今日已签到\nGMT+8 00:00 重置\n签到成功 +¥0.50"),
+            "+¥0.50",
+        )
+
+    def test_adapters_uniform_done_guards(self):
+        from checkin_runner.adapters import direct_api, oauth_newapi, slider_captcha, spin_and_web
+        from checkin_runner.catalog import resolve_site
+
+        # direct_api.try_signin_api must not treat '今日已签满' / '签名已过期' / '未签到' as ALREADY
+        class ApiPage:
+            def __init__(self, body_txt):
+                self.body_txt = body_txt
+            async def evaluate(self, js, cfg=None):
+                return {"status": 400, "text": self.body_txt, "success": False}
+
+        adp = resolve_site("anyrouter", "https://anyrouter.top")
+        adp = type(adp)(**{**adp.__dict__, "signin_api": "/api/user/sign_in", "signin_api_uid_header": False})
+        for msg in ("今日已签满，请明日再来", "请求签名已过期", "用户尚未签到"):
+            self.assertEqual(asyncio.run(direct_api.try_signin_api(ApiPage(msg), adp)), "NO_GRANT", msg)
+        self.assertEqual(asyncio.run(direct_api.try_signin_api(ApiPage("今日已签到"), adp)), "ALREADY")
+
+        # oauth_newapi mzlone/ark717/abnt helper must reject bare '已签到' alongside live CTA or stats/exhausted copy
+        self.assertFalse(oauth_newapi._has_done_indicator_with_cta_guard("每日签到\n立即签到\n● 已签到", ("今日已签到", "今日已签", "已经签到", "已签到")))
+        self.assertFalse(oauth_newapi._has_done_indicator_with_cta_guard("签到+1\n已签到 4 天", ("今日已签到", "已签到", "签到成功"), cta_tokens=("立即签到", "签到+")))
+        self.assertTrue(oauth_newapi._has_done_indicator_with_cta_guard("用户已签到", ("今日已签到", "今日已签", "已经签到", "已签到")))
+
+        # slider_captcha.mulink helper must reject 今日已领完 / 今日已领取上限
+        self.assertFalse(slider_captcha._mulink_done_text_matched("额度池\n今日已领完\n明天再来"))
+        self.assertTrue(slider_captcha._mulink_done_text_matched("额度池\n今日已领取 1 次"))
+
+        # spin_and_web.sub2api helper must reject exhausted badges/buttons
+        self.assertFalse(spin_and_web._sub2api_done_state("今日已领取完", "签到领取", disabled=True))
+        self.assertTrue(spin_and_web._sub2api_done_state("今日已签到", "已领取", disabled=True))
+
+
 
 
 

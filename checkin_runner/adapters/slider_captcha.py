@@ -31,6 +31,10 @@ from checkin_runner.accounts import (
     get_account_credential,
 )
 from checkin_runner.confirm import (
+    _CHECKIN_EXHAUSTED_RE,
+    _CHECKIN_NEGATION_RE,
+    _enabled_sign_cta_visible,
+    _neutralize_weak_checkin_noise,
     already_done,
     confirm_signal,
     dom_confirmation,
@@ -787,7 +791,12 @@ async def _91token_open_slider(page) -> str:
         if clicked:
             break
         txt = await page_text(page, 500) or ""
-        if "已签到" in txt or "已领取" in txt:
+        cleaned_txt = _neutralize_weak_checkin_noise(txt)
+        if (
+            ("已签到" in cleaned_txt or "已领取" in cleaned_txt)
+            and "立即签到" not in cleaned_txt
+            and not _CHECKIN_EXHAUSTED_RE.search(txt)
+        ):
             return "already"
         await page.wait_for_timeout(400)
     if not clicked:
@@ -1058,6 +1067,18 @@ async def howtofix_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     return fail_result("no_grant", detail=f"howtofix: {res.get('message') or res}", adapter=kind, stage="confirm")
 
 
+def _mulink_done_text_matched(wtext: str, *, include_today_plus: bool = False) -> bool:
+    """Match mulink done copy while rejecting exhausted-pool / negated / calendar noise."""
+    cleaned = _neutralize_weak_checkin_noise(wtext)
+    if (
+        "今日已领取" in cleaned or "今日已领" in cleaned
+        or "今日已打卡" in cleaned or "今天已打卡" in cleaned
+        or "今日已签到" in cleaned or "今天已签到" in cleaned
+    ):
+        return True
+    return bool(include_today_plus and "今天 +" in cleaned)
+
+
 async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """mulink (demo.dev2.mulink.top) 签到。
 
@@ -1141,11 +1162,7 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     # 点击成功后额度池副标题与 CTA 位均变「今日已签到」×3, 日历当日翻 ✓)。
     # 注意未签页脚注只有「本月已领」,不含「今日已领」。
     wtext = await wf.evaluate("document.body ? document.body.innerText : ''")
-    if (
-        "今日已领取" in wtext or "今日已领" in wtext
-        or "今日已打卡" in wtext or "今天已打卡" in wtext
-        or "今日已签到" in wtext or "今天已签到" in wtext
-    ):
+    if _mulink_done_text_matched(wtext):
         if "已打卡" in wtext:
             detail = "text=今日已打卡"
         elif "已签到" in wtext:
@@ -1193,11 +1210,7 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     await asyncio.sleep(5)
 
     wtext2 = await wf.evaluate("document.body ? document.body.innerText : ''")
-    if (
-        "今日已领取" in wtext2 or "今日已领" in wtext2 or "今天 +" in wtext2
-        or "今日已打卡" in wtext2 or "今天已打卡" in wtext2
-        or "今日已签到" in wtext2 or "今天已签到" in wtext2
-    ):
+    if _mulink_done_text_matched(wtext2, include_today_plus=True):
         if "已打卡" in wtext2:
             done_detail = "打卡成功"
         elif "已签到" in wtext2:
@@ -1248,6 +1261,54 @@ async def _xmiaom_on_site(page) -> bool:
         return urlparse(await page_url(page) or "").hostname == XMIAOM_HOST
     except Exception:
         return False
+
+
+async def _check_slider_done_or_wait_cta(page, adapter: SiteAdapter, *, site_tag: str):
+    """Shared done-state & CTA locator check for xmiaom / jianzhile slider sites.
+
+    Never lets calendar/exhausted/negated '已签到' beat an enabled '立即签到' CTA.
+    Returns (terminal_result_or_none, cta_btn_or_none).
+    """
+    kind = adapter.kind
+    done_btn = page.locator('button:has-text("已签到"), button[data-disabled]:has-text("签到")').first
+    cta_enabled = await _enabled_sign_cta_visible(
+        page, sign_selectors=['button:has-text("立即签到")']
+    )
+    if await done_btn.count() > 0 and await done_btn.is_visible(timeout=1000):
+        btn_txt = (await done_btn.inner_text()).strip()
+        cleaned_btn = _neutralize_weak_checkin_noise(btn_txt)
+        if (
+            not cta_enabled
+            and not _CHECKIN_EXHAUSTED_RE.search(btn_txt)
+            and not _CHECKIN_NEGATION_RE.search(btn_txt)
+            and "已签到" in cleaned_btn
+        ):
+            print(f"  {site_tag}: already checked in ({btn_txt})", flush=True)
+            return confirmed_done_result("已签到", adapter=kind), None
+
+    already_sig = await already_done(
+        page,
+        adapter.already_selectors,
+        trusted_already=adapter.trusted_already_selectors,
+        sign_selectors=adapter.sign_selectors,
+    )
+    if already_sig:
+        print(f"  {site_tag}: already checked in ({already_sig})", flush=True)
+        return confirmed_done_result(already_sig, adapter=kind), None
+
+    cta_btn = page.locator('button:has-text("立即签到")').first
+    if await cta_btn.count() == 0 or not await cta_btn.is_visible(timeout=3000):
+        text_now = await page_text(page, 500)
+        cleaned_now = _neutralize_weak_checkin_noise(text_now)
+        if is_valid_checkin_confirm(text_now) or (
+            "已签到" in cleaned_now
+            and "立即签到" not in cleaned_now
+            and not _CHECKIN_EXHAUSTED_RE.search(text_now)
+        ):
+            return confirmed_done_result("已签到", adapter=kind), None
+        return fail_result("no_button", detail="button:has-text('立即签到') not found", adapter=kind), None
+
+    return None, cta_btn
 
 
 async def xmiaom_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
@@ -1394,31 +1455,10 @@ async def xmiaom_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         trusted_sign=True,
     )
 
-    # 4. 检查是否今日已签 (幂等性判断)
-    done_btn = page.locator('button:has-text("已签到"), button[data-disabled]:has-text("签到")').first
-    if await done_btn.count() > 0 and await done_btn.is_visible(timeout=1000):
-        btn_txt = (await done_btn.inner_text()).strip()
-        if "已签到" in btn_txt:
-            print(f"  xmiaom: already checked in ({btn_txt})", flush=True)
-            return confirmed_done_result("已签到", adapter=kind)
-
-    already_sig = await already_done(
-        page,
-        adapter.already_selectors,
-        trusted_already=adapter.trusted_already_selectors,
-        sign_selectors=adapter.sign_selectors,
-    )
-    if already_sig:
-        print(f"  xmiaom: already checked in ({already_sig})", flush=True)
-        return confirmed_done_result(already_sig, adapter=kind)
-
-    # 5. 查找立即签到 CTA
-    cta_btn = page.locator('button:has-text("立即签到")').first
-    if await cta_btn.count() == 0 or not await cta_btn.is_visible(timeout=3000):
-        text_now = await page_text(page, 500)
-        if "已签到" in text_now:
-            return confirmed_done_result("已签到", adapter=kind)
-        return fail_result("no_button", detail="button:has-text('立即签到') not found", adapter=kind)
+    # 4-5. 检查是否今日已签 / 查找立即签到 CTA
+    done_res, cta_btn = await _check_slider_done_or_wait_cta(page, adapter, site_tag="xmiaom")
+    if done_res is not None:
+        return done_res
 
     action = ActionEvidence(
         kind="dom_click",
@@ -1752,31 +1792,10 @@ async def jianzhile_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
         except Exception:
             pass
 
-    # 3. 检查是否今日已签 (幂等性判断)
-    done_btn = page.locator('button:has-text("已签到"), button[data-disabled]:has-text("签到")').first
-    if await done_btn.count() > 0 and await done_btn.is_visible(timeout=1000):
-        btn_txt = (await done_btn.inner_text()).strip()
-        if "已签到" in btn_txt:
-            print(f"  jianzhile: already checked in ({btn_txt})", flush=True)
-            return confirmed_done_result("已签到", adapter=kind)
-
-    already_sig = await already_done(
-        page,
-        adapter.already_selectors,
-        trusted_already=adapter.trusted_already_selectors,
-        sign_selectors=adapter.sign_selectors,
-    )
-    if already_sig:
-        print(f"  jianzhile: already checked in ({already_sig})", flush=True)
-        return confirmed_done_result(already_sig, adapter=kind)
-
-    # 4. 查找立即签到 CTA
-    cta_btn = page.locator('button:has-text("立即签到")').first
-    if await cta_btn.count() == 0 or not await cta_btn.is_visible(timeout=3000):
-        text_now = await page_text(page, 500)
-        if "已签到" in text_now:
-            return confirmed_done_result("已签到", adapter=kind)
-        return fail_result("no_button", detail="button:has-text('立即签到') not found", adapter=kind)
+    # 3-4. 检查是否今日已签 / 查找立即签到 CTA
+    done_res, cta_btn = await _check_slider_done_or_wait_cta(page, adapter, site_tag="jianzhile")
+    if done_res is not None:
+        return done_res
 
     action = ActionEvidence(
         kind="dom_click",

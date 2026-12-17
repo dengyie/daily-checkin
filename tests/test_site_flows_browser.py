@@ -70,11 +70,14 @@ class TestMulinkClaimSelector(unittest.TestCase):
         self.assertIn('button:text-is("打卡")', src)
         # 精确文本命中白名单扩到「签到」「打卡」
         self.assertIn('"签到领取", "签到", "打卡"', src)
-        # 已领态预判(点击前)与确认门(点击后)都要覆盖打卡措辞
-        self.assertIn('"今日已打卡" in wtext', src)
-        self.assertIn('"今天已打卡" in wtext', src)
-        self.assertIn('"今日已打卡" in wtext2', src)
-        self.assertIn('"今天已打卡" in wtext2', src)
+        # 已领态预判(点击前)与确认门(点击后)都要覆盖打卡措辞（经 _mulink_done_text_matched 统一清洗）
+        self.assertIn("_mulink_done_text_matched(wtext)", src)
+        self.assertIn("_mulink_done_text_matched(wtext2, include_today_plus=True)", src)
+        m = load_mod(force=True)
+        self.assertTrue(m._mulink_done_text_matched("额度池\n今日已打卡"))
+        self.assertTrue(m._mulink_done_text_matched("额度池\n今天已打卡"))
+        self.assertTrue(m._mulink_done_text_matched("额度池\n今天 +1.2", include_today_plus=True))
+        self.assertFalse(m._mulink_done_text_matched("额度池\n今天 +1.2", include_today_plus=False))
 
     def test_mulink_accepts_yiqiandao_done_cues(self):
         """2026-12-12 措辞改版回归:成功态文案变为「今日已签到」。
@@ -85,10 +88,12 @@ class TestMulinkClaimSelector(unittest.TestCase):
         FAIL:no_confirm。预判(wtext)与确认门(wtext2)都必须收录 已签到 措辞。
         """
         src = runner_source()
-        self.assertIn('"今日已签到" in wtext', src)
-        self.assertIn('"今天已签到" in wtext', src)
-        self.assertIn('"今日已签到" in wtext2', src)
-        self.assertIn('"今天已签到" in wtext2', src)
+        self.assertIn("_mulink_done_text_matched(wtext)", src)
+        self.assertIn("_mulink_done_text_matched(wtext2, include_today_plus=True)", src)
+        m = load_mod(force=True)
+        self.assertTrue(m._mulink_done_text_matched("额度池\n今日已签到"))
+        self.assertTrue(m._mulink_done_text_matched("额度池\n今天已签到"))
+        self.assertFalse(m._mulink_done_text_matched("额度池\n今日已领完"))
         # 确认门 detail 分支也要有 已签到 措辞(签到成功)
         self.assertIn('done_detail = "签到成功"', src)
 

@@ -2008,7 +2008,14 @@ async def try_signin_api(page, adapter: SiteAdapter) -> str:
     # body says so (hcnsec returns "今日已签到"); that's a done-state, not a
     # failure. Treat it as ALREADY so the dispatch reports the day as signed.
     if status is not None and status < 500:
-        if not success and re.search(r"今日已签到|已签到|今天已经签到|already.*check|already signed|已签", text, re.I):
+        if not success and re.search(
+            r"(?<!尚未)(?<!没有)(?<!还未)(?<!未)今日已签到(?!\s*(?:完|满|上限))"
+            r"|(?<!尚未)(?<!没有)(?<!还未)(?<!未)今日已签(?!到?\s*(?:完|满|上限))"
+            r"|(?<!尚未)(?<!没有)(?<!还未)(?<!未)已签到(?!\s*(?:完|满|上限|日期))"
+            r"|今天已经签到|already.*check|already signed",
+            text,
+            re.I,
+        ):
             print(f"  signin api {api}: already signed today", flush=True)
             return "ALREADY"
         # genuinely declined — reported distinctly

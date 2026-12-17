@@ -31,6 +31,7 @@ from checkin_runner.models import (
     ok_result,
 )
 from checkin_runner.confirm import (
+    _neutralize_weak_checkin_noise,
     arm_checkin_response_watcher,
     captcha_blocking,
     checkin_response_verdict,
@@ -69,6 +70,29 @@ from checkin_runner.sso import (
 # 小鸡毛 Ark Engine 专用流:签到在 game.ark717.com 首页右上角。
 # 登录走 /auth/login → linux.do OAuth（共享 profile 通常已有 session）。
 _ARK717_CHECKIN_URL = "https://game.ark717.com/"
+
+
+def _has_done_indicator_with_cta_guard(
+    text: str,
+    indicators: tuple[str, ...] | list[str],
+    *,
+    cta_tokens: tuple[str, ...] = ("立即签到",),
+) -> bool:
+    """Match done indicators while rejecting exhausted-pool copy, negations,
+    cumulative stats, and bare '已签到' alongside a live sign CTA token."""
+    cleaned = _neutralize_weak_checkin_noise(text or "")
+    if any(ind in cleaned for ind in indicators if ind != "已签到"):
+        return True
+    if "已签到" not in indicators:
+        return False
+    if any(tok in cleaned for tok in cta_tokens):
+        return False
+    return bool(
+        re.search(
+            r"(?<!尚未)(?<!没有)(?<!还未)(?<!未)已签到(?!\s*\d+\s*(?:天|次))(?!日期)",
+            cleaned,
+        )
+    )
 
 
 async def arkengine_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
@@ -121,7 +145,7 @@ async def arkengine_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
     # --- 已签 / 未签判定 ---
     already_markers = ("今日已签到", "已签到", "签到成功")
     text = await page_text(page, 900)
-    if any(k in text for k in already_markers):
+    if _has_done_indicator_with_cta_guard(text, already_markers, cta_tokens=("立即签到", "签到+")):
         return confirmed_done_result("text-confirm", adapter=kind)
 
     # 找签到按钮: #checkinBtn 文本「签到+1」或「签到+N」
@@ -129,7 +153,9 @@ async def arkengine_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
     btn, used = await wait_for_any_visible(page, sign_selectors, 12.0)
     if btn is None:
         text2 = await page_text(page, 700)
-        if any(k in text2 for k in already_markers) or is_valid_checkin_confirm(text2):
+        if _has_done_indicator_with_cta_guard(
+            text2, already_markers, cta_tokens=("立即签到", "签到+")
+        ) or is_valid_checkin_confirm(text2):
             return confirmed_done_result(confirm_signal(text2) or "text-confirm", adapter=kind)
         return fail_result("no_button", detail=text2[:80], adapter=kind)
 
@@ -139,7 +165,9 @@ async def arkengine_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
 
     for _ in range(10):
         text3 = await page_text(page, 800)
-        if any(k in text3 for k in already_markers) or is_valid_checkin_confirm(text3):
+        if _has_done_indicator_with_cta_guard(
+            text3, already_markers, cta_tokens=("立即签到", "签到+")
+        ) or is_valid_checkin_confirm(text3):
             return await _postclick_enriched_done_result(
                 page,
                 confirm_signal(text3) or "text-confirm",
@@ -152,7 +180,9 @@ async def arkengine_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
         await asyncio.sleep(1.0)
 
     text4 = await page_text(page, 800)
-    if any(k in text4 for k in already_markers) or is_valid_checkin_confirm(text4):
+    if _has_done_indicator_with_cta_guard(
+        text4, already_markers, cta_tokens=("立即签到", "签到+")
+    ) or is_valid_checkin_confirm(text4):
         return await _postclick_enriched_done_result(
             page,
             confirm_signal(text4) or "text-confirm",
@@ -925,7 +955,7 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     al_text = await page_text(page, 2000)
     # 「每日仅可签到一次」是说明文案,未签到页也有,绝不能当已签(同 guxiaomo/llmroutes).
     already_indicators = ['今日已签到', '今日已签', '已经签到', '已签到']
-    if any(ind in al_text for ind in already_indicators):
+    if _has_done_indicator_with_cta_guard(al_text, already_indicators):
         print(f"  mzlone already-checked-in: {al_text[:80]!r}", flush=True)
         return confirmed_done_result(
             "already checked in on /profile",
@@ -945,7 +975,7 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     if not btn:
         # 再次尝试确认是否已在“已签到”或没有签到按钮（如当日无资格或已完成）
         curr_text = await page_text(page, 2000)
-        if any(ind in curr_text for ind in already_indicators):
+        if _has_done_indicator_with_cta_guard(curr_text, already_indicators):
             return confirmed_done_result("already checked in on /profile", adapter=kind)
         return fail_result("no_button", adapter=kind, stage="confirm")
 
@@ -1847,10 +1877,7 @@ ABNT_DONE_INDICATORS = ("今日已签到", "签到成功", "今天已签", "已�
 
 def _abnt_done_text_matched(text: str) -> bool:
     """Match abnt done indicators without letting bare calendar 「已签到」 beat a live 「立即签到」 CTA."""
-    t = text or ""
-    if any(ind in t for ind in ABNT_DONE_INDICATORS if ind != "已签到"):
-        return True
-    return "已签到" in t and "立即签到" not in t
+    return _has_done_indicator_with_cta_guard(text, ABNT_DONE_INDICATORS)
 
 
 async def _abnt_close_stale_tabs(page, browser=None):

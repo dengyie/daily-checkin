@@ -25,6 +25,8 @@ from checkin_runner.accounts import (
     get_account_credential,
 )
 from checkin_runner.confirm import (
+    _CHECKIN_EXHAUSTED_RE,
+    _neutralize_weak_checkin_noise,
     classify_page_block,
     confirm_signal,
     dom_confirmation,
@@ -1243,6 +1245,23 @@ async def pool_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResul
     )
 
 
+def _sub2api_done_state(
+    badge_text: str,
+    btn_text: str,
+    *,
+    disabled: bool = False,
+    include_badge_claimed: bool = False,
+) -> bool:
+    """Detect done state on sub2api badge/button labels while rejecting exhausted pools."""
+    badge_clean = "" if _CHECKIN_EXHAUSTED_RE.search(badge_text or "") else _neutralize_weak_checkin_noise(badge_text or "")
+    btn_clean = "" if _CHECKIN_EXHAUSTED_RE.search(btn_text or "") else _neutralize_weak_checkin_noise(btn_text or "")
+    if "今日已签" in badge_clean or "今日已签到" in btn_clean or "已领取" in btn_clean:
+        return True
+    if include_badge_claimed and "已领取" in badge_clean:
+        return True
+    return bool(disabled and ("已签" in btn_clean or "已领取" in btn_clean or "今日已签" in btn_clean))
+
+
 async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """sub2api (sub2api.0api.me) 专属签到流程.
 
@@ -1330,10 +1349,10 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     except Exception:
         pass
 
-    if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
+    if _sub2api_done_state(badge_text, btn_text):
         return confirmed_done_result(f"sub2api 已签到 (badge={badge_text}, btn={btn_text})", adapter=kind)
     try:
-        if await btn.count() > 0 and not await btn.is_enabled() and ("已签" in btn_text or "已领取" in btn_text):
+        if await btn.count() > 0 and not await btn.is_enabled() and _sub2api_done_state("", btn_text, disabled=True):
             return confirmed_done_result(f"sub2api 已签到 (btn disabled: {btn_text})", adapter=kind)
     except Exception:
         pass
@@ -1357,15 +1376,15 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
                 if await btn.count() == 0 or await btn.is_enabled():
                     break
                 btn_text = (await btn.inner_text(timeout=1000) or "").strip()
-                if "今日已签" in btn_text or "已领取" in btn_text:
+                if _sub2api_done_state("", btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (btn disabled wait: {btn_text})", adapter=kind)
                 badge_text = (await badge.inner_text(timeout=500) or "").strip() if await badge.count() > 0 else ""
-                if "今日已签" in badge_text or "已领取" in badge_text:
+                if _sub2api_done_state(badge_text, "", include_badge_claimed=True):
                     return confirmed_done_result(f"sub2api 已签到 (badge during wait: {badge_text})", adapter=kind)
             if not await btn.is_enabled():
                 btn_text = (await btn.inner_text(timeout=2000) or "").strip()
                 badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
-                if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
+                if _sub2api_done_state(badge_text, btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (btn disabled late-read: {btn_text})", adapter=kind)
                 if "未开放" in badge_text:
                     return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
@@ -1392,7 +1411,7 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
                 await btn.wait_for(state="attached", timeout=10000)
                 btn_text = (await btn.inner_text(timeout=2000) or "").strip()
                 badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
-                if "今日已签" in badge_text or "今日已签到" in btn_text or "已领取" in btn_text:
+                if _sub2api_done_state(badge_text, btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (disabled+reload re-read: {btn_text})", adapter=kind)
                 if not await btn.is_enabled():
                     return fail_result(

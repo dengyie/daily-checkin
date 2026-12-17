@@ -205,7 +205,7 @@ STRONG_SUCCESS_PATTERNS = (
     r"今天的叶子已经摘过啦",
     r"already\s*checked\s*in",
     r"check[- ]?in\s*successful",
-    r"checked\s*in\s*today",
+    r"(?<!not\s)(?<!n't\s)checked\s*in\s*today",
     r"(?<!尚未)(?<!未)今日签到完成",
     r"(?<!未能)(?<!未)签到完成",
 )
