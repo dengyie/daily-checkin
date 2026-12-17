@@ -81,7 +81,7 @@ logger = logging.getLogger("checkin.store")
 
 DEFAULT_SYSTEM_CONFIGS: dict[str, str] = {
     "schedule_cron_time": "08:10",
-    "batch_timeout_s": "2400",
+    "batch_timeout_s": "7200",
     "site_timeout_s": "60",
     "cf_wait_s": "30",
     "captcha_wait_s": "30",
@@ -1577,7 +1577,7 @@ class SystemStore:
     def _env_config_fallbacks() -> dict[str, str]:
         return {
             "schedule_cron_time": "08:10",
-            "batch_timeout_s": os.environ.get("BATCH_TIMEOUT_S", "2400"),
+            "batch_timeout_s": os.environ.get("BATCH_TIMEOUT_S", "7200"),
             "site_timeout_s": os.environ.get("SITE_TIMEOUT_S", "60"),
             "cf_wait_s": os.environ.get("CF_WAIT_S", "30"),
             "captcha_wait_s": os.environ.get("CAPTCHA_WAIT_S", "30"),

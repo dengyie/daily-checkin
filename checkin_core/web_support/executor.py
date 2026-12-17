@@ -131,7 +131,7 @@ class JobExecutor:
                 start_new_session=True,
             )
             try:
-                stdout, stderr = process.communicate(timeout=7200)
+                stdout, stderr = process.communicate(timeout=7500)
             except subprocess.TimeoutExpired:
                 self._terminate_process_tree(process)
                 self.store.update_job(

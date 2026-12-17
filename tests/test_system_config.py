@@ -29,7 +29,7 @@ class TestSystemConfigStore(unittest.TestCase):
     def test_default_configs_loaded(self):
         configs = self.store.get_all_configs()
         self.assertEqual(configs["schedule_cron_time"], "08:10")
-        self.assertEqual(configs["batch_timeout_s"], "2400")
+        self.assertEqual(configs["batch_timeout_s"], "7200")
         self.assertEqual(configs["site_timeout_s"], "60")
         self.assertEqual(configs["tg_notify_policy"], "all")
 

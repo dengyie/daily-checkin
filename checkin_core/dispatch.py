@@ -49,7 +49,7 @@ DEFAULT_NODE = "mac"
 DEFAULT_SWEEP_INTERVAL_S = 30.0
 DEFAULT_DELIVER_TIMEOUT_S = 10.0
 DEFAULT_MAX_DELIVERY_ATTEMPTS = 240  # ~2h at 30s sweeps
-DEFAULT_STALE_RUNNING_S = 7200  # 2h: agent accepted but never reported back
+DEFAULT_STALE_RUNNING_S = 7500  # 2h batch cap + 5m cleanup cushion
 # "Online" badge window. MUST comfortably exceed the agent heartbeat cadence
 # (300s default): with a 90s window a node is only "online" during a 90s slice
 # of every 5-minute cycle, so the panel reads offline almost all the time

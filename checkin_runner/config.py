@@ -137,7 +137,7 @@ CONNECT_RETRY_BACKOFF_S = float(os.environ.get("CONNECT_RETRY_BACKOFF_S", "1.5")
 SITE_TIMEOUT_S = float(os.environ.get("SITE_TIMEOUT_S", "120"))
 
 
-BATCH_TIMEOUT_S = float(os.environ.get("BATCH_TIMEOUT_S", "6600"))
+BATCH_TIMEOUT_S = float(os.environ.get("BATCH_TIMEOUT_S", "7200"))
 
 
 BATCH_CLEANUP_RESERVE_S = float(os.environ.get("BATCH_CLEANUP_RESERVE_S", "30"))
@@ -629,7 +629,7 @@ def reload_env_knobs() -> dict[str, object]:
     CONNECT_RETRIES = int(os.environ.get("CONNECT_RETRIES", "3"))
     CONNECT_RETRY_BACKOFF_S = float(os.environ.get("CONNECT_RETRY_BACKOFF_S", "1.5"))
     SITE_TIMEOUT_S = float(os.environ.get("SITE_TIMEOUT_S", "120"))
-    BATCH_TIMEOUT_S = float(os.environ.get("BATCH_TIMEOUT_S", "6600"))
+    BATCH_TIMEOUT_S = float(os.environ.get("BATCH_TIMEOUT_S", "7200"))
     BATCH_CLEANUP_RESERVE_S = float(os.environ.get("BATCH_CLEANUP_RESERVE_S", "30"))
     CHECKIN_LOG_DIR = Path(
         os.environ.get("DAILY_CHECKIN_LOG_DIR", str(Path.home() / ".hermes" / "checkin"))
