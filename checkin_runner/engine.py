@@ -141,6 +141,7 @@ from checkin_runner.confirm import (
     first_visible,
     is_auth_gated_empty,
     is_auth_page,
+    is_auth_page_url,
     is_valid_checkin_confirm,
     looks_logged_out,
     page_text,
@@ -832,15 +833,34 @@ async def legacy_checkin_on_page(
         # double-fire (SSO-OK block and no-CTA branch each called the API).
         if adapter.signin_api:
             signin_status = await try_signin_api(page, adapter)
+            settled_suffix = ""
+            if signin_status == "AUTH" and sso_status != "OK":
+                # Next.js SSR / remembered_device sites (supxh) can pass wait_text_ready
+                # before async /api/auth/me mints a fresh cookie. If the page does not
+                # look logged out, settle briefly and retry try_signin_api once.
+                try:
+                    auth_text = await page_text(page, 400)
+                    auth_url = await page_url(page)
+                except Exception:
+                    auth_text, auth_url = "", ""
+                if not looks_logged_out(auth_text) and not is_auth_page_url(auth_url):
+                    await asyncio.sleep(3.5)
+                    await wait_text_ready(page, 40, 4)
+                    await dismiss_obstructing_dialogs(page, stage="post_signin_auth")
+                    signin_status = await try_signin_api(page, adapter)
+                    settled_suffix = " (after settle)"
             if signin_status == "OK":
                 status_text = await page_text(page, 120)
-                print(f"  sign-in via API: {adapter.signin_api}", flush=True)
+                print(f"  sign-in via API{settled_suffix}: {adapter.signin_api}", flush=True)
                 return signin_api_result(adapter, status_text)
             if signin_status == "ALREADY":
                 # success:false but the body explicitly confirmed today's check-in
                 # was already claimed (hcnsec "今日已签到") — a real done-state.
                 already_sig = "signin api already signed today"
-                print(f"  sign-in via API already done: {adapter.signin_api}", flush=True)
+                print(
+                    f"  sign-in via API already done{settled_suffix}: {adapter.signin_api}",
+                    flush=True,
+                )
                 return ok_result(
                     "ALREADY", adapter=kind, detail=already_sig,
                     action=ActionEvidence(kind="none"),
@@ -955,6 +975,34 @@ async def legacy_checkin_on_page(
                 if already_sig:
                     print(f"  already after captcha wait: {already_sig}", flush=True)
                     return confirmed_done_result(already_sig, adapter=kind)
+                async def _try_scan_and_click(wait_s: float, *, done_label: str) -> Optional[SiteResult]:
+                    scan_btn, scan_used = await wait_for_any_visible(
+                        page, sign_selectors, wait_s,
+                        allow_generic_sign_cta=True,
+                        trusted_sign=adapter.trusted_sign_selectors,
+                    )
+                    if isinstance(scan_used, str) and scan_used.startswith("DONE:"):
+                        detail = scan_used[5:] or "done-cta"
+                        print(f"  {done_label}: {detail}", flush=True)
+                        return confirmed_done_result(detail, adapter=kind)
+                    if scan_btn is not None:
+                        # Reuse the exact main-path click+captcha+confirm
+                        # semantics — never a thinner inline copy.
+                        action = ActionEvidence(
+                            kind="native_click" if adapter.use_native_click else "dom_click",
+                            target=str(scan_used or "dom-cta")[:160],
+                            attempted_at=datetime.now().isoformat(timespec="seconds"),
+                        )
+                        return await _click_cta_and_confirm(page, scan_btn, scan_used, adapter, action)
+                    return None
+
+                if await dismiss_obstructing_dialogs(page, stage="pre_auth_gate") > 0:
+                    dismissed_res = await _try_scan_and_click(
+                        min(4.0, SIGN_WAIT_S),
+                        done_label="done via sign scan after dialog dismiss",
+                    )
+                    if dismissed_res is not None:
+                        return dismissed_res
                 preview = await page_text(page, 240)
                 # Auth-gated empty page (SPA 404 shell): the route needs an
                 # authed session to render, the server returns 404 for guests.
@@ -973,24 +1021,12 @@ async def legacy_checkin_on_page(
                             await wait_text_ready(page, 40, adapter.ready_rounds)
                         except Exception:
                             pass
-                        btn, used = await wait_for_any_visible(
-                            page, sign_selectors, SIGN_WAIT_S,
-                            allow_generic_sign_cta=True,
-                            trusted_sign=adapter.trusted_sign_selectors,
+                        sso_res = await _try_scan_and_click(
+                            SIGN_WAIT_S,
+                            done_label="done via sign scan after auth-gate SSO",
                         )
-                        if isinstance(used, str) and used.startswith("DONE:"):
-                            detail = used[5:] or "done-cta"
-                            print(f"  done via sign scan after auth-gate SSO: {detail}", flush=True)
-                            return confirmed_done_result(detail, adapter=kind)
-                        if btn is not None:
-                            # Reuse the exact main-path click+captcha+confirm
-                            # semantics — never a thinner inline copy.
-                            action = ActionEvidence(
-                                kind="native_click" if adapter.use_native_click else "dom_click",
-                                target=str(used or "dom-cta")[:160],
-                                attempted_at=datetime.now().isoformat(timespec="seconds"),
-                            )
-                            return await _click_cta_and_confirm(page, btn, used, adapter, action)
+                        if sso_res is not None:
+                            return sso_res
                         # SSO OK but no CTA after re-goto: if still showing a
                         # login surface it's genuinely auth; else the site has
                         # no check-in feature (fall through to no_button).

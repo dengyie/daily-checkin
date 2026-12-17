@@ -1763,5 +1763,190 @@ class LinuxdoCtaSelectionTests(unittest.TestCase):
         hc.assert_not_called()
 
 
+class DailyCheckinRegressionTests(unittest.TestCase):
+    """Regressions for cngov/huaibao/runanytime/supxh check-in fixes (2026-12-17)."""
+
+    def test_wait_for_any_visible_dismisses_late_dialog_and_extends_on_loading_banner(self):
+        from types import SimpleNamespace
+        from checkin_runner import confirm, dom_helpers
+
+        state = {"dismissed": False, "first_calls": 0}
+
+        class FakeDlgLocator:
+            def __init__(self, count_fn):
+                self._count_fn = count_fn
+
+            async def count(self):
+                return self._count_fn()
+
+        class FakePage:
+            url = "https://cngov.cc.cd/profile"
+
+            def __init__(self, count_fn):
+                self._count_fn = count_fn
+
+            def locator(self, sel):
+                return FakeDlgLocator(self._count_fn)
+
+        # Case 1: late [role="dialog"] appears, poll_cta dismisses it, button becomes visible.
+        page1 = FakePage(lambda: 0 if state["dismissed"] else 1)
+
+        async def fake_dismiss(page, stage=""):
+            if stage == "poll_cta":
+                state["dismissed"] = True
+                return 1
+            return 0
+
+        async def fake_first_visible_1(page, selectors, **kw):
+            return ("SIGN_BTN", "btn") if state["dismissed"] else (None, None)
+
+        with mock.patch.object(dom_helpers, "dismiss_obstructing_dialogs", side_effect=fake_dismiss) as m_dis, \
+             mock.patch.object(confirm, "first_visible", side_effect=fake_first_visible_1), \
+             mock.patch.object(confirm, "generic_sign_cta", mock.AsyncMock(return_value=(None, None))), \
+             mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="个人中心")), \
+             mock.patch.object(confirm, "page_url", mock.AsyncMock(return_value="https://cngov.cc.cd/profile")), \
+             mock.patch.object(confirm, "is_cloudflare", return_value=False), \
+             mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            loc, sel = asyncio.run(
+                confirm.wait_for_any_visible(page1, ["btn"], 2.0, allow_generic_sign_cta=True)
+            )
+        self.assertEqual((loc, sel), ("SIGN_BTN", "btn"))
+        m_dis.assert_awaited_once()
+
+        # Case 2: "正在加载签到状态" active at deadline grants one bounded extension.
+        state["first_calls"] = 0
+        page2 = FakePage(lambda: 0)
+
+        async def fake_first_visible_2(page, selectors, **kw):
+            state["first_calls"] += 1
+            return ("READY_BTN", "btn") if state["first_calls"] >= 2 else (None, None)
+
+        clock = SimpleNamespace(monotonic=mock.Mock(side_effect=[0.0, 2.5, 3.0]))
+        with mock.patch.object(confirm, "first_visible", side_effect=fake_first_visible_2), \
+             mock.patch.object(confirm, "generic_sign_cta", mock.AsyncMock(return_value=(None, None))), \
+             mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="每日签到 正在加载签到状态...")), \
+             mock.patch.object(confirm, "page_url", mock.AsyncMock(return_value="https://huaibao.top/console/personal")), \
+             mock.patch.object(confirm, "is_cloudflare", return_value=False), \
+             mock.patch.object(confirm, "time", clock), \
+             mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            loc2, sel2 = asyncio.run(
+                confirm.wait_for_any_visible(page2, ["btn"], 2.0, allow_generic_sign_cta=True)
+            )
+        self.assertEqual((loc2, sel2), ("READY_BTN", "btn"))
+
+        # Case 3: stuck "正在加载签到状态" extends once and still exits boundedly.
+        clock_stuck = SimpleNamespace(monotonic=mock.Mock(side_effect=[0.0, 2.5, 13.5, 20.0]))
+        with mock.patch.object(confirm, "first_visible", mock.AsyncMock(return_value=(None, None))), \
+             mock.patch.object(confirm, "generic_sign_cta", mock.AsyncMock(return_value=(None, None))), \
+             mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="正在加载签到状态...")), \
+             mock.patch.object(confirm, "page_url", mock.AsyncMock(return_value="https://huaibao.top/console/personal")), \
+             mock.patch.object(confirm, "is_cloudflare", return_value=False), \
+             mock.patch.object(confirm, "time", clock_stuck), \
+             mock.patch.object(confirm.asyncio, "sleep", mock.AsyncMock()):
+            loc3, sel3 = asyncio.run(
+                confirm.wait_for_any_visible(page2, ["btn"], 2.0, allow_generic_sign_cta=True)
+            )
+        self.assertIsNone(loc3)
+        self.assertIsNone(sel3)
+
+    def test_legacy_checkin_signin_api_settles_transient_401_and_respects_logged_out(self):
+        from checkin_runner import engine
+
+        class SimplePage:
+            url = "https://free.supxh.xin/dashboard"
+
+            async def goto(self, *a, **kw):
+                pass
+
+        adapter = engine.resolve_site("supxh", "https://free.supxh.xin/dashboard")
+        common_patches = dict(
+            get_account_credential=mock.Mock(return_value=None),
+            bypass_chrome_interstitial_if_needed=mock.AsyncMock(),
+            wait_text_ready=mock.AsyncMock(return_value=True),
+            dismiss_obstructing_dialogs=mock.AsyncMock(return_value=0),
+            wait_out_cloudflare=mock.AsyncMock(return_value=None),
+            page_text=mock.AsyncMock(return_value="控制台 余额"),
+            page_url=mock.AsyncMock(return_value="https://free.supxh.xin/dashboard"),
+            classify_page_block=mock.Mock(return_value=None),
+            maybe_sso_if_needed=mock.AsyncMock(return_value=None),
+            is_auth_page=mock.AsyncMock(return_value=False),
+            signin_api_result=mock.Mock(
+                return_value=engine.ok_result("OK", adapter="next_ssr", detail="+1000")
+            ),
+        )
+
+        # Case 1: logged-in SSR shell gets 401 before /api/auth/me finishes -> settle -> OK.
+        with mock.patch.multiple(engine, **common_patches), \
+             mock.patch.object(engine, "looks_logged_out", return_value=False), \
+             mock.patch.object(engine, "is_auth_page_url", return_value=False), \
+             mock.patch.object(engine, "try_signin_api", mock.AsyncMock(side_effect=["AUTH", "OK"])) as m_api, \
+             mock.patch.object(engine.asyncio, "sleep", mock.AsyncMock()) as m_sleep:
+            res = asyncio.run(engine.legacy_checkin_on_page(SimplePage(), adapter))
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(m_api.await_count, 2)
+        m_sleep.assert_awaited_once()
+
+        # Case 2: real logged-out page does NOT settle/retry and fails auth_required immediately.
+        with mock.patch.multiple(engine, **common_patches), \
+             mock.patch.object(engine, "looks_logged_out", side_effect=[False, True]), \
+             mock.patch.object(engine, "is_auth_page_url", return_value=False), \
+             mock.patch.object(engine, "try_signin_api", mock.AsyncMock(return_value="AUTH")) as m_api2, \
+             mock.patch.object(engine.asyncio, "sleep", mock.AsyncMock()) as m_sleep2:
+            res2 = asyncio.run(engine.legacy_checkin_on_page(SimplePage(), adapter))
+        self.assertEqual(res2.status, "FAIL")
+        self.assertEqual(res2.reason, "auth_required")
+        self.assertEqual(m_api2.await_count, 1)
+        m_sleep2.assert_not_awaited()
+
+    def test_legacy_checkin_pre_auth_gate_dismisses_late_dialog_before_sso(self):
+        from checkin_runner import engine
+
+        class SimplePage:
+            url = "https://cngov.cc.cd/profile"
+
+            async def goto(self, *a, **kw):
+                pass
+
+        adapter = engine.resolve_site("cngov", "https://cngov.cc.cd/profile")
+        state = {"pre_dismissed": False}
+
+        async def fake_dismiss(page, stage=""):
+            if stage == "pre_auth_gate":
+                state["pre_dismissed"] = True
+                return 1
+            return 0
+
+        async def fake_wait_vis(page, sels, wait_s, **kw):
+            if state["pre_dismissed"]:
+                return ("CTA_BTN", 'button:has-text("立即签到")')
+            return (None, None)
+
+        m_sso = mock.AsyncMock(return_value=None)
+        m_click = mock.AsyncMock(
+            return_value=engine.ok_result("OK", adapter=adapter.kind, detail="signed")
+        )
+        with mock.patch.object(engine, "get_account_credential", return_value=None), \
+             mock.patch.object(engine, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(engine, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(engine, "dismiss_obstructing_dialogs", side_effect=fake_dismiss), \
+             mock.patch.object(engine, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(engine, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(engine, "page_url", mock.AsyncMock(return_value="https://cngov.cc.cd/profile")), \
+             mock.patch.object(engine, "classify_page_block", return_value=None), \
+             mock.patch.object(engine, "maybe_sso_if_needed", m_sso), \
+             mock.patch.object(engine, "is_auth_page", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(engine, "looks_logged_out", return_value=False), \
+             mock.patch.object(engine, "wait_for_any_visible", side_effect=fake_wait_vis), \
+             mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")), \
+             mock.patch.object(engine, "wait_out_captcha", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(engine, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(engine, "_click_cta_and_confirm", m_click), \
+             mock.patch.object(engine.asyncio, "sleep", mock.AsyncMock()):
+            res = asyncio.run(engine.legacy_checkin_on_page(SimplePage(), adapter))
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(m_sso.await_count, 1)
+        m_click.assert_awaited_once()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

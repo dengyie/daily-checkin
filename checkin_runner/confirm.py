@@ -1492,12 +1492,20 @@ async def wait_for_any_visible(
     """
     deadline = time.monotonic() + total_s
     saw_done = ""
+    extended_for_loading = False
     # Reset once per wait, not once per poll: preserve done signals and keep
     # repeated non-CTA labels from flooding the cron log.
     first_visible._skip_logs = 0  # type: ignore[attr-defined]
     first_visible._done_signal = ""  # type: ignore[attr-defined]
     generic_sign_cta._reject_logged = False  # type: ignore[attr-defined]
-    while time.monotonic() < deadline:
+    while True:
+        if allow_generic_sign_cta:
+            try:
+                if await page.locator('[role="dialog"], [data-slot="dialog-content"], .semi-modal').count() > 0:
+                    from checkin_runner.dom_helpers import dismiss_obstructing_dialogs
+                    await dismiss_obstructing_dialogs(page, stage="poll_cta")
+            except Exception:
+                pass
         loc, sel = await first_visible(
             page,
             selectors,
@@ -1519,10 +1527,31 @@ async def wait_for_any_visible(
             if dsig:
                 saw_done = dsig
         try:
-            if is_cloudflare(await page_url(page), await page_text(page, 400)):
+            cur_text = await page_text(page, 600)
+            if is_cloudflare(await page_url(page), cur_text[:400]):
                 return None, "CLOUDFLARE"
         except Exception:
-            pass
+            cur_text = ""
+        now = time.monotonic()
+        if now >= deadline:
+            if (
+                allow_generic_sign_cta
+                and not saw_done
+                and not extended_for_loading
+                and "正在加载签到状态" in cur_text
+            ):
+                # New-API /console/personal shows「正在加载签到状态...」while /api/user/checkin?month=
+                # is still fetching; grant one bounded extension instead of failing at SIGN_WAIT_S.
+                extended_for_loading = True
+                deadline = now + min(14.0, max(float(total_s), 10.0))
+                await asyncio.sleep(0.6)
+                continue
+            break
+        if extended_for_loading and "正在加载签到状态" not in cur_text:
+            # Loading banner vanished cleanly on this poll; allow one final immediate scan on next
+            # iteration only if deadline still allows, otherwise exit naturally.
+            extended_for_loading = False
+            deadline = min(deadline, now + 0.8)
         await asyncio.sleep(0.6)
     if saw_done:
         return None, f"DONE:{saw_done}"

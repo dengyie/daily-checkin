@@ -1969,5 +1969,165 @@ class TestIsAbntSite(unittest.TestCase):
             mock_sso.assert_called_once()
 
 
+class BirdmanQuestFixTests(unittest.TestCase):
+    """Regressions for birdman_quest false-ALREADY & failed widget reload (2026-12-17)."""
+
+    @staticmethod
+    def _adapter():
+        from checkin_runner.engine import resolve_site
+        return resolve_site("birdman", "https://birdman.us.ci/quest/")
+
+    def _make_fake_page(self, state):
+        class SignLoc:
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, **kw):
+                return None
+
+            async def is_disabled(self):
+                return state["disabled"]
+
+            async def inner_text(self, timeout=500):
+                return state["sign_label"]
+
+            async def click(self, **kw):
+                state["clicked"] += 1
+                state["after_click"] = True
+
+        class DoorLoc:
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                return 0
+
+            async def is_visible(self, **kw):
+                return False
+
+        class FakeQuestPage:
+            url = "https://birdman.us.ci/quest/"
+
+            async def goto(self, *a, **kw):
+                pass
+
+            async def reload(self, *a, **kw):
+                state["reloads"] += 1
+                if state.get("unlock_on_reload"):
+                    state["disabled"] = False
+                    state["tok"] = "cf-tok-ok"
+                    state["text"] = "每日签到 签到 +$1"
+
+            async def wait_for_function(self, *a, **kw):
+                return True
+
+            async def wait_for_load_state(self, *a, **kw):
+                return None
+
+            def locator(self, sel):
+                if "#site-login" in sel:
+                    return DoorLoc()
+                return SignLoc()
+
+            async def evaluate(self, expr):
+                if "cf-turnstile-response" in expr and ".length" in expr:
+                    return 1
+                if "cf-turnstile-response" in expr:
+                    return state["tok"]
+                if "new_api_has_session=1" in expr:
+                    return True
+                return state["text"]
+
+        return FakeQuestPage()
+
+    def test_turnstile_slow_hint_does_not_false_positive_already(self):
+        from checkin_runner.adapters import oauth_newapi as _oauth_mod
+
+        state = {
+            "disabled": True,
+            "sign_label": "签到",
+            "text": "每日签到 一 二 三 四 五 六 日 人机验证有点慢，再等等",
+            "tok": "",
+            "reloads": 0,
+            "clicked": 0,
+            "after_click": False,
+        }
+        page = self._make_fake_page(state)
+        adapter = self._adapter()
+
+        with mock.patch.object(_oauth_mod, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(_oauth_mod, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(_oauth_mod, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(_oauth_mod, "page_text", mock.AsyncMock(side_effect=lambda *a: state["text"])), \
+             mock.patch.object(_oauth_mod, "wait_turnstile_token", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(_oauth_mod.asyncio, "sleep", mock.AsyncMock()):
+            res = asyncio.run(_oauth_mod.birdman_quest_checkin(page, adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "no_confirm")
+        self.assertEqual(state["reloads"], 0)
+        self.assertEqual(state["clicked"], 0)
+
+    def test_widget_failed_hint_reloads_once_and_recovers(self):
+        from checkin_runner.adapters import oauth_newapi as _oauth_mod
+
+        state = {
+            "disabled": True,
+            "sign_label": "签到",
+            "text": "每日签到 人机验证没加载出来，刷新页面再试",
+            "tok": "",
+            "unlock_on_reload": True,
+            "reloads": 0,
+            "clicked": 0,
+            "after_click": False,
+        }
+        page = self._make_fake_page(state)
+        adapter = self._adapter()
+
+        async def fake_page_text(*a):
+            if state["after_click"]:
+                return "已签 $1.50 明天零点(北京时间)再来"
+            return state["text"]
+
+        async def fake_wait_ts(pg, max_s=30.0):
+            return state["reloads"] > 0
+
+        with mock.patch.object(_oauth_mod, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(_oauth_mod, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(_oauth_mod, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(_oauth_mod, "page_text", side_effect=fake_page_text), \
+             mock.patch.object(_oauth_mod, "wait_turnstile_token", side_effect=fake_wait_ts), \
+             mock.patch.object(_oauth_mod.asyncio, "sleep", mock.AsyncMock()):
+            res = asyncio.run(_oauth_mod.birdman_quest_checkin(page, adapter))
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(state["reloads"], 1)
+        self.assertEqual(state["clicked"], 1)
+
+    def test_explicit_already_signed_state_still_returns_already(self):
+        from checkin_runner.adapters import oauth_newapi as _oauth_mod
+
+        state = {
+            "disabled": True,
+            "sign_label": "已签",
+            "text": "每日签到 已签 $1.0 明天零点再来",
+            "tok": "",
+            "reloads": 0,
+            "clicked": 0,
+            "after_click": False,
+        }
+        page = self._make_fake_page(state)
+        adapter = self._adapter()
+
+        with mock.patch.object(_oauth_mod, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(_oauth_mod, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(_oauth_mod, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(_oauth_mod, "page_text", mock.AsyncMock(side_effect=lambda *a: state["text"])), \
+             mock.patch.object(_oauth_mod.asyncio, "sleep", mock.AsyncMock()):
+            res = asyncio.run(_oauth_mod.birdman_quest_checkin(page, adapter))
+        self.assertEqual(res.status, "ALREADY")
+        self.assertEqual(state["clicked"], 0)
+
+
 if __name__ == "__main__":
     unittest.main()

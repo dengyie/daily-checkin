@@ -2358,6 +2358,58 @@ console.log(JSON.stringify({ closed, clicks }));
         self.assertEqual(out["closed"], 1)
         self.assertEqual(out["clicks"], 1)
 
+    @unittest.skipUnless(shutil.which("node"), "node required to execute _DIALOG_DISMISS_JS")
+    def test_dialog_dismiss_js_clicks_wo_yi_yue_du_in_base_ui_portal(self):
+        from checkin_runner import dom_helpers
+
+        js_fn = dom_helpers._DIALOG_DISMISS_JS
+        node_script = """
+const fn = __JS_FN__;
+const clicked = [];
+function makeBtn(label) {
+  return {
+    disabled: false,
+    innerText: label,
+    textContent: label,
+    attrs: {},
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    click() { clicked.push(label); },
+  };
+}
+const readBtn = makeBtn('我已阅读');
+const closeBtn = makeBtn('Close');
+const dialog = {
+  attrs: { role: 'dialog', 'data-slot': 'dialog-content' },
+  innerText: '系统公告 请查阅最新通知',
+  textContent: '系统公告 请查阅最新通知',
+  getAttribute(k) { return this.attrs[k] ?? null; },
+  setAttribute(k, v) { this.attrs[k] = String(v); },
+  getBoundingClientRect() { return { width: 420, height: 320 }; },
+  querySelector(sel) { return null; },
+  querySelectorAll(sel) {
+    if (sel.includes('button')) return [readBtn, closeBtn];
+    return [];
+  },
+};
+global.window = {
+  getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }; },
+};
+global.Event = class { constructor(type) { this.type = type; } };
+global.document = {
+  querySelectorAll(sel) {
+    if (sel.includes('[data-slot="dialog-content"]')) return [dialog];
+    return [];
+  },
+};
+const closed = fn();
+console.log(JSON.stringify({ closed, clicked }));
+""".replace("__JS_FN__", js_fn)
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["closed"], 1)
+        self.assertEqual(out["clicked"], ["我已阅读"])
+
     def test_yaml_catvideo_matches_builtin(self):
         import yaml
         m = self.m

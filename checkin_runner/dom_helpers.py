@@ -248,7 +248,7 @@ _DIALOG_DISMISS_JS = """() => {
       btn = [...d.querySelectorAll('button, [role="button"]')].find(b => {
         const t = (b.innerText || b.textContent || '').trim();
         const aria = (b.getAttribute('aria-label') || '') + ' ' + (b.getAttribute('title') || '');
-        return ['我已确认','已确认','全部已读','我知道了','知道了','我已知悉','知悉','已读','标记已读','关闭','Close','Got it','确定','OK'].some(
+        return ['我已确认','已确认','我已阅读','全部已读','我知道了','知道了','我已知悉','知悉','已读','标记已读','关闭','Close','Got it','确定','OK'].some(
           k => t.includes(k) || aria.toLowerCase().includes(k.toLowerCase())
         );
       });

@@ -2349,10 +2349,22 @@ async def birdman_quest_checkin(page, adapter: SiteAdapter, browser=None) -> Che
             adapter=kind, action=action,
         )
 
-    # 已签态(首跑后校准文案族;disabled + 非 pending 提示视为已签)
+    # 已签态(首跑后校准文案族;只认「已签」明确文案,防止 Turnstile 切换为
+    # 「人机验证有点慢，再等等 / 没加载出来」时把 disabled「签到」误判为 ALREADY)。
     text0 = await page_text(page, 1200)
-    pending0 = "正在确认" in text0 or "正在重新确认" in text0
-    if await sign.is_disabled() and not pending0 and "还没起飞" not in text0:
+    try:
+        sign_label0 = (await sign.inner_text(timeout=500) or "").strip()
+    except Exception:
+        sign_label0 = ""
+    pending0 = any(
+        k in text0
+        for k in ("正在确认", "正在重新确认", "人机验证", "再等等", "刷新页面", "没加载", "还没起飞")
+    )
+    if (
+        await sign.is_disabled()
+        and not pending0
+        and ("已签" in sign_label0 or ("已签" in text0 and "明天零点" in text0))
+    ):
         return confirmed_done_result(
             f"quest already done ({(await page_text(page, 200))[-40:]})",
             adapter=kind, action=action,
@@ -2367,26 +2379,45 @@ async def birdman_quest_checkin(page, adapter: SiteAdapter, browser=None) -> Che
     #    data-callback 分支无需 input 也能把 token 喂给 bvHuman。
     # 不重买:token_ready=False = 求解链已走过,直接失败;有 token 仍锁 = 交付
     # 与应用解锁脱钩,重买无益。
-    input_seen = False
-    for _ in range(16):
+    async def _wait_quest_input_and_token() -> bool:
+        for _ in range(16):
+            try:
+                if await page.evaluate(
+                    "() => document.querySelectorAll('[name=\"cf-turnstile-response\"]').length"
+                ):
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        return await wait_turnstile_token(page, max_s=30.0)
+
+    async def _read_turnstile_tok() -> str:
         try:
-            if await page.evaluate(
-                "() => document.querySelectorAll('[name=\"cf-turnstile-response\"]').length"
-            ):
-                input_seen = True
-                break
-        except Exception:
-            pass
-        await asyncio.sleep(0.5)
-    token_ready = await wait_turnstile_token(page, max_s=30.0)
-    if await sign.is_disabled():
-        try:
-            tok = await page.evaluate(
+            return await page.evaluate(
                 "() => { const el = document.querySelector('[name=\"cf-turnstile-response\"]');"
                 " return el ? (el.value || '') : ''; }"
             ) or ""
         except Exception:
-            tok = ""
+            return ""
+
+    token_ready = await _wait_quest_input_and_token()
+    still_locked = await sign.is_disabled()
+    if still_locked:
+        tok = await _read_turnstile_tok()
+        if not tok and not token_ready:
+            hint_text = await page_text(page, 600)
+            if "人机验证没加载出来" in hint_text or "刷新页面再试" in hint_text:
+                print("  birdman_quest: widget failed to load, reloading once to retry Turnstile", flush=True)
+                try:
+                    await page.reload(wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+                    await wait_text_ready(page, 40, 10)
+                    await sign.wait_for(state="visible", timeout=8000)
+                except Exception:
+                    pass
+                token_ready = await _wait_quest_input_and_token()
+                tok = await _read_turnstile_tok()
+                still_locked = await sign.is_disabled()
+    if still_locked:
         if tok:
             return fail_result(
                 "no_confirm", detail="turnstile token delivered but checkin still locked",
