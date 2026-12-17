@@ -5,6 +5,7 @@ import sys
 import asyncio
 import base64
 import calendar
+from concurrent.futures import ThreadPoolExecutor
 import socket
 import contextlib
 import os
@@ -917,13 +918,14 @@ def _activate_cdp_tab(base_url: str, tid: str) -> bool:
 def wake_suspended_cdp_tabs(
     cdp_http: str,
     *,
-    max_rounds: int = 10,
-    max_wait_s: float = 30.0,
+    max_rounds: int = 12,
+    max_wait_s: float = 40.0,
 ) -> int:
     """Wake up tabs suspended/frozen by Chrome Memory Saver.
 
     Precision defense:
-    1. Probes each page tab via lightweight CDP websocket Runtime.evaluate.
+    1. Probes all page tabs in parallel via lightweight CDP websocket Runtime.evaluate
+       so multiple frozen tabs only pay a single 1.0s socket timeout per round.
     2. Captures the user's original active/visible tab once before touching focus.
     3. Identifies ONLY tabs that are genuinely frozen/timed out ('frozen').
     4. Activates frozen tabs with a brief dwell so discarded renderers actually
@@ -955,10 +957,20 @@ def wake_suspended_cdp_tabs(
             frozen_tab_ids: list[str] = []
             responsive_count = 0
 
-            for tab in page_tabs:
+            ws_urls = [tab.get("webSocketDebuggerUrl") for tab in page_tabs]
+            if len(page_tabs) > 1:
+                with ThreadPoolExecutor(max_workers=min(16, len(page_tabs))) as pool:
+                    states = list(
+                        pool.map(
+                            lambda u: probe_tab_visibility_and_liveness(u, timeout=1.0),
+                            ws_urls,
+                        )
+                    )
+            else:
+                states = [probe_tab_visibility_and_liveness(ws_urls[0], timeout=1.0)]
+
+            for tab, state in zip(page_tabs, states):
                 tid = tab["id"]
-                ws_url = tab.get("webSocketDebuggerUrl")
-                state = probe_tab_visibility_and_liveness(ws_url, timeout=1.0)
                 if state == "visible":
                     if visible_id is None:
                         visible_id = tid
@@ -1022,9 +1034,9 @@ async def safe_connect(p) -> Any:
     except Exception:
         pass
     for attempt in range(max(1, CONNECT_RETRIES)):
-        # On first attempt, use a bounded probe timeout (min 12s, CONNECT_TIMEOUT_S) so a
-        # newly re-frozen tab is caught early instead of burning a full 45s wait.
-        timeout_s = min(12.0, CONNECT_TIMEOUT_S) if attempt == 0 else CONNECT_TIMEOUT_S
+        # Heavy SPA tabs under Windows memory pressure can take >15s to finish
+        # Playwright's Target.setAutoAttach even after frozen tabs are woken.
+        timeout_s = min(30.0, CONNECT_TIMEOUT_S) if attempt == 0 else CONNECT_TIMEOUT_S
         timeout_ms = max(5000, int(timeout_s * 1000))
         try:
             return await asyncio.wait_for(
