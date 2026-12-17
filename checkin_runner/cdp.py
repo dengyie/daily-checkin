@@ -884,91 +884,142 @@ def probe_tab_visibility_and_liveness(ws_url: str, timeout: float = 0.35) -> str
         return "unsupported"
 
 
-def wake_suspended_cdp_tabs(cdp_http: str) -> int:
+def _pick_restore_tab_id(
+    page_tabs: list[dict[str, Any]],
+    visible_id: str | None,
+    first_hidden_page_id: str | None,
+    first_hidden_any_id: str | None,
+) -> str | None:
+    """Choose the tab to restore focus to after waking frozen background tabs."""
+    if visible_id:
+        return visible_id
+    if first_hidden_page_id:
+        return first_hidden_page_id
+    if first_hidden_any_id:
+        return first_hidden_any_id
+    return page_tabs[0]["id"] if page_tabs else None
+
+
+def _activate_cdp_tab(base_url: str, tid: str) -> bool:
+    """Activate a single CDP target via /json/activate; returns False on HTTP/network error."""
+    try:
+        req = urllib.request.Request(
+            f"{base_url}/json/activate/{tid}",
+            headers={"User-Agent": "daily-checkin-runner"},
+        )
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
+            _ = resp.read()
+        return True
+    except Exception:
+        return False
+
+
+def wake_suspended_cdp_tabs(
+    cdp_http: str,
+    *,
+    max_rounds: int = 6,
+    max_wait_s: float = 18.0,
+) -> int:
     """Wake up tabs suspended/frozen by Chrome Memory Saver.
 
     Precision defense:
     1. Probes each page tab via lightweight CDP websocket Runtime.evaluate.
     2. Identifies the user's currently active/visible tab ('visible') to preserve focus.
     3. Identifies ONLY tabs that are genuinely frozen/timed out ('frozen').
-    4. Only activates frozen tabs via /json/activate/{id} to un-pause their renderers.
-    5. Restores focus immediately to the user's original active tab.
-    6. If socket probing is unavailable, falls back to minimal activation.
+    4. Activates frozen tabs with a brief dwell so discarded renderers actually
+       begin resuming instead of being immediately re-throttled, then restores focus.
+    5. Repeats boundedly until all page tabs respond or the budget expires; when 0
+       tabs are frozen on the first probe, zero activations and zero sleeps occur.
     """
+    base_url = cdp_http.rstrip("/")
+    deadline = time.monotonic() + max(0.0, float(max_wait_s))
+    total_woken = 0
+    rounds = max(1, int(max_rounds))
+
     try:
-        url = cdp_http.rstrip("/") + "/json"
-        req = urllib.request.Request(url, headers={"User-Agent": "daily-checkin-runner"})
-        with urllib.request.urlopen(req, timeout=3.0) as resp:
-            tabs = json.loads(resp.read().decode("utf-8", "replace"))
-        page_tabs = [t for t in tabs if t.get("type") == "page" and "id" in t]
-        if not page_tabs:
-            return 0
+        for round_idx in range(rounds):
+            url = f"{base_url}/json"
+            req = urllib.request.Request(url, headers={"User-Agent": "daily-checkin-runner"})
+            with urllib.request.urlopen(req, timeout=3.0) as resp:
+                tabs = json.loads(resp.read().decode("utf-8", "replace"))
+            page_tabs = [t for t in tabs if t.get("type") == "page" and "id" in t]
+            if not page_tabs:
+                return total_woken
 
-        active_tab_id: str | None = None
-        frozen_tab_ids: list[str] = []
-        responsive_count = 0
+            visible_id: str | None = None
+            first_hidden_page_id: str | None = None
+            first_hidden_any_id: str | None = None
+            frozen_tab_ids: list[str] = []
+            responsive_count = 0
 
-        for tab in page_tabs:
-            tid = tab["id"]
-            ws_url = tab.get("webSocketDebuggerUrl")
-            state = probe_tab_visibility_and_liveness(ws_url, timeout=0.35)
-            if state == "visible":
-                active_tab_id = tid
-                responsive_count += 1
-            elif state == "hidden":
-                responsive_count += 1
-                if active_tab_id is None:
-                    active_tab_id = tid
-            elif state == "frozen":
-                frozen_tab_ids.append(tid)
+            for tab in page_tabs:
+                tid = tab["id"]
+                ws_url = tab.get("webSocketDebuggerUrl")
+                state = probe_tab_visibility_and_liveness(ws_url, timeout=0.45)
+                if state == "visible":
+                    if visible_id is None:
+                        visible_id = tid
+                    responsive_count += 1
+                elif state == "hidden":
+                    responsive_count += 1
+                    if first_hidden_any_id is None:
+                        first_hidden_any_id = tid
+                    tab_url = str(tab.get("url") or "")
+                    if first_hidden_page_id is None and not tab_url.startswith("chrome-extension://"):
+                        first_hidden_page_id = tid
+                elif state == "frozen":
+                    frozen_tab_ids.append(tid)
 
-        if active_tab_id is None:
-            active_tab_id = page_tabs[0]["id"]
+            active_tab_id = _pick_restore_tab_id(
+                page_tabs, visible_id, first_hidden_page_id, first_hidden_any_id
+            )
 
-        # If probe failed across all tabs (e.g. strict firewall), fall back to background tabs
-        if responsive_count == 0 and not frozen_tab_ids:
-            frozen_tab_ids = [t["id"] for t in page_tabs if t["id"] != active_tab_id]
+            # If probe failed across all tabs (e.g. strict firewall), fall back once
+            fallback_unprobed = responsive_count == 0 and not frozen_tab_ids
+            if fallback_unprobed:
+                frozen_tab_ids = [t["id"] for t in page_tabs if t["id"] != active_tab_id]
 
-        if not frozen_tab_ids:
-            return 0
+            if not frozen_tab_ids:
+                return total_woken
 
-        woken = 0
-        for tid in frozen_tab_ids:
-            try:
-                act_req = urllib.request.Request(
-                    f"{cdp_http.rstrip('/')}/json/activate/{tid}",
-                    headers={"User-Agent": "daily-checkin-runner"},
-                )
-                with urllib.request.urlopen(act_req, timeout=2.0) as act_resp:
-                    _ = act_resp.read()
-                woken += 1
-            except Exception:
-                pass
+            round_woken = 0
+            for tid in frozen_tab_ids:
+                if _activate_cdp_tab(base_url, tid):
+                    round_woken += 1
+                    if not fallback_unprobed:
+                        # Discarded/frozen Windows renderers cancel thaw if focus moves away in <50ms.
+                        time.sleep(0.25)
 
-        if active_tab_id:
-            try:
-                restore_req = urllib.request.Request(
-                    f"{cdp_http.rstrip('/')}/json/activate/{active_tab_id}",
-                    headers={"User-Agent": "daily-checkin-runner"},
-                )
-                with urllib.request.urlopen(restore_req, timeout=2.0) as restore_resp:
-                    _ = restore_resp.read()
-            except Exception:
-                pass
+            if active_tab_id:
+                _activate_cdp_tab(base_url, active_tab_id)
 
-        return woken
+            total_woken += round_woken
+            if fallback_unprobed or round_idx + 1 >= rounds:
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.9, remaining))
+
+        return total_woken
     except Exception:
-        return 0
+        return total_woken
 
 
 async def safe_connect(p) -> Any:
     """connect_over_cdp with bounded retries. A transient handshake hiccup
     (slow page table, race with another CDP client) must not abort the batch."""
     last_err: Exception | None = None
+    try:
+        pre_woken = await asyncio.to_thread(wake_suspended_cdp_tabs, CDP_HTTP)
+        if pre_woken > 0:
+            print(f"  ! Woke up {pre_woken} Chrome background tab(s) before CDP connect", flush=True)
+    except Exception:
+        pass
     for attempt in range(max(1, CONNECT_RETRIES)):
-        # On first attempt, use a snappier timeout (8s) so a hung suspended tab is
-        # detected and woken quickly instead of waiting a full 25s.
-        timeout_s = 8.0 if attempt == 0 else CONNECT_TIMEOUT_S
+        # On first attempt, use a bounded probe timeout (min 12s, CONNECT_TIMEOUT_S) so a
+        # newly re-frozen tab is caught early instead of burning a full 45s wait.
+        timeout_s = min(12.0, CONNECT_TIMEOUT_S) if attempt == 0 else CONNECT_TIMEOUT_S
         timeout_ms = max(5000, int(timeout_s * 1000))
         try:
             return await asyncio.wait_for(

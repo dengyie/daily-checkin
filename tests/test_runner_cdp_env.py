@@ -387,5 +387,127 @@ class TestCdpTargetIdTimeout(unittest.TestCase):
         self.assertGreaterEqual(body.count("CDP_CALL_TIMEOUT_S"), 2)
 
 
+class TestWakeSuspendedCdpTabs(_CleanEnvMixin, unittest.TestCase):
+    """Memory-Saver wakeup: zero-flicker when awake, multi-round thaw when frozen."""
+
+    def test_zero_frozen_tabs_performs_zero_activations(self):
+        from checkin_runner import cdp
+
+        tabs = [
+            {"id": "EXT", "type": "page", "url": "chrome-extension://abc/panel.html", "webSocketDebuggerUrl": "ws://1"},
+            {"id": "TAB1", "type": "page", "url": "https://example.com", "webSocketDebuggerUrl": "ws://2"},
+        ]
+        calls = []
+
+        class _Resp:
+            def __init__(self, body):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return self._body
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            calls.append(url)
+            if url.endswith("/json"):
+                return _Resp(json.dumps(tabs).encode("utf-8"))
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with mock.patch.object(cdp.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(cdp, "probe_tab_visibility_and_liveness", return_value="hidden"):
+            woken = cdp.wake_suspended_cdp_tabs("http://127.0.0.1:9222")
+
+        self.assertEqual(woken, 0)
+        self.assertEqual(calls, ["http://127.0.0.1:9222/json"])
+
+    def test_multi_round_thaw_dwells_and_restores_non_extension_tab(self):
+        from checkin_runner import cdp
+
+        tabs_round0 = [
+            {"id": "EXT", "type": "page", "url": "chrome-extension://abc/panel.html", "webSocketDebuggerUrl": "ws://ext"},
+            {"id": "FRZ1", "type": "page", "url": "https://mail.google.com", "webSocketDebuggerUrl": "ws://frz1"},
+            {"id": "MAIN", "type": "page", "url": "https://example.com", "webSocketDebuggerUrl": "ws://main"},
+        ]
+        tabs_round1 = list(tabs_round0)
+        calls = []
+        json_round = [0]
+
+        class _Resp:
+            def __init__(self, body):
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_a):
+                return False
+
+            def read(self):
+                return self._body
+
+        def fake_urlopen(req, timeout=0):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            calls.append(url)
+            if url.endswith("/json"):
+                payload = tabs_round0 if json_round[0] == 0 else tabs_round1
+                json_round[0] += 1
+                return _Resp(json.dumps(payload).encode("utf-8"))
+            if "/json/activate/" in url:
+                return _Resp(b"Target activated")
+            raise AssertionError(f"unexpected URL: {url}")
+
+        def fake_probe(ws_url, timeout=0.45):
+            if ws_url == "ws://frz1" and json_round[0] == 1:
+                return "frozen"
+            return "hidden"
+
+        with mock.patch.object(cdp.urllib.request, "urlopen", side_effect=fake_urlopen), \
+             mock.patch.object(cdp, "probe_tab_visibility_and_liveness", side_effect=fake_probe), \
+             mock.patch.object(cdp.time, "sleep") as m_sleep:
+            woken = cdp.wake_suspended_cdp_tabs("http://127.0.0.1:9222", max_rounds=4, max_wait_s=10.0)
+
+        self.assertEqual(woken, 1)
+        self.assertEqual(
+            calls,
+            [
+                "http://127.0.0.1:9222/json",
+                "http://127.0.0.1:9222/json/activate/FRZ1",
+                "http://127.0.0.1:9222/json/activate/MAIN",
+                "http://127.0.0.1:9222/json",
+            ],
+        )
+        self.assertGreaterEqual(m_sleep.call_count, 2)
+
+    def test_safe_connect_pre_wakes_before_first_attempt(self):
+        from checkin_runner import cdp
+
+        order = []
+
+        class _FakeChromium:
+            async def connect_over_cdp(self, url, timeout=0):
+                order.append(("connect", url, timeout))
+                return "BROWSER"
+
+        class _FakeP:
+            chromium = _FakeChromium()
+
+        def fake_wake(url):
+            order.append(("wake", url))
+            return 2
+
+        with mock.patch.object(cdp, "wake_suspended_cdp_tabs", side_effect=fake_wake):
+            got = asyncio.run(cdp.safe_connect(_FakeP()))
+
+        self.assertEqual(got, "BROWSER")
+        self.assertEqual(order[0][0], "wake")
+        self.assertEqual(order[1][0], "connect")
+
+
 if __name__ == "__main__":
     unittest.main()
