@@ -183,6 +183,7 @@ from checkin_runner.task_projection import (
 from checkin_runner.dom_helpers import (
     dismiss_obstructing_dialogs,
     handle_post_click_dialogs_if_needed,
+    wait_cta_ready_if_disabled,
     wait_turnstile_token,
 )
 from checkin_runner.sso import (
@@ -335,6 +336,22 @@ async def _click_cta_and_confirm(
     # 2026-12-14 no_confirm 服务端核对:点击前挂响应监听,捕获页面 SPA 自己带鉴权
     # 发出的 /api/user/checkin 响应(会话 token 只在 SPA 内存,页外自补请求 401,
     # 见 confirm.CheckinResponseWatcher)。定罪 no_confirm 前用它改判真成功。
+    if not adapter.use_native_click:
+        prep = await wait_cta_ready_if_disabled(
+            page, btn, adapter.already_selectors,
+            trusted_already=adapter.trusted_already_selectors,
+        )
+        if prep.startswith("DONE:"):
+            detail = prep[5:] or "done-before-click"
+            print(f"  confirm(before click): {detail}", flush=True)
+            return confirmed_done_result(detail, adapter=kind)
+        if prep == "INTERACTIVE":
+            return fail_result(
+                "interactive",
+                detail="captcha blocks disabled CTA before click",
+                adapter=kind,
+                stage="protection",
+            )
     watcher = await arm_checkin_response_watcher(page)
     if adapter.use_native_click:
         # wxiai uses a Semi/React delegated handler. Under CDP,
@@ -381,12 +398,14 @@ async def _click_cta_and_confirm(
     # auto-clicking it just yields 请再试一次, so hand human-solvable blocking
     # over to wait_out_captcha instead of misreporting FAIL:no_confirm.
     captcha_recovery_attempted = False
+    recovery_polls = 0
     for _ in range(10):
         if not captcha_recovery_attempted and await _postclick_blocked(page, adapter):
             captcha_recovery_attempted = True
             print("  captcha appeared after click → wait for human/auto clear", flush=True)
             cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0), after_click=True)
             if cap == "INTERACTIVE":
+                disarm_checkin_response_watcher(page, watcher)
                 return fail_result(
                     "interactive",
                     detail="captcha blocks check-in after click",
@@ -403,9 +422,11 @@ async def _click_cta_and_confirm(
             flip = await lucky_flip_if_needed(page, site_url)
             if flip is not None:
                 await cf_solver.settle_if_pending(page, ok=True)
+                disarm_checkin_response_watcher(page, watcher)
                 return flip
             summary_line = confirm_signal_line(text2, sig)
             await cf_solver.settle_if_pending(page, ok=True)
+            disarm_checkin_response_watcher(page, watcher)
             return ok_result(
                 "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
                 confirmation=dom_confirmation(reward_context_summary(text2, summary_line)),
@@ -418,13 +439,23 @@ async def _click_cta_and_confirm(
         if already_sig:
             print(f"  confirm(already): {already_sig}", flush=True)
             await cf_solver.settle_if_pending(page, ok=True)
+            disarm_checkin_response_watcher(page, watcher)
             return await _postclick_enriched_done_result(
                 page, already_sig, kind=kind, action=action
             )
+        if captcha_recovery_attempted:
+            recovery_polls += 1
+            has_post = any(r.get("method") == "POST" for r in getattr(watcher, "records", ()))
+            if not has_post and recovery_polls >= 4 and attempt < 1:
+                # Inline Turnstile sites (loxo/ajimage) only populate the token or
+                # enable the CTA after captcha clears — re-click on the live page
+                # rather than reloading and discarding the freshly solved token.
+                break
         await asyncio.sleep(0.8)
 
     text3 = await page_text(page, 900)
     if captcha_recovery_attempted and await captcha_blocking(page):
+        disarm_checkin_response_watcher(page, watcher)
         return fail_result(
             "interactive",
             detail="captcha still blocks check-in after recovery",
@@ -433,53 +464,51 @@ async def _click_cta_and_confirm(
     post_block = classify_page_block(text3, await page_url(page))
     if post_block:
         reason, detail = post_block
+        disarm_checkin_response_watcher(page, watcher)
         return fail_result(reason, detail=detail, adapter=kind, action=action)
 
-    # Slow/overlaid flips: the CTA may have committed server-side while the
-    # client re-render lagged or an overlay hid the done-card (ciallo 2026-08-16:
-    # checkin recorded, 已签到+今天+$X card sits at body offset >900, confirm
-    # absent in the 13s window). One bounded reload + rescan of the SAME strict
-    # text/DOM done-state gate gives the site's rendered truth a second chance.
-    # Never accepts bare click/navigation as success — done-state evidence only.
-    # SPA status fetch race (deadlion 2026-10-06): after goto(commit) the shell
-    # renders the default 立即签到 CTA while the async check-in status request
-    # has yet to flip it to 今日已签到 — a single sample races ahead of the
-    # server truth. Poll the done-state gate a few bounded rounds before
-    # conceding; still evidence-only, never bare click/navigation.
-    try:
-        await page.goto(site_url, wait_until="commit", timeout=min(GOTO_TIMEOUT_MS, 15000))
-        await wait_text_ready(page, 40, 12)
-        for _ in range(4):
-            text_r = await page_text(page, 2000)
-            if is_valid_checkin_confirm(text_r):
-                sig = confirm_signal(text_r)
-                print(f"  confirm(after reload): {sig}", flush=True)
-                summary_line = confirm_signal_line(text_r, sig)
-                await cf_solver.settle_if_pending(page, ok=True)
-                return ok_result(
-                    "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
-                    confirmation=dom_confirmation(reward_context_summary(text_r, summary_line)),
-                    pre_state="PENDING", post_state="DONE",
-                    transition="PENDING_TO_DONE", attribution="runner",
+    async def _reload_and_rescan_confirm() -> CheckinResult | None:
+        try:
+            await page.goto(site_url, wait_until="commit", timeout=min(GOTO_TIMEOUT_MS, 15000))
+            await wait_text_ready(page, 40, 12)
+            for _ in range(4):
+                text_r = await page_text(page, 2000)
+                if is_valid_checkin_confirm(text_r):
+                    sig = confirm_signal(text_r)
+                    print(f"  confirm(after reload): {sig}", flush=True)
+                    summary_line = confirm_signal_line(text_r, sig)
+                    await cf_solver.settle_if_pending(page, ok=True)
+                    return ok_result(
+                        "OK", adapter=kind, detail=f"{sig}{cf_solver.detail_suffix(page)}", action=action,
+                        confirmation=dom_confirmation(reward_context_summary(text_r, summary_line)),
+                        pre_state="PENDING", post_state="DONE",
+                        transition="PENDING_TO_DONE", attribution="runner",
+                    )
+                already_r = await already_done(
+                    page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
                 )
-            already_r = await already_done(
-                page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
-            )
-            if already_r:
-                print(f"  confirm(already after reload): {already_r}", flush=True)
-                return await _postclick_enriched_done_result(
-                    page, already_r, kind=kind, action=action
-                )
-            await asyncio.sleep(1.5)
-    except Exception as reload_err:
-        print(f"  ! reload confirm skipped: {reload_err}", flush=True)
+                if already_r:
+                    print(f"  confirm(already after reload): {already_r}", flush=True)
+                    return await _postclick_enriched_done_result(
+                        page, already_r, kind=kind, action=action
+                    )
+                await asyncio.sleep(1.5)
+        except Exception as reload_err:
+            print(f"  ! reload confirm skipped: {reload_err}", flush=True)
+        return None
 
-    # The reload still shows a live sign CTA: the first click may have been
-    # swallowed by a transient overlay / a button that was mid-transition
-    # (wisart's el-button under force click), or the backend was briefly slow.
-    # Try once more against the same strict done-state gate — never on a bare
-    # click, and only while the page still advertises the CTA (an already-done
-    # page would have returned above via already_done).
+    has_post_after_wait = any(r.get("method") == "POST" for r in getattr(watcher, "records", ()))
+    reloaded_confirm = False
+    if not (captcha_recovery_attempted and attempt < 1 and not has_post_after_wait):
+        reloaded_confirm = True
+        reload_res = await _reload_and_rescan_confirm()
+        if reload_res is not None:
+            disarm_checkin_response_watcher(page, watcher)
+            return reload_res
+
+    # The page/reload still shows a live sign CTA: the first click may have been
+    # swallowed by a transient overlay, a pre-Turnstile button click, or slow
+    # backend. Try once more against the same strict done-state gate.
     if attempt < 1:
         btn2, used2 = await wait_for_any_visible(
             page, adapter.sign_selectors, 8.0,
@@ -489,6 +518,7 @@ async def _click_cta_and_confirm(
         if isinstance(used2, str) and used2.startswith("DONE:"):
             detail = used2[5:] or "done-cta"
             print(f"  confirm(retry scan): {detail}", flush=True)
+            disarm_checkin_response_watcher(page, watcher)
             return confirmed_done_result(detail, adapter=kind, action=action)
         if btn2 is not None:
             print(f"  retry CTA click: {used2}", flush=True)
@@ -497,9 +527,15 @@ async def _click_cta_and_confirm(
                 target=str(used2 or "dom-cta-retry")[:160],
                 attempted_at=datetime.now().isoformat(timespec="seconds"),
             )
+            disarm_checkin_response_watcher(page, watcher)
             return await _click_cta_and_confirm(
                 page, btn2, used2, adapter, action2, attempt=attempt + 1,
             )
+        if not reloaded_confirm:
+            reload_res = await _reload_and_rescan_confirm()
+            if reload_res is not None:
+                disarm_checkin_response_watcher(page, watcher)
+                return reload_res
 
     # 2026-12-14 no_confirm 定罪前最后核对:UI 确认可能被 toast 短暂/覆盖层/滚动
     # 位置吞掉,但站点自己的签到响应已回来(HTTP 2xx + success/checked_in_today)。

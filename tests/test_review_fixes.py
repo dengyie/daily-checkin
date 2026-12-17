@@ -1007,6 +1007,73 @@ class ReviewFixTests(unittest.TestCase):
 
         self.assertTrue(asyncio.run(m.captcha_blocking(Page())))
 
+    def test_turnstile_retry_start_button_detection_and_click(self):
+        m = load_runner("review_turnstile_start_btn")
+        clicked = []
+
+        class Locator(FakeLocator):
+            def __init__(self, selector):
+                self.selector = selector
+                self.first = self
+
+            async def count(self):
+                if "data-relay-turnstile-start" in self.selector:
+                    return 1
+                return 0
+
+            async def is_visible(self, **kwargs):
+                return "data-relay-turnstile-start" in self.selector
+
+            async def click(self, **kwargs):
+                clicked.append(self.selector)
+
+        class Page(FakePageWithFrames):
+            def __init__(self):
+                super().__init__([])
+
+            async def evaluate(self, *args, **kwargs):
+                return "profile preview without modal text"
+
+            def locator(self, selector):
+                return Locator(selector)
+
+        page = Page()
+        self.assertTrue(asyncio.run(m.captcha_dom_present(page)))
+        self.assertTrue(asyncio.run(m.interactive_captcha_dom_present(page)))
+        self.assertTrue(asyncio.run(m.captcha_blocking(page)))
+        self.assertTrue(asyncio.run(m.try_click_challenge_widgets(page)))
+        self.assertEqual(
+            clicked,
+            ["button[data-relay-turnstile-start]:not([hidden]):not([disabled])"],
+        )
+
+    def test_bare_start_auth_button_without_dialog_does_not_false_positive_block(self):
+        m = load_runner("review_bare_auth_btn")
+
+        class Locator(FakeLocator):
+            def __init__(self, selector):
+                self.selector = selector
+                self.first = self
+
+            async def count(self):
+                # 仅当选择器未限定在验证弹窗内直接匹配「开始认证」时才算命中，验证绝不误判普通资料按钮
+                parts = [p.strip() for p in self.selector.split(",")]
+                if any(p.startswith("button:has-text('开始认证')") for p in parts):
+                    return 1
+                return 0
+
+        class Page(FakePageWithFrames):
+            def __init__(self):
+                super().__init__([])
+
+            async def evaluate(self, *args, **kwargs):
+                return "个人资料 实名认证 开始认证"
+
+            def locator(self, selector):
+                return Locator(selector)
+
+        self.assertFalse(asyncio.run(m.captcha_blocking(Page())))
+
     def test_shield_pow_challenge_is_clicked(self):
         m = load_runner("review_shield_pow")
         calls = []

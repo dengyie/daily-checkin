@@ -1546,6 +1546,193 @@ class TestPostClickTurnstileModal(unittest.TestCase):
             asyncio.run(engine._run_site_with_timeout(flow(), 0.1, page))
         self.assertTrue(state["cancelled"])
 
+    def test_post_click_clicks_turnstile_start_button_immediately_and_avoids_paid_solve(self):
+        """turnstile-retry.js 显式执行按钮：进等待立即点开始人机验证，自愈窗内通过则零调用打码站。"""
+        clock = {"now": 0.0}
+        page = _HookPage()
+        start_clicked = {"ok": False}
+
+        async def fake_start(_page):
+            start_clicked["ok"] = True
+            return True
+
+        async def fake_awaiting(_page, after_click=False):
+            return "" if start_clicked["ok"] else "widget"
+
+        async def fake_text(*_a, **_k):
+            clock["now"] += 0.5
+            return "签到成功！获得 $0.25" if start_clicked["ok"] else ""
+
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=6.0), \
+                _modal_not_blocking(), \
+                mock.patch.object(confirm, "try_click_turnstile_start_button", fake_start), \
+                mock.patch.object(cf_solver, "awaiting_token", fake_awaiting), \
+                mock.patch.object(confirm, "page_text", fake_text), \
+                mock.patch.object(cf_solver, "solve_page_turnstile", mock.AsyncMock()) as solve, \
+                mock.patch.object(confirm.time, "monotonic", lambda: clock["now"]):
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=30.0, after_click=True))
+        self.assertIsNone(result)
+        self.assertTrue(start_clicked["ok"])
+        solve.assert_not_awaited()
+
+    def test_wait_out_captcha_preserves_remaining_budget_and_clicks_widgets_after_solver_timeout(self):
+        """打码站超时/失败时把求解占用的时间补回本地等待预算，并允许挑战控件继续尝试。"""
+        clock = {"now": 0.0}
+        page = _HookPage()
+        widget_clicks = []
+
+        async def fake_solve(_page, stage="post_click"):
+            clock["now"] += 60.0  # 打码站等待 60s 后超时
+            return cf_solver.SolverOutcome("failed", "turnstile", "pigeonw_timeout", elapsed_s=60.0)
+
+        async def fake_widget_click(_page):
+            widget_clicks.append(clock["now"])
+            return True
+
+        async def fake_awaiting(_page, after_click=False):
+            return "" if widget_clicks else "widget"
+
+        async def fake_text(*_a, **_k):
+            clock["now"] += 1.0
+            return "签到成功！获得 $0.25" if widget_clicks else ""
+
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=6.0), \
+                mock.patch.object(confirm, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(confirm, "_cf_gate_cleared", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(confirm, "try_click_turnstile_start_button", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(confirm, "try_click_challenge_widgets", fake_widget_click), \
+                mock.patch.object(cf_solver, "awaiting_token", fake_awaiting), \
+                mock.patch.object(confirm, "page_text", fake_text), \
+                mock.patch.object(cf_solver, "solve_page_turnstile", fake_solve), \
+                mock.patch.object(confirm.time, "monotonic", lambda: clock["now"]):
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=30.0, after_click=True))
+        self.assertIsNone(result)
+        self.assertEqual(len(widget_clicks), 1)
+        self.assertGreaterEqual(widget_clicks[0], 66.0)
+
+    def test_wait_turnstile_token_triggers_start_button_when_pending(self):
+        """点击前常驻 Turnstile 若使用 turnstile-retry.js，pending 态先点开始按钮再轮询。"""
+        page = mock.Mock()
+        page.evaluate = mock.AsyncMock(side_effect=["pending", "ready"])
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=30.0), \
+                mock.patch.object(dom_helpers, "try_click_turnstile_start_button",
+                                  mock.AsyncMock(return_value=True)) as start_btn, \
+                mock.patch.object(cf_solver, "solve_page_turnstile", mock.AsyncMock()) as solve:
+            self.assertTrue(asyncio.run(dom_helpers.wait_turnstile_token(page, max_s=12.0)))
+        start_btn.assert_awaited_once_with(page)
+        solve.assert_not_awaited()
+
+    def test_awaiting_token_stops_when_inline_widget_already_has_token(self):
+        """loxo/ajimage 形态：内嵌 Turnstile 通过后容器仍在 DOM，一旦 hasToken=True 就不再判 awaiting。"""
+        page = _HookPage(widgets=[{**_widget(seq=1), "hasToken": True}])
+        with self.fast():
+            self.assertEqual("", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+            page.state["widgets"][0]["hasToken"] = False
+            self.assertEqual("widget", asyncio.run(cf_solver.awaiting_token(page, after_click=True)))
+
+    def test_wait_turnstile_token_rechecks_after_solver_timeout(self):
+        """打码站 pre_click 超时 60s 后，仍继续用剩余预算轮询并在浏览器已出 token 时放行。"""
+        clock = {"now": 0.0}
+        states = iter(["pending", "pending", "ready"])
+        page = mock.Mock()
+
+        async def fake_eval(*_a, **_k):
+            clock["now"] += 1.0
+            return next(states, "ready")
+
+        async def fake_solve(*_a, **_k):
+            clock["now"] += 60.0
+            return cf_solver.SolverOutcome("failed", "turnstile", "pigeonw_timeout", elapsed_s=60.0)
+
+        page.evaluate = fake_eval
+        with self.fast(CF_SOLVER_PASSIVE_WAIT_S=1.0), \
+                mock.patch.object(dom_helpers, "try_click_turnstile_start_button", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(cf_solver, "solve_page_turnstile", fake_solve), \
+                mock.patch.object(dom_helpers.time, "monotonic", lambda: clock["now"]):
+            self.assertTrue(asyncio.run(dom_helpers.wait_turnstile_token(page, max_s=12.0)))
+
+    def test_turnstile_probe_recognizes_loading_script_and_container_before_hidden_input(self):
+        """loxo/ajimage 异步挂载 Turnstile：hidden input 尚未生成前，loading 脚本或容器也算 pending。"""
+        probe = dom_helpers._TURNSTILE_TOKEN_PROBE
+        self.assertIn(".turnstile-container", probe)
+        self.assertIn("typeof window.turnstile === 'undefined'", probe)
+
+    def test_wait_cta_ready_if_disabled_waits_for_turnstile_unlock(self):
+        """ajimage 形态：按钮初始 disabled 等 Turnstile，解锁后返回空串放行点击而非强点 disabled。"""
+        clock = {"now": 0.0}
+        state = {"disabled": True, "probe": "pending"}
+        page = mock.Mock()
+        page.evaluate = mock.AsyncMock(side_effect=lambda *_a, **_k: state["probe"])
+
+        class Btn:
+            async def is_disabled(self):
+                return state["disabled"]
+
+        async def fake_wait_ts(*_a, **_k):
+            state["probe"] = "ready"
+            state["disabled"] = False
+            return True
+
+        with self.fast(), \
+                mock.patch.object(dom_helpers, "already_done", mock.AsyncMock(return_value="")), \
+                mock.patch.object(dom_helpers, "wait_turnstile_token", fake_wait_ts), \
+                mock.patch.object(dom_helpers.time, "monotonic", lambda: clock["now"]):
+            res = asyncio.run(dom_helpers.wait_cta_ready_if_disabled(page, Btn(), ["done"]))
+        self.assertEqual(res, "")
+        self.assertFalse(state["disabled"])
+
+    def test_click_flow_reclicks_live_cta_without_reload_after_captcha_clears(self):
+        """loxo/ajimage 形态：点击过早触发后置人机等待，通过后不重载丢 token，直接点亮按钮完成签到。"""
+        adapter = engine.SiteAdapter("loxo", "https://loxo.cc/check-in", kind="browser",
+                                     sign_selectors=['button[data-testid="check-in-button"]'],
+                                     already_selectors=['[data-testid="check-in-today-done"]'])
+        page = _HookPage()
+        page.goto = mock.AsyncMock()
+        clicks = []
+        solved = {"done": False}
+
+        class Btn:
+            async def is_disabled(self):
+                return False
+
+            async def click(self, **_kw):
+                clicks.append(solved["done"])
+
+        async def fake_wait_out(*_a, **_k):
+            solved["done"] = True
+            return None
+
+        async def fake_text(*_a, **_k):
+            # 第一次点击在 Turnstile 前未产生确认；第二次（无重载直点）后产生确认
+            return "今日已签到" if (len(clicks) >= 2 and solved["done"]) else ""
+
+        with self.fast(), \
+                mock.patch.object(engine, "wait_turnstile_token", mock.AsyncMock(return_value=True)), \
+                mock.patch.object(engine, "wait_cta_ready_if_disabled", mock.AsyncMock(return_value="")), \
+                mock.patch.object(engine, "dismiss_obstructing_dialogs", mock.AsyncMock()), \
+                mock.patch.object(engine, "maybe_select_fengwind_validity", mock.AsyncMock()), \
+                mock.patch.object(engine, "handle_post_click_dialogs_if_needed", mock.AsyncMock()), \
+                mock.patch.object(engine, "lucky_flip_if_needed", mock.AsyncMock(return_value=None)), \
+                mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")), \
+                mock.patch.object(engine, "captcha_blocking", mock.AsyncMock(return_value=False)), \
+                mock.patch.object(engine, "page_text", fake_text), \
+                mock.patch.object(engine, "wait_out_captcha", fake_wait_out), \
+                mock.patch.object(engine, "wait_for_any_visible",
+                                  mock.AsyncMock(return_value=(Btn(), 'button[data-testid="check-in-button"]'))):
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))
+            result = asyncio.run(engine._click_cta_and_confirm(
+                page, Btn(), 'button[data-testid="check-in-button"]', adapter,
+                engine.ActionEvidence(kind="dom_click", target='button[data-testid="check-in-button"]'),
+            ))
+        self.assertTrue(result.ok)
+        self.assertEqual(clicks, [False, True])
+        page.goto.assert_not_awaited()  # 绝不重载销毁刚解出的 Turnstile token
+
 
 class _FlowLocator:
     """darkforger 流程的 locator 桩：可见性随 state 翻转，点「确认签到」算提交。"""

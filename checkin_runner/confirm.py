@@ -148,6 +148,20 @@ def has_interactive_captcha(text: str, url: str = "") -> bool:
     return False
 
 
+_TURNSTILE_START_DOM_SELECTORS = (
+    "button[data-relay-turnstile-start]:not([hidden])",
+    "button:has-text('开始人机验证'):not([hidden])",
+    "button:has-text('重新进行人机验证'):not([hidden])",
+    "button:has-text('再次进行人机验证'):not([hidden])",
+    "[role='dialog']:has-text('验证') button:has-text('开始认证'):not([hidden])",
+    ".semi-modal:has-text('验证') button:has-text('开始认证'):not([hidden])",
+)
+
+_TURNSTILE_START_CLICK_SELECTORS = tuple(f"{sel}:not([disabled])" for sel in _TURNSTILE_START_DOM_SELECTORS)
+
+_TURNSTILE_START_DOM_CSS = ", ".join(_TURNSTILE_START_DOM_SELECTORS)
+
+
 async def captcha_dom_present(page) -> bool:
     """DOM-level captcha widgets (iframe / widget root).
 
@@ -180,7 +194,8 @@ async def captcha_dom_present(page) -> bool:
             # in-page captcha modals (随想 dash-turnstile-modal; Tencent turing popup)
             "[class*='turnstile-modal'], .captcha-card, [class*='captcha-card'], "
             ".captcha-panel, [class*='captcha-panel'], "
-            "button:has-text('点击完成安全验证'), button:has-text('完成安全验证')"
+            "button:has-text('点击完成安全验证'), button:has-text('完成安全验证'), "
+            + _TURNSTILE_START_DOM_CSS
         ).count() > 0:
             return True
     except Exception:
@@ -205,7 +220,8 @@ async def interactive_captcha_dom_present(page) -> bool:
             ".pow-captcha, "
             "[role='dialog']:has-text('安全验证'):has-text('刷新验证码'), "
             ".semi-modal:has-text('安全验证'):has-text('刷新验证码'), "
-            "button:has-text('点击完成安全验证'), button:has-text('完成安全验证')"
+            "button:has-text('点击完成安全验证'), button:has-text('完成安全验证'), "
+            + _TURNSTILE_START_DOM_CSS
         ).count() > 0
     except Exception:
         return False
@@ -252,11 +268,30 @@ async def captcha_blocking(page) -> bool:
     return False
 
 
+async def try_click_turnstile_start_button(page) -> bool:
+    """Click an explicit Turnstile trigger button (e.g. turnstile-retry.js) when visible and enabled."""
+    for sel in _TURNSTILE_START_CLICK_SELECTORS:
+        try:
+            loc = page.locator(sel).first
+            if await loc.is_visible(timeout=250):
+                try:
+                    await loc.click(timeout=1500)
+                except Exception:
+                    await loc.click(timeout=1500, force=True)
+                await asyncio.sleep(0.4)
+                return True
+        except Exception:
+            continue
+    return False
+
+
 async def try_click_challenge_widgets(page) -> bool:
     """
     Best-effort click CF Turnstile / common checkbox challenges.
     Cannot solve image hCaptcha — only checkbox-style when reachable.
     """
+    if await try_click_turnstile_start_button(page):
+        return True
     clicked = False
     for sel in (
         '.pow-icon',
@@ -396,6 +431,7 @@ async def wait_out_captcha(
     deadline = started + max_s
     render_deadline = started + max(max_s, _cfg.CF_SOLVER_RENDER_WAIT_S)
     last_click = 0.0
+    last_start_click = -4.0
     last_log = -10.0
     solver_tried = False
     solved_seq = None
@@ -412,17 +448,25 @@ async def wait_out_captcha(
     try:
         while time.monotonic() < deadline:
             elapsed = time.monotonic() - started
+            if elapsed - last_start_click >= 4.0:
+                if await try_click_turnstile_start_button(page):
+                    print(f"  turnstile start click @{elapsed:.0f}s", flush=True)
+                    last_click = elapsed
+                last_start_click = elapsed
             if elapsed - last_click >= 6.0:
-                # 等 Turnstile token 的弹窗且打码站可用：不点验证控件——被动窗口一到就交给
+                # 等 Turnstile token 的弹窗且打码站可用（尚未失败）：不点 iframe 验证控件——被动窗口一到就交给
                 # 打码站，不排在点击尝试后面（挑战 iframe 跳转时那些 locator 调用会拖好几秒）。
-                if awaiting and cf_solver.enabled():
+                if awaiting and cf_solver.enabled() and not solver_tried:
                     last_click = elapsed
                 else:
                     if await try_click_challenge_widgets(page):
                         print(f"  captcha widget click @{elapsed:.0f}s", flush=True)
                     last_click = elapsed
             if after_click and cf_solver.lazy_modal_enabled():
+                prev_awaiting = awaiting
                 awaiting = await cf_solver.awaiting_token(page, after_click=True)
+                if prev_awaiting == "loading" and awaiting == "widget":
+                    last_start_click = -4.0
             # cf_clearance 只清整站质询，不满足点击后显式 Turnstile 弹窗（after_click / awaiting），
             # 且页外既有的旧 cf_clearance 只有发生刷新时才算刚通关。
             cf_cleared = False
@@ -462,18 +506,30 @@ async def wait_out_captcha(
                 and cf_solver.enabled()
                 and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S
             ):
+                solve_started = started + elapsed
                 outcome = await cf_solver.solve_page_turnstile(page, stage="post_click")
+                solve_spent = max(0.0, time.monotonic() - solve_started)
                 # 控件没渲染出来就没发起购买：不算试过，下一轮接着看（Cloudflare 慢时
                 # api.js 要好几秒才加载完）。其余结果（已解 / 失败 / 被闸挡）都只来一次。
-                if not (
+                widget_missing = (
                     isinstance(outcome, cf_solver.SolverOutcome) and outcome.widget_missing
-                ):
+                )
+                if not widget_missing:
                     solver_tried = True
                 if outcome.ok:
                     solved_seq = outcome.seq
                     # 喂入后再给应用 15s 发带 token 的请求并渲染业务确认。
                     deadline = max(deadline, time.monotonic() + 15.0)
                     await asyncio.sleep(1.0)
+                    continue
+                if not widget_missing and solve_spent > 0.0:
+                    # 打码站失败/超时：把求解占用的耗时补回本地等待预算，让浏览器挑战控件
+                    # （或按钮重试）有机会在剩余预算内跑完。
+                    deadline += solve_spent
+                    render_deadline += solve_spent
+                    last_click = -6.0
+                    last_start_click = -4.0
+                    await asyncio.sleep(0.5)
                     continue
             if solved_seq is not None and await cf_solver.turnstile_re_rendered_after(page, solved_seq):
                 print("  cf-solver: site rejected the solved token (widget re-rendered)", flush=True)

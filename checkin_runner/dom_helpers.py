@@ -7,12 +7,17 @@ import time
 from checkin_runner import cf_solver
 from checkin_runner import config as _cfg
 from checkin_runner.config import (
+    CAPTCHA_WAIT_S,
     POLL_TURNSTILE_S,
     TURNSTILE_TOKEN_WAIT_S,
 )
 from checkin_runner.confirm import (
+    already_done,
+    captcha_blocking,
     looks_logged_out,
     page_text,
+    try_click_turnstile_start_button,
+    wait_out_captcha,
 )
 from checkin_runner.predicates import (
     is_catvideo_site,
@@ -21,7 +26,19 @@ from checkin_runner.predicates import (
 # Probe for a populated, *visible* Cloudflare Turnstile token.
 _TURNSTILE_TOKEN_PROBE = """() => {
   const ins = [...document.querySelectorAll('[name="cf-turnstile-response"]')];
-  if (!ins.length) return 'none';
+  if (!ins.length) {
+    const hasScript = !!document.querySelector('script[src*="challenges.cloudflare.com/turnstile"]');
+    const loadingApi = hasScript && typeof window.turnstile === 'undefined';
+    const pendingHost = [...document.querySelectorAll('.cf-turnstile, .turnstile-container, [data-sitekey]')].some((el) => {
+      if (el.hasAttribute('data-sitekey')) {
+        const k = String(el.getAttribute('data-sitekey') || '');
+        if (!/^[0-9]x/.test(k) && !el.classList.contains('cf-turnstile')) return false;
+      }
+      const r = el.getBoundingClientRect();
+      return el.offsetParent !== null || r.width > 0 || r.height > 0;
+    });
+    return (loadingApi || pendingHost) ? 'pending' : 'none';
+  }
   for (const el of ins) {
     const box = el.closest('.turnstile-box, .cf-turnstile') || el.parentElement;
     const r = box ? box.getBoundingClientRect() : {width: 0, height: 0};
@@ -66,18 +83,83 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
         return True  # can't introspect → don't block the click
     if state != "pending":
         return True  # 'none' (no widget) and 'ready' are both safe to click
+    await try_click_turnstile_start_button(page)
     started = time.monotonic()
     if cf_solver.enabled():
         # 被动优先：先给本机 widget 一个自愈窗口（成功即计费，不轻易调白鸽）。
         if await _poll_turnstile_ready(page, started, min(max_s, _cfg.CF_SOLVER_PASSIVE_WAIT_S)):
             return True
+        solve_started = time.monotonic()
         outcome = await cf_solver.solve_page_turnstile(page, stage="pre_click")
+        solve_spent = max(0.0, time.monotonic() - solve_started)
         if outcome.ok:
             return True
+        # 打码站失败/超时时把其耗时从被动预算中扣除，避免直接跳过剩余自愈等待。
+        if not (isinstance(outcome, cf_solver.SolverOutcome) and outcome.widget_missing):
+            started += solve_spent
     if await _poll_turnstile_ready(page, started, max_s):
         return True
+    try:
+        if await page.evaluate(_TURNSTILE_TOKEN_PROBE) == "ready":
+            return True
+    except Exception:
+        pass
     print(f"  turnstile token still empty after {max_s:.0f}s — clicking anyway", flush=True)
     return False
+
+
+async def wait_cta_ready_if_disabled(
+    page,
+    btn,
+    already_selectors: list[str],
+    *,
+    trusted_already: bool = False,
+) -> str:
+    """Wait for a disabled CTA button to unlock when gated by hydration or Turnstile.
+
+    Returns ``""`` when safe to click, ``"DONE:<sig>"`` if the page flipped to
+    already-done while waiting, or ``"INTERACTIVE"`` if captcha still blocks.
+    """
+    try:
+        if not await btn.is_disabled():
+            return ""
+    except Exception:
+        return ""
+    # Wait briefly for async hydration / Turnstile script insertion before clicking.
+    deadline = time.monotonic() + min(TURNSTILE_TOKEN_WAIT_S, 12.0)
+    non_ts_deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        done_sig = await already_done(page, already_selectors, trusted_already=trusted_already)
+        if done_sig:
+            return f"DONE:{done_sig}"
+        try:
+            probe = await page.evaluate(_TURNSTILE_TOKEN_PROBE)
+        except Exception:
+            probe = "none"
+        if probe == "pending":
+            await wait_turnstile_token(page, max_s=max(2.0, deadline - time.monotonic()))
+        try:
+            if not await btn.is_disabled():
+                return ""
+        except Exception:
+            return ""
+        if await captcha_blocking(page) or await cf_solver.awaiting_token(page):
+            cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0))
+            if cap == "INTERACTIVE":
+                return "INTERACTIVE"
+            done_sig = await already_done(page, already_selectors, trusted_already=trusted_already)
+            if done_sig:
+                return f"DONE:{done_sig}"
+            try:
+                if not await btn.is_disabled():
+                    return ""
+            except Exception:
+                return ""
+            return "INTERACTIVE" if await captcha_blocking(page) else ""
+        if probe == "none" and time.monotonic() >= non_ts_deadline:
+            break
+        await asyncio.sleep(0.5)
+    return ""
 
 
 # Some new-api consoles open an announcement dialog on every load (cngov's

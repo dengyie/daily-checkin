@@ -242,8 +242,19 @@ TURNSTILE_STATE_JS = """() => {
   const widgets = [];
   for (const w of reg.widgets) {
     if (gone(w.el)) continue;
+    let hasToken = false;
+    try {
+      const root = typeof w.el === 'string' ? document.querySelector(w.el) : w.el;
+      const inp = root && typeof root.querySelector === 'function'
+        ? root.querySelector('[name="cf-turnstile-response"]') : null;
+      if (inp && inp.value) hasToken = true;
+      if (!hasToken && window.turnstile && typeof window.turnstile.getResponse === 'function' && w.widgetId) {
+        if (window.turnstile.getResponse(w.widgetId)) hasToken = true;
+      }
+    } catch (e) {}
     widgets.push({ seq: w.seq, sitekey: w.sitekey, action: w.action, cdata: w.cdata,
-                   hasCallback: typeof w.callback === 'function', visible: visible(w.el) });
+                   hasCallback: typeof w.callback === 'function', visible: visible(w.el),
+                   hasToken });
   }
   // apiSeen：页面上是否出现过 api.js 脚本标签（排查「挂钩装了但没记录到 widget」）。
   return { hooked: true, widgets, apiSeen: reg.apiSeen || 0 };
@@ -497,6 +508,10 @@ async def awaiting_token(page, *, after_click: bool = False) -> str:
                 continue
             if int(w.get("seq") or 0) <= floor:
                 break
+            # Widget stays mounted on inline Turnstile pages (loxo/ajimage) after passing;
+            # once a token is present it is no longer awaiting verification.
+            if w.get("hasToken"):
+                return ""
             if w.get("hasCallback"):
                 return "widget"
     loading = await _eval(page, TURNSTILE_LOADING_JS)
