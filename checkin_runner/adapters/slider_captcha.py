@@ -1403,7 +1403,10 @@ async def xmiaom_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
             return confirmed_done_result("已签到", adapter=kind)
 
     already_sig = await already_done(
-        page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+        page,
+        adapter.already_selectors,
+        trusted_already=adapter.trusted_already_selectors,
+        sign_selectors=adapter.sign_selectors,
     )
     if already_sig:
         print(f"  xmiaom: already checked in ({already_sig})", flush=True)
@@ -1480,7 +1483,10 @@ async def xmiaom_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
 
     # 兜底再次判断
     already_final = await already_done(
-        page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+        page,
+        adapter.already_selectors,
+        trusted_already=adapter.trusted_already_selectors,
+        sign_selectors=adapter.sign_selectors,
     )
     if already_final:
         return confirmed_done_result(already_final, adapter=kind, action=action)
@@ -1755,7 +1761,10 @@ async def jianzhile_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
             return confirmed_done_result("已签到", adapter=kind)
 
     already_sig = await already_done(
-        page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+        page,
+        adapter.already_selectors,
+        trusted_already=adapter.trusted_already_selectors,
+        sign_selectors=adapter.sign_selectors,
     )
     if already_sig:
         print(f"  jianzhile: already checked in ({already_sig})", flush=True)
@@ -1885,7 +1894,10 @@ async def jianzhile_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
 
     # 兜底再次判断
     already_final = await already_done(
-        page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+        page,
+        adapter.already_selectors,
+        trusted_already=adapter.trusted_already_selectors,
+        sign_selectors=adapter.sign_selectors,
     )
     if already_final:
         return confirmed_done_result(already_final, adapter=kind, action=action)

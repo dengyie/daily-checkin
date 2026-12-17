@@ -848,7 +848,6 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
             'text=0次机会',
             'button:has-text("0次机会")',
             'text=明日再来',
-            'text=保底进度',
         ],
     ),
     # glados(glados.rocks/console/checkin, GLaDOS 控制台每日签到)—— 2026-09-30 接入。

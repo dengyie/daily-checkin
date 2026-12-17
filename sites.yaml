@@ -983,7 +983,6 @@ sites:
       - 'text=0次机会'
       - 'button:has-text("0次机会")'
       - 'text=明日再来'
-      - 'text=保底进度'
   # ultrarouter.org(Ultra Router · 艺の公益站):New API 克隆。
   # 2026-09 GitHub OAuth 被站方移除(/sign-in 只剩「使用 LinuxDo 继续」, 所以改为
   # 单账号 LinuxDo -> yourhandle 签到)。专属 ultrarouter_checkin 流程按 kind 分发。

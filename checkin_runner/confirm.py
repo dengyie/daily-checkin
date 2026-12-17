@@ -756,13 +756,31 @@ def is_valid_checkin_confirm(text: str) -> bool:
         lambda m: re.sub(r"已签到|已领取", "日历状态", m.group(0)),
         t,
     )
+    # Calendar legend without explicit「签到日历」title: standalone legend lines
+    # "已签到" / "未签到" adjacent to bare "今天"/"今日" (no reward like "+$..." on
+    # that line — qingniaocoding 2026-12-17实证; real card has "今天 +$2.85").
+    weak_text = re.sub(
+        r"(?m)^[ \t]*(?:[●•▪■□✓]\s*)?(?:已签到|已领取)[ \t]*\n"
+        r"(?:[ \t]*(?:[●•▪■□]\s*)?(?:未签到|未领取|缺签)[ \t]*\n)?"
+        r"[ \t]*(?:[●•▪■□]\s*)?今(?:天|日)[ \t]*$",
+        "日历状态\n今天",
+        weak_text,
+    )
+    weak_text = re.sub(
+        r"(?m)^[ \t]*(?:[●•▪■□]\s*)?今(?:天|日)[ \t]*\n"
+        r"(?:[ \t]*(?:[●•▪■□]\s*)?(?:未签到|未领取|缺签)[ \t]*\n)?"
+        r"[ \t]*(?:[●•▪■□✓]\s*)?(?:已签到|已领取)[ \t]*$",
+        "今天\n日历状态",
+        weak_text,
+    )
     weak_text = re.sub(
         r"(?:尚未|没有|还未|请先|未能|未)(?:今日|今天)?(?:已签到|已签|已领取|签到成功)",
         "未签状态",
         weak_text,
     )
     weak_text = re.sub(
-        r"今日(?:的)?(?:签到)?奖励已领取?完(?:，|。|,|\s|$)[^\n]*"
+        r"今日(?:的)?(?:签到|活动)?(?:奖励|额度|名额)?已领(?:取)?(?:完|满|上限)[^\n]*"
+        r"|今日已签(?:到)?(?:完|满|上限)[^\n]*"
         r"|今日已发放（?已领完）?"
         r"|已领取完"
         r"|Today's\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed[^\n]*",
@@ -772,7 +790,11 @@ def is_valid_checkin_confirm(text: str) -> bool:
     )
     if any(k in weak_text for k in WEAK_NEED_TODAY):
         if re.search(r"今日|今天|today", weak_text, re.I):
-            if re.search(r"今日已签|今天已签|今日签到成功|今天签到成功|今日已领取", weak_text):
+            if re.search(
+                r"今日已签(?!到?\s*(?:上限|满|完))|今天已签(?!到?\s*(?:上限|满|完))"
+                r"|今日签到成功|今天签到成功|今日已领取(?!完|上限|满|空)",
+                weak_text,
+            ):
                 return True
             # same-line nearby
             if re.search(
@@ -1703,28 +1725,69 @@ async def scan_done_dom_signal(page) -> str:
     return ""
 
 
-async def _enabled_sign_cta_visible(page) -> bool:
-    """True when an ENABLED 立即签到/立即打卡 button is on the page.
+_NON_SIGN_NAV_COMPACT = frozenset({
+    "每日签到",
+    "签到记录",
+    "签到规则",
+    "签到说明",
+    "签到日历",
+    "签到与奖励",
+    "累计签到",
+})
 
-    An enabled sign CTA is the site's own declaration that today's check-in is
+
+async def _enabled_sign_cta_visible(
+    page,
+    sign_selectors: list[str] | tuple[str, ...] | None = None,
+) -> bool:
+    """True when an ENABLED check-in CTA is on the page.
+
+    An enabled sign CTA is the site's own declaration that today's action is
     still open — authoritative over any bare ``text=`` substring match (zerocat
-    2026-10-27: 常驻日历说明「点选已签到日期，查看奖励」被 text=已签到 命中,
-    trusted_already 盲回退把它当成已签态 → 未签日恒假 ALREADY). A genuinely
-    done page flips or removes the CTA; if some site kept it enabled while
-    done, the suppressed already-signal merely falls through to a click.
+    2026-10-27: 常驻日历说明「点选已签到日期，查看奖励」被 text=已签到 命中;
+    arkengine 大转盘 / cloudstudio / teleai 2026-12-17: 非「立即签到」站点的
+    「转一次 / 领取奖励 / 立即领取」按钮被硬编码默认列表漏过). Checks both the
+    default CTAs and the caller's ``sign_selectors`` while filtering out nav tabs
+    and done-state labels.
     """
-    for sel in ('button:has-text("立即签到")', 'button:has-text("立即打卡")'):
+    candidates: list[str] = ['button:has-text("立即签到")', 'button:has-text("立即打卡")']
+    if sign_selectors:
+        for sel in sign_selectors:
+            s = (sel or "").strip()
+            if s and s not in candidates:
+                candidates.append(s)
+    for sel in candidates:
         try:
             loc = page.locator(sel).first
-            if await loc.is_visible(timeout=300) and not await loc.is_disabled():
-                return True
+            if not await loc.is_visible(timeout=300):
+                continue
+            try:
+                disabled = bool(await loc.is_disabled())
+            except Exception:
+                disabled = False
+            if disabled:
+                continue
+            try:
+                lab = (await loc.inner_text(timeout=300) or "").strip()
+            except Exception:
+                lab = ""
+            if lab:
+                if len(lab) > 40 or done_button_signal(lab, False):
+                    continue
+                if re.sub(r"\s+", "", lab) in _NON_SIGN_NAV_COMPACT:
+                    continue
+            return True
         except Exception:
             continue
     return False
 
 
 async def already_done(
-    page, already_selectors: list[str], *, trusted_already: bool = False
+    page,
+    already_selectors: list[str],
+    *,
+    trusted_already: bool = False,
+    sign_selectors: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """
     Return non-empty confirm/detail signal if already checked in, else "".
@@ -1775,7 +1838,7 @@ async def already_done(
                 body_sig = confirm_signal(body)
                 if body_sig:
                     return body_sig
-                if await _enabled_sign_cta_visible(page):
+                if await _enabled_sign_cta_visible(page, sign_selectors=sign_selectors):
                     continue
                 return f"sel:{sel}"
             # text selectors still need body confirm for weak labels

@@ -114,6 +114,7 @@ async def wait_cta_ready_if_disabled(
     already_selectors: list[str],
     *,
     trusted_already: bool = False,
+    sign_selectors: list[str] | tuple[str, ...] | None = None,
 ) -> str:
     """Wait for a disabled CTA button to unlock when gated by hydration or Turnstile.
 
@@ -129,7 +130,12 @@ async def wait_cta_ready_if_disabled(
     deadline = time.monotonic() + min(TURNSTILE_TOKEN_WAIT_S, 12.0)
     non_ts_deadline = time.monotonic() + 3.0
     while time.monotonic() < deadline:
-        done_sig = await already_done(page, already_selectors, trusted_already=trusted_already)
+        done_sig = await already_done(
+            page,
+            already_selectors,
+            trusted_already=trusted_already,
+            sign_selectors=sign_selectors,
+        )
         if done_sig:
             return f"DONE:{done_sig}"
         try:
@@ -147,7 +153,12 @@ async def wait_cta_ready_if_disabled(
             cap = await wait_out_captcha(page, min(CAPTCHA_WAIT_S, 40.0))
             if cap == "INTERACTIVE":
                 return "INTERACTIVE"
-            done_sig = await already_done(page, already_selectors, trusted_already=trusted_already)
+            done_sig = await already_done(
+                page,
+                already_selectors,
+                trusted_already=trusted_already,
+                sign_selectors=sign_selectors,
+            )
             if done_sig:
                 return f"DONE:{done_sig}"
             try:

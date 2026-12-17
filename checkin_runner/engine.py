@@ -276,7 +276,10 @@ async def _postclick_blocked(page, adapter: SiteAdapter) -> bool:
         if is_valid_checkin_confirm(await page_text(page, 900)):
             return False
         return not await already_done(
-            page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+            page,
+            adapter.already_selectors,
+            trusted_already=adapter.trusted_already_selectors,
+            sign_selectors=adapter.sign_selectors,
         )
     except Exception:
         return False
@@ -345,6 +348,7 @@ async def _click_cta_and_confirm(
         prep = await wait_cta_ready_if_disabled(
             page, btn, adapter.already_selectors,
             trusted_already=adapter.trusted_already_selectors,
+            sign_selectors=adapter.sign_selectors,
         )
         if prep.startswith("DONE:"):
             detail = prep[5:] or "done-before-click"
@@ -439,7 +443,10 @@ async def _click_cta_and_confirm(
                 transition="PENDING_TO_DONE", attribution="runner",
             )
         already_sig = await already_done(
-            page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+            page,
+            adapter.already_selectors,
+            trusted_already=adapter.trusted_already_selectors,
+            sign_selectors=adapter.sign_selectors,
         )
         if already_sig:
             print(f"  confirm(already): {already_sig}", flush=True)
@@ -490,7 +497,10 @@ async def _click_cta_and_confirm(
                         transition="PENDING_TO_DONE", attribution="runner",
                     )
                 already_r = await already_done(
-                    page, adapter.already_selectors, trusted_already=adapter.trusted_already_selectors
+                    page,
+                    adapter.already_selectors,
+                    trusted_already=adapter.trusted_already_selectors,
+                    sign_selectors=adapter.sign_selectors,
                 )
                 if already_r:
                     print(f"  confirm(already after reload): {already_r}", flush=True)
@@ -896,7 +906,10 @@ async def legacy_checkin_on_page(
 
         await dismiss_obstructing_dialogs(page, stage="pre_already")
         already_sig = await already_done(
-            page, already_selectors, trusted_already=adapter.trusted_already_selectors
+            page,
+            already_selectors,
+            trusted_already=adapter.trusted_already_selectors,
+            sign_selectors=sign_selectors,
         )
         if already_sig:
             # lucky0625:已签到但尚未翻四叶草 → 补播翻卡动作。
@@ -960,7 +973,10 @@ async def legacy_checkin_on_page(
             if btn is None:
                 # Late-rendered done UI (林夕: 今日已签到 non-CTA) — recheck before fail
                 already_sig = await already_done(
-                    page, already_selectors, trusted_already=adapter.trusted_already_selectors
+                    page,
+                    already_selectors,
+                    trusted_already=adapter.trusted_already_selectors,
+                    sign_selectors=sign_selectors,
                 )
                 if already_sig:
                     print(f"  already after no CTA: {already_sig}", flush=True)
@@ -974,7 +990,10 @@ async def legacy_checkin_on_page(
                     )
                 # one more done scan after captcha wait (DOM may settle)
                 already_sig = await already_done(
-                    page, already_selectors, trusted_already=adapter.trusted_already_selectors
+                    page,
+                    already_selectors,
+                    trusted_already=adapter.trusted_already_selectors,
+                    sign_selectors=sign_selectors,
                 )
                 if already_sig:
                     print(f"  already after captcha wait: {already_sig}", flush=True)

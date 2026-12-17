@@ -1845,6 +1845,14 @@ ABNT_ALREADY_SELECTORS = NEWAPI_ALREADY_SELECTORS
 ABNT_DONE_INDICATORS = ("今日已签到", "签到成功", "今天已签", "已签到")
 
 
+def _abnt_done_text_matched(text: str) -> bool:
+    """Match abnt done indicators without letting bare calendar 「已签到」 beat a live 「立即签到」 CTA."""
+    t = text or ""
+    if any(ind in t for ind in ABNT_DONE_INDICATORS if ind != "已签到"):
+        return True
+    return "已签到" in t and "立即签到" not in t
+
+
 async def _abnt_close_stale_tabs(page, browser=None):
     """关掉历史残留的 abnt 回跳/登录 tab, 免干扰本轮 SSO target 选取。"""
     if browser is None:
@@ -1914,7 +1922,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
     if block0:
         reason, detail = block0
         return fail_result(reason, detail=detail, adapter=kind)
-    has_done = any(ind in text0 for ind in ABNT_DONE_INDICATORS)
+    has_done = _abnt_done_text_matched(text0)
     if has_done:
         return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
 
@@ -1946,7 +1954,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
                         pass
         if not btn:
             recheck = await page_text(page, 1200)
-            if any(ind in recheck for ind in ABNT_DONE_INDICATORS):
+            if _abnt_done_text_matched(recheck):
                 return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
             return fail_result("no_button", detail=(await page_text(page, 120))[:80], adapter="abnt", stage="confirm")
 
@@ -2053,7 +2061,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
                 after = await page_text(page, 4000)
             except Exception:
                 after = ""
-            if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+            if _abnt_done_text_matched(after) or (
                 "立即签到" not in after and is_valid_checkin_confirm(after)
             ):
                 return confirmed_done_result(
@@ -2086,7 +2094,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
                     after = await page_text(page, 4000)
                 except Exception:
                     after = ""
-                if any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+                if _abnt_done_text_matched(after) or (
                     "立即签到" not in after and is_valid_checkin_confirm(after)
                 ):
                     return confirmed_done_result(
@@ -2103,7 +2111,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
             await _abnt_goto_profile(page)
             after = await page_text(page, 4000)
             checked, api_detail = await _abnt_api_checked_today()
-            if checked or any(ind in after for ind in ABNT_DONE_INDICATORS) or (
+            if checked or _abnt_done_text_matched(after) or (
                 "立即签到" not in after and is_valid_checkin_confirm(after)
             ):
                 return confirmed_done_result(

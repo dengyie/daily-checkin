@@ -2031,6 +2031,138 @@ class DailyCheckinRegressionTests(unittest.TestCase):
         self.assertTrue(confirm.is_valid_checkin_confirm(genuine_done))
         self.assertIsNone(confirm.classify_page_block(genuine_done, "https://gy.linuxdo.si/profile"))
 
+    def test_qingniaocoding_calendar_legend_never_triggers_today_weak_false_positive(self):
+        from checkin_runner import confirm
+
+        qingniao_unsigned = (
+            "每日签到\n立即签到\n2026 年 12 月\n日\n一\n二\n三\n四\n五\n六\n"
+            "1\n+$0.9155\n15\n+$1.04\n16\n17\n18\n"
+            "每日额度 $1 ~ $1.1\n已签到\n今天\n\n签到额度当天 24 点前有效\n\n累计签到\n28 天"
+        )
+        self.assertFalse(confirm.is_valid_checkin_confirm(qingniao_unsigned))
+        self.assertEqual(confirm.confirm_signal(qingniao_unsigned), "")
+
+        for variant in (
+            "每日签到\n● 已签到\n● 今天\n点击日历日期",
+            "每日签到\n已签到\n未签到\n今日\n说明",
+            "每日签到\n今天\n已签到\n累计签到 3 天",
+        ):
+            self.assertFalse(confirm.is_valid_checkin_confirm(variant), variant)
+            self.assertEqual(confirm.confirm_signal(variant), "", variant)
+
+        # Genuine checked-in card (with reward on the 今天 line) and toast still confirm
+        self.assertTrue(confirm.is_valid_checkin_confirm("每日签到\n已签到\n今天 +$2.85\n累计签到\n12 天"))
+        self.assertTrue(confirm.is_valid_checkin_confirm("签到成功！获得 $1.04"))
+
+    def test_strong_patterns_reject_daily_exhausted_variants(self):
+        from checkin_runner import confirm
+
+        for exhausted in (
+            "今日已领取完",
+            "今日已领取完毕，明日再来",
+            "今日已领取上限",
+            "今日已签到上限",
+            "今日已签满",
+        ):
+            self.assertFalse(confirm.is_valid_checkin_confirm(exhausted), exhausted)
+            self.assertEqual(confirm.confirm_signal(exhausted), "", exhausted)
+
+        # Legitimate claimed copy still works (and fengwind bonus-exhausted + base claim toast works)
+        self.assertTrue(confirm.is_valid_checkin_confirm("今日已领取 $1.00"))
+        self.assertTrue(confirm.is_valid_checkin_confirm("今日加成额度已发完，仍可领取基础额度\n签到成功"))
+        self.assertIsNone(confirm.classify_page_block("今日加成额度已发完，仍可领取基础额度", "https://api-welfalre.fengwind.com/"))
+
+    def test_already_done_respects_site_sign_selectors_against_broad_already(self):
+        import yaml
+        from checkin_runner import confirm
+        from checkin_runner.builtin_catalog import _BUILTIN_SITE_ADAPTERS
+        from tests._support import make_fake_selector_page
+
+        # arkengine 大转盘 catalog must not include permanent 'text=保底进度' in already_selectors
+        data = yaml.safe_load((ROOT / "sites.yaml").read_text(encoding="utf-8"))
+        wheel_yaml = next(e for e in data["sites"] if e.get("name") == "arkengine 大转盘")
+        self.assertNotIn("text=保底进度", wheel_yaml.get("already") or [])
+        wheel_builtin = next(a for a in _BUILTIN_SITE_ADAPTERS if a.name == "arkengine 大转盘")
+        self.assertNotIn("text=保底进度", wheel_builtin.already_selectors)
+
+        # Runtime guard: enabled site-specific sign CTA suppresses broad sel:... false ALREADY
+        wheel_page = make_fake_selector_page(
+            "幸运转盘\n1\n次机会\n转一次\n剩 1 次\n保底进度 · 再转 1 次必得大奖",
+            {
+                "text=0次机会": dict(count=1, visible=True, disabled=False, label="0次机会"),
+                'button:has-text("转一次")': dict(count=1, visible=True, disabled=False, label="转一次\n剩 1 次"),
+            },
+        )
+        self.assertEqual(
+            asyncio.run(confirm.already_done(
+                wheel_page, ["text=0次机会"], trusted_already=True,
+                sign_selectors=['button:has-text("转一次")', 'button:has-text("次机会")'],
+            )),
+            "",
+        )
+
+        cloudstudio_page = make_fake_selector_page(
+            "完成任务送机时\n每日签到\n+2\n领取奖励",
+            {
+                "text=已签到": dict(count=1, visible=True, disabled=False, label="已签到图例"),
+                'button:has-text("领取奖励")': dict(count=1, visible=True, disabled=False, label="领取奖励"),
+            },
+        )
+        self.assertEqual(
+            asyncio.run(confirm.already_done(
+                cloudstudio_page, ["text=已签到"], trusted_already=True,
+                sign_selectors=['button:has-text("领取奖励")'],
+            )),
+            "",
+        )
+
+        # Nav/metadata tab labeled "每日签到" must NOT block genuine sel:text=已签到 when CTA is gone
+        nav_only_done = make_fake_selector_page(
+            "每日签到",
+            {
+                "text=已签到": dict(count=1, visible=True, disabled=False, label="已签到"),
+                'button:has-text("签到")': dict(count=1, visible=True, disabled=False, label="每日签到"),
+            },
+        )
+        self.assertEqual(
+            asyncio.run(confirm.already_done(
+                nav_only_done, ["text=已签到"], trusted_already=True,
+                sign_selectors=['button:has-text("签到")'],
+            )),
+            "sel:text=已签到",
+        )
+
+    def test_abnt_precheck_ignores_calendar_legend_when_cta_present(self):
+        from checkin_runner.adapters import oauth_newapi
+        from checkin_runner.catalog import resolve_site
+
+        adapter = resolve_site("abnt", "https://aeon.abnt.it/profile")
+        fake_page = mock.AsyncMock()
+        fake_page.url = "https://aeon.abnt.it/profile"
+        fake_page.evaluate = mock.AsyncMock(return_value=None)
+        texts = iter([
+            "每日签到\n立即签到\n● 已签到\n累计签到 10 天",
+            "签到成功 +Epoch 5.0",
+        ])
+
+        with mock.patch.object(oauth_newapi, "page_text", side_effect=lambda *a, **k: next(texts, "签到成功 +Epoch 5.0")), \
+             mock.patch.object(oauth_newapi, "classify_page_block", return_value=None), \
+             mock.patch.object(oauth_newapi, "wait_turnstile_token", new_callable=mock.AsyncMock), \
+             mock.patch.object(oauth_newapi, "arm_checkin_response_watcher", new_callable=mock.AsyncMock, return_value=object()), \
+             mock.patch.object(oauth_newapi, "disarm_checkin_response_watcher"), \
+             mock.patch.object(oauth_newapi, "checkin_response_verdict", return_value=None), \
+             mock.patch.object(oauth_newapi, "captcha_blocking", new_callable=mock.AsyncMock, return_value=False), \
+             mock.patch.object(oauth_newapi.cf_solver, "awaiting_token", new_callable=mock.AsyncMock, return_value=""), \
+             mock.patch.object(oauth_newapi.cf_solver, "note_cta_click", new_callable=mock.AsyncMock), \
+             mock.patch.object(oauth_newapi.cf_solver, "settle_if_pending", new_callable=mock.AsyncMock), \
+             mock.patch.object(oauth_newapi.asyncio, "sleep", new_callable=mock.AsyncMock), \
+             mock.patch.object(oauth_newapi, "click_first_visible", new_callable=mock.AsyncMock, return_value='button:has-text("立即签到")') as mock_click:
+            res = asyncio.run(oauth_newapi._abnt_sign_current(fake_page, adapter))
+            mock_click.assert_awaited_once()
+            self.assertEqual(res.status, "OK")
+
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
