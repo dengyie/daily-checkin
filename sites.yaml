@@ -2378,3 +2378,13 @@ sites:
   # win 本地 data/tasks 每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
   - name: 'nbapi_win'
     inherit: nbapi
+  # bitwiseplus(位知公益站 / free.bitwiseplus.cc)—— 2026-12-18 接入,mac 节点
+  # (9222 已登录 ID 523 @mangoqwq)。标准 New API:/api/status 实证
+  # system_name=位知公益站、version v1.0.0-rc.47、checkin_enabled=true、
+  # linuxdo_oauth=true、turnstile_check=false、quota_per_unit=500000,
+  # 签到入口 /profile「立即签到」(随机 ¥0.5–¥2,封顶 ¥20)。
+  # 通用 newapi_profile 通道(同 opsuse/ximupowers/anytoken 先例),不登记账密。
+  - name: 'bitwiseplus'
+    url: https://free.bitwiseplus.cc/profile
+    kind: newapi_profile
+    prefer_catalog_url: true

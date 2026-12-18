@@ -1437,6 +1437,11 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
     ),
+    # bitwiseplus(位知公益站 / free.bitwiseplus.cc)—— 2026-12-18 接入,mac 节点。
+    # 标准 New API v1.0.0-rc.47(checkin_enabled=true, linuxdo_oauth=true,
+    # turnstile_check=false, quota_per_unit=500000),签到入口 /profile「立即签到」。
+    # 通用 newapi_profile 通道(同 opsuse/ximupowers/anytoken 先例)。
+    _N("bitwiseplus", "https://free.bitwiseplus.cc/profile", prefer_catalog_url=True),
 ]
 
 
