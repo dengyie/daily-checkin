@@ -1350,11 +1350,11 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIsNone(get_account_credential("209422"))
 
     def test_yaml_registers_api456_entry(self):
-        """api456(可萌中转站, api456.me) 2026-12-01 接入: mac 节点(9222
-        已登录 @mangoqwq 主账号)。New API 变体(version v1.0.0-rc.45-api456.1,
-        checkin_enabled=true, linuxdo_oauth=false, quota_per_unit=500000),
-        认证走新版 refresh-token 流(Bearer 由页面自取),签到入口 /profile
-        「立即签到」,通用 newapi_profile 通道。
+        """api456(可萌中转站, api456.me) 2026-12-01 接入(2026-12-18 补登账密
+        与 /sign-in 登录路由): mac 节点。New API 变体(version
+        v1.0.0-rc.45-api456.1, checkin_enabled=true, 全 OAuth 关闭仅账密+
+        Turnstile 登录, quota_per_unit=500000),认证走新版 refresh-token 流
+        (Bearer 由页面自取),签到入口 /profile「立即签到」,通用 newapi_profile。
         """
         import yaml
         with open(ROOT / "sites.yaml", encoding="utf-8") as fh:
@@ -1369,13 +1369,16 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(a.kind, "newapi_profile")
         self.assertEqual(a.url, "https://api456.me/profile")
         self.assertTrue(a.prefer_catalog_url)
+        self.assertEqual(a.login_url, "https://api456.me/sign-in")
         resolved = resolve_site("api456", "https://api456.me/profile")
         self.assertEqual(resolved.url, "https://api456.me/profile")
         self.assertEqual(resolved.kind, "newapi_profile")
+        self.assertEqual(resolved.login_url, "https://api456.me/sign-in")
         builtin = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "api456"), None)
         self.assertIsNotNone(builtin, "内置 adapter 应包含 api456")
         self.assertEqual(builtin.url, "https://api456.me/profile")
-        # 页面自管 refresh-token 会话,不登记账密
+        self.assertEqual(builtin.login_url, "https://api456.me/sign-in")
+        # 账密不进 git 测试 fixture: _patch_accounts_fixture 隔离真实账密文档
         self.assertIsNone(get_account_credential("api456"))
 
     def test_yaml_registers_supxh_entry(self):

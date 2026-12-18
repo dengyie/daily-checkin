@@ -1239,10 +1239,11 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # @mangoqwq)。标准 New API(checkin_enabled=true),签到入口 /profile。
     # 通用 newapi_profile(会话走 cookie)。
     _N("gy", "https://gy.linuxdo.si/profile", prefer_catalog_url=True),
-    # api456(可萌中转站, api456.me)—— 2026-12-01 接入,mac 节点(9222 已登录
-    # @mangoqwq)。New API 变体(refresh-token 流:Bearer 由页面自取,UI 点击
-    # 无需感知),签到入口 /profile。通用 newapi_profile。
-    _N("api456", "https://api456.me/profile", prefer_catalog_url=True),
+    # api456(可萌中转站, api456.me)—— 2026-12-01 接入,mac 节点(2026-12-18 补登
+    # 账密并指定 /sign-in 登录路由)。New API 变体(refresh-token 流:Bearer 由
+    # 页面自取,UI 点击无需感知;全 OAuth 关闭仅账密+Turnstile 登录),签到入口
+    # /profile「立即签到」。通用 newapi_profile。
+    _N("api456", "https://api456.me/profile", prefer_catalog_url=True, login_url="https://api456.me/sign-in"),
     # supxh(Sean AI / 肖恩AI, free.supxh.xin)—— 2026-12-01 接入,mac 节点
     # (9222 已登录 @mangoqwq)。自定义 Next.js 站(非 New API):签到端点
     # POST /api/user/signin(cookie 会话),signin_api 通道主路径 + CTA 兜底。
