@@ -2394,19 +2394,20 @@ sites:
   # tianji(天机 AI / api.tianji.cc.cd)—— 2026-12-18 接入,mac 节点。
   # 标准 New API v1.0.0-rc.52(/api/status 实证 linuxdo_oauth=true、
   # turnstile_check=false、checkin_enabled=false、quota_per_unit=500000);
-  # 站方把每日签到放在独立静态页 /games/(games.js?v=2):未登录时 #gLoginTip
-  # 显出「请先 登录账号」(<a href="/login"> → 标准 LinuxDO 登录)且 #gCheckin
-  # 仍在 DOM 中;已登录未签 #gCheckin 显示「立即签到 ($0.10–$0.50)」enabled
-  # → POST /tianji-api/checkin → 已签翻 #gCheckin disabled「今日已签到」+
-  # #gCkMsg「签到成功！+$X / 今日奖励 +$X」。走 browser 通道,不登记账密。
+  # 站方把每日双签放在独立静态页 /games/(games.js?v=5):未登录时 #gLoginTip
+  # 显出「请先 登录账号」(<a href="/login"> → 标准 LinuxDO 登录);已登录后
+  # ①主签 #gCheckin「立即签到」→ POST /tianji-api/checkin →「今日已签到」;
+  # ②二次签到 #gMemStart「灵韵记忆翻牌(开始今日记忆挑战)」→ 6 组符号配对
+  # (≤10 步奖 +1.00)→ POST /tianji-api/challenge/memory →「今日挑战已完成」。
+  # 走专属 tianji_checkin 通道一次完成双签,不登记账密。
   - name: 'tianji'
     url: https://api.tianji.cc.cd/games/
-    kind: browser
+    kind: tianji
     prefer_catalog_url: true
     ready_rounds: 15
     signs:
       - '#gCheckin:has-text("立即签到"):not(:disabled)'
+      - '#gMemStart:has-text("开始今日记忆挑战"):not(:disabled)'
     already:
       - '#gCheckin[disabled]:has-text("今日已签到")'
-      - 'text=今日已签到'
-      - 'text=签到成功'
+      - '#gMemStart[disabled]:has-text("今日挑战已完成")'

@@ -233,6 +233,7 @@ from checkin_runner.adapters.spin_and_web import (
     receler_checkin,
     sub2api_checkin,
     switched_checkin,
+    tianji_checkin,
     xiebanle_checkin,
 )
 from checkin_runner.adapters.slider_captcha import (
@@ -696,6 +697,8 @@ async def legacy_checkin_on_page(
             return await xiebanle_checkin(page, adapter, browser=browser)
         if kind == "receler":
             return await receler_checkin(page, adapter, browser=browser)
+        if kind == "tianji":
+            return await tianji_checkin(page, adapter, browser=browser)
         if kind == "switched" or is_switched_site(site_url):
             return await switched_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):

@@ -1446,22 +1446,23 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _N("bitwiseplus", "https://free.bitwiseplus.cc/profile", prefer_catalog_url=True),
     # tianji(天机 AI / api.tianji.cc.cd)—— 2026-12-18 接入,mac 节点。
     # New API rc.52(linuxdo_oauth=true, turnstile_check=false, checkin_enabled=false):
-    # 独立静态游艺签到页 /games/,按钮 #gCheckin「立即签到 ($0.10–$0.50)」→
-    # POST /tianji-api/checkin → #gCheckin[disabled]「今日已签到」+「签到成功！+$X」。
+    # 独立静态游艺签到页 /games/,含每日双签:①主签 #gCheckin「立即签到」→ POST
+    # /tianji-api/checkin;②二次签到 #gMemStart「灵韵记忆翻牌」→ POST /tianji-api/
+    # challenge/start → 配对 6 对符号(6 步 ≤10 步获 +1.00)→ challenge/memory。
     _B(
         "tianji",
         "https://api.tianji.cc.cd/games/",
         signs=[
             '#gCheckin:has-text("立即签到"):not(:disabled)',
+            '#gMemStart:has-text("开始今日记忆挑战"):not(:disabled)',
         ],
         already=[
             '#gCheckin[disabled]:has-text("今日已签到")',
-            'text=今日已签到',
-            'text=签到成功',
+            '#gMemStart[disabled]:has-text("今日挑战已完成")',
         ],
         prefer_catalog_url=True,
         ready_rounds=15,
-        kind="browser",
+        kind="tianji",
     ),
 ]
 

@@ -32,6 +32,7 @@ from checkin_runner.confirm import (
     dom_confirmation,
     first_visible,
     is_valid_checkin_confirm,
+    looks_logged_out,
     page_text,
     page_url,
     wait_for_any_visible,
@@ -49,6 +50,10 @@ from checkin_runner.sso import (
     _ensure_account_logged_in,
     bypass_chrome_interstitial_if_needed,
     is_linuxdo_authorize_url,
+    is_terminal_sso_failure,
+    maybe_sso_if_needed,
+    result_from_sso_failure,
+    sso_fail_msg,
     try_account_login_if_needed,
     try_linuxdo_sso,
     wait_out_cloudflare,
@@ -1789,6 +1794,276 @@ async def _pipiwangcom_login(page) -> str:
             return "OK"
     return "TIMEOUT"
 
+
+_TIANJI_URL = "https://api.tianji.cc.cd/games/"
+
+
+async def _tianji_probe_state(page) -> dict:
+    """Inspect both daily check-ins on api.tianji.cc.cd/games/."""
+    try:
+        res = await page.evaluate(
+            """() => {
+              const ck = document.getElementById('gCheckin');
+              const ckMsg = document.getElementById('gCkMsg');
+              const memBtn = document.getElementById('gMemStart');
+              const memBadge = document.getElementById('gMemBadge');
+              const memOut = document.getElementById('gMemOut');
+              const tip = document.getElementById('gLoginTip');
+              const user = document.getElementById('gUser');
+              const bal = document.getElementById('gBal');
+              const tipShown = !!tip && getComputedStyle(tip).display !== 'none';
+              return {
+                loggedOut: tipShown || ((user?.innerText || '').trim() === '未登录'),
+                loading: (user?.innerText || '').includes('检测登录状态中'),
+                userText: (user?.innerText || '').trim(),
+                ckText: (ck?.innerText || '').trim(),
+                ckDisabled: !!ck?.disabled,
+                ckMsg: (ckMsg?.innerText || '').trim(),
+                memBtnText: (memBtn?.innerText || '').trim(),
+                memDisabled: !!memBtn?.disabled,
+                memBadge: (memBadge?.innerText || '').trim(),
+                memOut: (memOut?.innerText || '').trim(),
+                bal: (bal?.innerText || '').trim(),
+              };
+            }"""
+        )
+        return res if isinstance(res, dict) else {}
+    except Exception:
+        return {}
+
+
+async def _tianji_read_memory_deck(page) -> list[str]:
+    """Return the data-sym list for the 12 memory cards inside #gMemGrid."""
+    try:
+        syms = await page.evaluate(
+            "() => [...document.querySelectorAll('#gMemGrid .mcard')].map(el => el.dataset?.sym || '')"
+        )
+        return list(syms) if isinstance(syms, list) else []
+    except Exception:
+        return []
+
+
+async def _tianji_click(locator) -> bool:
+    """Click a /games/ control reliably even when 3D .tilt CSS animation shifts layout."""
+    try:
+        await locator.click(timeout=3000)
+        return True
+    except Exception:
+        try:
+            await locator.evaluate("(el) => el.click()")
+            return True
+        except Exception:
+            return False
+
+
+async def _tianji_wait_settled(page, ready_rounds: int) -> None:
+    """Wait for static HTML and async loadAcc() on /games/ to finish."""
+    await wait_text_ready(page, 40, max(int(ready_rounds or 15), 15))
+    deadline = time.monotonic() + 8.0
+    while time.monotonic() < deadline:
+        st = await _tianji_probe_state(page)
+        if st and not st.get("loading"):
+            return
+        body = await page_text(page, 800)
+        if body and "检测登录状态中" not in body:
+            return
+        await asyncio.sleep(0.5)
+
+
+def _tianji_primary_done(st: dict) -> bool:
+    ck_text = st.get("ckText") or ""
+    return bool(st.get("ckDisabled")) or ("今日已签到" in ck_text)
+
+
+def _tianji_memory_done(st: dict) -> bool:
+    badge = st.get("memBadge") or ""
+    btn_text = st.get("memBtnText") or ""
+    mem_out = st.get("memOut") or ""
+    return (
+        ("今日已领" in badge)
+        or (bool(st.get("memDisabled")) and "今日挑战已完成" in btn_text)
+        or ("挑战完成" in mem_out)
+    )
+
+
+def _tianji_extract_amount(text: str) -> str:
+    m = re.search(r"\+\$?\s*(\d+(?:\.\d+)?)", text or "")
+    return m.group(1) if m else ""
+
+
+async def _tianji_complete_primary(page) -> tuple[str, ActionEvidence | None, str]:
+    st = await _tianji_probe_state(page)
+    if _tianji_primary_done(st):
+        return "ALREADY", None, st.get("ckMsg") or st.get("ckText") or "今日已签到"
+    if not st.get("ckText"):
+        return "NO_BUTTON", None, "#gCheckin missing"
+    action = ActionEvidence(
+        kind="dom_click",
+        target="#gCheckin",
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    if not await _tianji_click(page.locator("#gCheckin").first):
+        return "CLICK_FAILED", action, "click #gCheckin failed"
+    deadline = time.monotonic() + 10.0
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        st = await _tianji_probe_state(page)
+        msg = st.get("ckMsg") or ""
+        if _tianji_primary_done(st) or "签到成功" in msg:
+            return "OK", action, msg or "签到成功"
+        if any(err in msg for err in ("签到失败", "过期")):
+            return "NO_CONFIRM", action, msg
+    return "NO_CONFIRM", action, st.get("ckMsg") or st.get("ckText") or "primary no confirm"
+
+
+async def _tianji_complete_memory(page) -> tuple[str, ActionEvidence | None, str]:
+    st = await _tianji_probe_state(page)
+    if _tianji_memory_done(st):
+        return "ALREADY", None, st.get("memBadge") or st.get("memBtnText") or "今日挑战已完成"
+    if not st.get("memBtnText"):
+        return "NO_BUTTON", None, "#gMemStart missing"
+    action = ActionEvidence(
+        kind="dom_click",
+        target="#gMemStart",
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    if not await _tianji_click(page.locator("#gMemStart").first):
+        return "CLICK_FAILED", action, "click #gMemStart failed"
+
+    deck: list[str] = []
+    start_deadline = time.monotonic() + 8.0
+    while time.monotonic() < start_deadline:
+        await asyncio.sleep(0.35)
+        st = await _tianji_probe_state(page)
+        mem_out = st.get("memOut") or ""
+        if _tianji_memory_done(st) or "已领取" in mem_out:
+            return "ALREADY", None, st.get("memBadge") or mem_out or "今日已领"
+        if any(err in mem_out for err in ("开启失败", "请先登录")):
+            return "NO_CONFIRM", action, mem_out
+        deck = await _tianji_read_memory_deck(page)
+        if len(deck) >= 12 and all(deck):
+            break
+    if len(deck) < 12:
+        return "NO_CONFIRM", action, f"memory deck size={len(deck)} ({st.get('memOut', '')})"
+
+    by_sym: dict[str, list[int]] = {}
+    for idx, sym in enumerate(deck):
+        by_sym.setdefault(sym, []).append(idx)
+    pairs = [idxs for idxs in by_sym.values() if len(idxs) == 2]
+    if len(pairs) * 2 != len(deck):
+        return "NO_CONFIRM", action, f"unexpected deck layout: {len(deck)} cards"
+
+    cards = page.locator("#gMemGrid .mcard")
+    for idx1, idx2 in pairs:
+        if not await _tianji_click(cards.nth(idx1)):
+            return "CLICK_FAILED", action, f"click card {idx1} failed"
+        await asyncio.sleep(0.12)
+        if not await _tianji_click(cards.nth(idx2)):
+            return "CLICK_FAILED", action, f"click card {idx2} failed"
+        await asyncio.sleep(0.15)
+
+    # games.js sleeps max(0, 3200 - elapsed) before POST /tianji-api/challenge/memory
+    confirm_deadline = time.monotonic() + 14.0
+    while time.monotonic() < confirm_deadline:
+        await asyncio.sleep(0.5)
+        st = await _tianji_probe_state(page)
+        mem_out = st.get("memOut") or ""
+        if _tianji_memory_done(st):
+            return "OK", action, st.get("memBadge") or mem_out or "今日挑战已完成"
+        if any(err in mem_out for err in ("领取失败", "请先登录")):
+            return "NO_CONFIRM", action, mem_out
+    return "NO_CONFIRM", action, st.get("memOut") or st.get("memBadge") or "memory challenge no confirm"
+
+
+async def tianji_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """tianji(天机 AI / api.tianji.cc.cd/games/) 每日双签专用流程.
+
+    1) 主签到: #gCheckin「立即签到（0.10–0.50）」→ POST /tianji-api/checkin。
+    2) 二次签到: #gMemStart「开始今日记忆挑战（灵韵记忆翻牌）」→ POST /tianji-api/challenge/start
+       → 12 张 6 对符号翻牌配对（6 步 ≤10 步获最高 1.00）→ POST /tianji-api/challenge/memory。
+    任一步未完成则返回 FAIL,两步均完成方为 DONE;全已领返 ALREADY,本次任一步新领返 OK。
+    """
+    kind = adapter.kind or "tianji"
+    site_url = adapter.url or _TIANJI_URL
+    print(f"  tianji flow: {adapter.name}", flush=True)
+
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    await bypass_chrome_interstitial_if_needed(page)
+    await _tianji_wait_settled(page, adapter.ready_rounds)
+
+    cf = await wait_out_cloudflare(page, CF_WAIT_S)
+    if cf:
+        return fail_result("cloudflare", adapter=kind)
+
+    cur_url = await page_url(page)
+    body = await page_text(page, 1200)
+    block = classify_page_block(body, cur_url)
+    if block:
+        return fail_result(block[0], detail=block[1], adapter=kind)
+
+    st = await _tianji_probe_state(page)
+    if st.get("loggedOut") or looks_logged_out(body):
+        sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+        if sso_status == "OK":
+            await asyncio.sleep(2.5)
+            try:
+                await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+            except Exception:
+                pass
+            await _tianji_wait_settled(page, adapter.ready_rounds)
+            st = await _tianji_probe_state(page)
+            body = await page_text(page, 1200)
+        elif is_terminal_sso_failure(sso_status):
+            return result_from_sso_failure(sso_status, kind)
+        else:
+            return fail_result(
+                "auth_required",
+                detail=sso_fail_msg(sso_status or "logged out"),
+                adapter=kind,
+                stage="auth",
+            )
+    if st.get("loggedOut") or looks_logged_out(body):
+        return fail_result(
+            "auth_required",
+            detail="tianji /games/ still logged out after SSO",
+            adapter=kind,
+            stage="auth",
+        )
+
+    p_status, p_action, p_detail = await _tianji_complete_primary(page)
+    if p_status not in ("OK", "ALREADY"):
+        reason = {"NO_BUTTON": "no_button", "CLICK_FAILED": "click_failed"}.get(p_status, "no_confirm")
+        stage = "action" if reason != "no_confirm" else "confirm"
+        return fail_result(reason, detail=p_detail, adapter=kind, action=p_action, stage=stage)
+
+    m_status, m_action, m_detail = await _tianji_complete_memory(page)
+    if m_status not in ("OK", "ALREADY"):
+        reason = {"NO_BUTTON": "no_button", "CLICK_FAILED": "click_failed"}.get(m_status, "no_confirm")
+        stage = "action" if reason != "no_confirm" else "confirm"
+        return fail_result(reason, detail=m_detail, adapter=kind, action=m_action or p_action, stage=stage)
+
+    final_st = await _tianji_probe_state(page)
+    bal = final_st.get("bal") or ""
+    actions = [a for a in (p_action, m_action) if a is not None]
+    last_action = actions[-1] if actions else None
+    gained = []
+    if p_status == "OK":
+        amt = _tianji_extract_amount(p_detail)
+        if amt:
+            gained.append(f"+{amt}")
+    if m_status == "OK":
+        amt = _tianji_extract_amount(m_detail)
+        if amt:
+            gained.append(f"+{amt}")
+    summary = f"主签({p_detail}) | 翻牌({m_detail})"
+    if gained:
+        summary = f"新增{' '.join(gained)} | {summary}"
+    if bal:
+        summary = f"{summary} | 余额 {bal}"
+    return confirmed_done_result(summary, adapter=kind, action=last_action)
 
 
 from checkin_runner import _runtime as _rt

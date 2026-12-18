@@ -2648,5 +2648,157 @@ class TestGladosTurnstileGate(unittest.TestCase):
         self.assertTrue(state["clicked"])
 
 
+class TestTianjiDualCheckin(unittest.TestCase):
+    """tianji /games/ 每日双签: #gCheckin 主签 + #gMemStart 灵韵记忆翻牌."""
+
+    def setUp(self):
+        self.m = load_mod(force=True)
+        import asyncio as _aio
+        self.asyncio = _aio
+
+    def test_kind_in_literal(self):
+        self.assertIn("tianji", self.m.AdapterKind.__args__)
+
+    def test_primary_done_completes_memory_challenge(self):
+        """主签已领但翻牌待挑战 → 点 #gMemStart 并按 6 对翻牌配对 → OK(+1.00)."""
+        m = self.m
+        state = {
+            "loggedOut": False,
+            "loading": False,
+            "userText": "账户 mango",
+            "ckText": "今日已签到",
+            "ckDisabled": True,
+            "ckMsg": "今日奖励 +0.26 站内额度",
+            "memBtnText": "开始今日记忆挑战",
+            "memDisabled": False,
+            "memBadge": "待挑战",
+            "memOut": "",
+            "bal": "1.26",
+            "deck": ["coin", "star", "coin", "moon", "sun", "crown", "gem", "star", "moon", "gem", "crown", "sun"],
+            "flipped": [],
+        }
+
+        class CardLoc:
+            def __init__(self, idx):
+                self.idx = idx
+
+            async def click(self, timeout=3000):
+                state["flipped"].append(state["deck"][self.idx])
+                if len(state["flipped"]) == 12:
+                    state["memDisabled"] = True
+                    state["memBtnText"] = "今日挑战已完成"
+                    state["memBadge"] = "今日已领 +1.00"
+                    state["memOut"] = "挑战完成！6 步获赠 +1.00 站内额度"
+                    state["bal"] = "2.26"
+
+        class GridCards:
+            def nth(self, idx):
+                return CardLoc(idx)
+
+        class MemStartLoc:
+            @property
+            def first(self):
+                return self
+
+            async def click(self, timeout=3000):
+                state["memDisabled"] = True
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+            def locator(self, sel):
+                if sel == "#gMemGrid .mcard":
+                    return GridCards()
+                if sel == "#gMemStart":
+                    return MemStartLoc()
+                raise AssertionError(f"unexpected selector {sel}")
+
+        async def fake_probe(_page):
+            return dict(state)
+
+        async def fake_deck(_page):
+            return list(state["deck"]) if state["memDisabled"] else []
+
+        adapter = m.resolve_site("tianji", "https://api.tianji.cc.cd/games/")
+        with mock.patch.object(m, "_tianji_probe_state", fake_probe), \
+             mock.patch.object(m, "_tianji_read_memory_deck", fake_deck), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.tianji.cc.cd/games/")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="每日签到与天机游艺 账户 mango")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.tianji_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(len(state["flipped"]), 12)
+        for i in range(0, 12, 2):
+            self.assertEqual(state["flipped"][i], state["flipped"][i + 1])
+        self.assertIn("+1.00", res.detail)
+
+    def test_both_done_returns_already_without_clicks(self):
+        """主签和灵韵记忆翻牌均已完成 → ALREADY,零点击."""
+        m = self.m
+        state = {
+            "loggedOut": False,
+            "loading": False,
+            "userText": "账户 mango",
+            "ckText": "今日已签到",
+            "ckDisabled": True,
+            "ckMsg": "今日奖励 +0.26 站内额度",
+            "memBtnText": "今日挑战已完成",
+            "memDisabled": True,
+            "memBadge": "今日已领 +1.00",
+            "memOut": "",
+            "bal": "2.26",
+        }
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+            def locator(self, sel):
+                raise AssertionError(f"must not click when both done: {sel}")
+
+        adapter = m.resolve_site("tianji", "https://api.tianji.cc.cd/games/")
+        with mock.patch.object(m, "_tianji_probe_state", mock.AsyncMock(return_value=state)), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.tianji.cc.cd/games/")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="今日已签到 今日挑战已完成")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.tianji_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "ALREADY")
+        self.assertEqual(res.action.kind, "none")
+
+    def test_logged_out_triggers_sso_and_propagates_failure(self):
+        """未登录 #gLoginTip 必须触发 maybe_sso_if_needed: TIMEOUT 透传 timeout, NO_BUTTON 报 auth_required."""
+        m = self.m
+        state = {"loggedOut": True, "loading": False, "userText": "未登录"}
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        adapter = m.resolve_site("tianji", "https://api.tianji.cc.cd/games/")
+        for sso_ret, expected_reason in (("TIMEOUT", "timeout"), ("NO_BUTTON", "auth_required")):
+            sso_mock = mock.AsyncMock(return_value=sso_ret)
+            with mock.patch.object(m, "_tianji_probe_state", mock.AsyncMock(return_value=state)), \
+                 mock.patch.object(m, "maybe_sso_if_needed", sso_mock), \
+                 mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+                 mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+                 mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+                 mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.tianji.cc.cd/games/")), \
+                 mock.patch.object(m, "page_text", mock.AsyncMock(return_value="请先 登录账号 后参与签到与游艺")), \
+                 mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+                res = self.asyncio.run(m.tianji_checkin(FakePage(), adapter))
+            sso_mock.assert_awaited_once()
+            self.assertEqual(res.status, "FAIL")
+            self.assertEqual(res.reason, expected_reason)
+
+
 if __name__ == "__main__":
     unittest.main()

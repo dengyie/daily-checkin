@@ -3223,10 +3223,10 @@ class TestSitesYaml(unittest.TestCase):
 
     def test_yaml_registers_tianji_entry(self):
         """tianji(天机 AI / api.tianji.cc.cd) 2026-12-18 接入:mac 节点(标准 LinuxDO
-        登录,仅登记不现场跑登录)。New API rc.52(linuxdo_oauth=true,
-        checkin_enabled=false),独立 /games/ 页 #gCheckin「立即签到 ($0.10–$0.50)」
-        → POST /tianji-api/checkin → #gCheckin[disabled]「今日已签到」+「签到成功」;
-        未登录时 #gLoginTip「请先 登录账号」(<a href="/login">) 须触发 looks_logged_out。"""
+        登录)。New API rc.52(linuxdo_oauth=true, checkin_enabled=false),独立
+        /games/ 页含每日双签:①主签 #gCheckin「立即签到」;②二次签到 #gMemStart
+        「灵韵记忆翻牌」。专属 tianji_checkin 通道一次完成双签,未登录时
+        #gLoginTip「请先 登录账号」(<a href="/login">) 须触发 looks_logged_out。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -3240,14 +3240,16 @@ class TestSitesYaml(unittest.TestCase):
             get_account_credential, looks_logged_out,
         )
         a = _adapter_from_yaml_entry(entry)
-        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.kind, "tianji")
         self.assertEqual(a.url, "https://api.tianji.cc.cd/games/")
         self.assertTrue(a.prefer_catalog_url)
         self.assertEqual(a.ready_rounds, 15)
         self.assertIn('#gCheckin:has-text("立即签到"):not(:disabled)', a.sign_selectors)
+        self.assertIn('#gMemStart:has-text("开始今日记忆挑战"):not(:disabled)', a.sign_selectors)
         self.assertIn('#gCheckin[disabled]:has-text("今日已签到")', a.already_selectors)
+        self.assertIn('#gMemStart[disabled]:has-text("今日挑战已完成")', a.already_selectors)
         resolved = resolve_site("tianji", "https://api.tianji.cc.cd/games/")
-        self.assertEqual(resolved.kind, "browser")
+        self.assertEqual(resolved.kind, "tianji")
         self.assertEqual(resolved.url, "https://api.tianji.cc.cd/games/")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "tianji"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 tianji")

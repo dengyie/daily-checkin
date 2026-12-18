@@ -366,6 +366,17 @@ def _build_yaml_kind_adapter(
             prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
             kind="receler",
         )
+    if kind == "tianji":
+        # api.tianji.cc.cd/games/ 专用 tianji_checkin 流程:主签 #gCheckin +
+        # 二次签到 #gMemStart「灵韵记忆翻牌」。kind 必须透传,否则落 browser 只点主签。
+        return _B(
+            name, url,
+            signs=list(signs) if signs is not None else None,
+            already=list(already) if already is not None else None,
+            ready_rounds=rr,
+            prefer_catalog_url=bool(entry.get("prefer_catalog_url", True)),
+            kind="tianji",
+        )
     if kind == "switched":
         # panel.switched.cloud 专用 switched_checkin 流程:Filament 面板英文 UI,
         # Claim 按钮 form 整页提交;已签态按钮消失,靠 streak「claimed」文案判定。
