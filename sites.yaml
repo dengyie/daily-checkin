@@ -2310,18 +2310,18 @@ sites:
     already:
       - 'button:has-text("今日已签到")'
       - 'text=今日已签到'
-  # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(9222 已登录,
-  # 页面实证今日已签「今天 +$90.33」)。标准 New API:/api/status 实证
+  # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(2026-12-18 补登账密
+  # 并显式指定 /sign-in 登录路由)。标准 New API:/api/status 实证
   # system_name=天使API、version v1.0.0-rc.52、checkin_enabled=true、
   # quota_per_unit=500000;**全 OAuth 关闭仅账密登录**(linuxdo_oauth=false,
-  # 与 opsuse 系不同),共享 profile 会话已由用户手动建立,通用 newapi_profile
-  # 零新代码(同 opsuse/ximupowers/anytoken 先例),签到入口 /profile
-  # 「立即签到」。prefer_catalog_url: 防 SPA 内部重定向后任务/DB 旧 URL
-  # 回写覆盖。
+  # turnstile_check=false),由 _ensure_account_logged_in 自动填表登录，
+  # 签到入口 /profile「立即签到」。prefer_catalog_url: 防 SPA 内部重定向后
+  # 任务/DB 旧 URL 回写覆盖。
   - name: 'lblb'
     url: https://api1.lblb.eu/profile
     kind: newapi_profile
     prefer_catalog_url: true
+    login_url: https://api1.lblb.eu/sign-in
   # receler(Receler Studio / studio.receler.com)—— 2026-12-14 接入,mac 节点
   # (9222 已登录,LinuxDO 注册账号 mango)。自研 Next.js SPA(非 New API,
   # /api/status 返回 index.html)。签到入口:顶栏「积分 N」→「积分与账号中心」

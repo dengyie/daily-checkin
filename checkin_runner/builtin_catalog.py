@@ -1414,12 +1414,11 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ],
         prefer_catalog_url=True,
     ),
-    # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(9222 已登录,
-    # 页面实证今日已签「今天 +$90.33」)。标准 New API rc.52(checkin_enabled=
-    # true, quota_per_unit=500000):全 OAuth 关闭仅账密登录(linuxdo_oauth=
-    # false),共享 profile 会话已由用户手动建立,通用 newapi_profile 零新代码
-    # (同 opsuse/ximupowers/anytoken 先例),签到入口 /profile「立即签到」。
-    _N("lblb", "https://api1.lblb.eu/profile", prefer_catalog_url=True),
+    # lblb(天使API / api1.lblb.eu)—— 2026-12-13 接入,mac 节点(2026-12-18 补登
+    # 账密并指定 /sign-in 登录入口)。标准 New API rc.52(checkin_enabled=true,
+    # quota_per_unit=500000, turnstile_check=false):全 OAuth 关闭仅账密登录,
+    # 通用 newapi_profile 零新代码,签到入口 /profile「立即签到」。
+    _N("lblb", "https://api1.lblb.eu/profile", prefer_catalog_url=True, login_url="https://api1.lblb.eu/sign-in"),
     # nbapi(NBAPI / nbapi.moyuhut.top)—— 2026-12-18 接入,mac 节点(9222 已登录
     # @mangoqwq)。Sub2API 网关变体(/api/status 404 非 New API,LinuxDO Connect,
     # localStorage.auth_token Bearer JWT):/checkin 按钮「立即签到」→ POST

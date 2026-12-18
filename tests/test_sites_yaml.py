@@ -3103,14 +3103,16 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(a.kind, "newapi_profile")
         self.assertEqual(a.url, "https://api1.lblb.eu/profile")
         self.assertTrue(a.prefer_catalog_url, "钉 yaml URL,防 SPA 重定向后旧地址回灌")
+        self.assertEqual(a.login_url, "https://api1.lblb.eu/sign-in")
         resolved = resolve_site("lblb", "https://api1.lblb.eu/profile")
         self.assertEqual(resolved.kind, "newapi_profile")
         self.assertEqual(resolved.url, "https://api1.lblb.eu/profile")
+        self.assertEqual(resolved.login_url, "https://api1.lblb.eu/sign-in")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "lblb"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 lblb")
         for k in vars(builtin_entry):
             self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
-        # 账密登录已由用户手动建立会话:不登记账密
+        # 账密不进 git 测试 fixture: _patch_accounts_fixture 隔离真实账密文档
         self.assertIsNone(get_account_credential("lblb"))
 
     def test_yaml_registers_receler_entry(self):
