@@ -615,6 +615,28 @@ async def _click_cta_and_confirm(
     )
 
 
+_LOADING_PLACEHOLDERS = ("检测登录状态中", "正在加载签到状态")
+
+
+async def _settle_loading_state(
+    page, text: str, max_s: float = 8.0, limit: int = 900,
+) -> str:
+    """Wait briefly when static HTML renders an explicit loading banner before auth/state fetch finishes."""
+    if not text or not any(tok in text for tok in _LOADING_PLACEHOLDERS):
+        return text
+    deadline = time.monotonic() + max(0.0, float(max_s))
+    cur = text
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        try:
+            cur = await page_text(page, limit)
+        except Exception:
+            break
+        if cur and not any(tok in cur for tok in _LOADING_PLACEHOLDERS):
+            break
+    return cur
+
+
 async def legacy_checkin_on_page(
     page,
     adapter: SiteAdapter,
@@ -745,7 +767,9 @@ async def legacy_checkin_on_page(
         cf = await wait_out_cloudflare(page, CF_WAIT_S)
         if cf:
             return fail_result("cloudflare", adapter=kind)
-        initial_text = await page_text(page, 900)
+        initial_text = await _settle_loading_state(
+            page, await page_text(page, 900), limit=900,
+        )
         initial_block = classify_page_block(initial_text, await page_url(page))
         initial_auth_gate = kind == "newapi_profile" and is_auth_gated_empty(initial_text)
         if initial_block and not initial_auth_gate:
@@ -822,7 +846,9 @@ async def legacy_checkin_on_page(
             except Exception:
                 pass
 
-        text = await page_text(page, 600)
+        text = await _settle_loading_state(
+            page, await page_text(page, 600), limit=600,
+        )
         page_block = classify_page_block(text, await page_url(page))
         auth_gate_pending = (
             kind == "newapi_profile"

@@ -131,6 +131,37 @@ class ReviewFixTests(unittest.TestCase):
             )
         )
 
+    def test_settle_loading_state_waits_for_tianji_account_hydration(self):
+        """Static pages like api.tianji.cc.cd/games/ render `检测登录状态中`
+        immediately before async fetch updates #gLoginTip / #gCheckin.
+        Must wait briefly until the loading banner clears before judging auth/CTA.
+        """
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        m = load_runner("review_settle_loading")
+        pages = iter([
+            "账户 mango (ID 1)\n今日已签到\n今日奖励 +$0.26",
+        ])
+
+        async def fake_text(_page, _limit=900):
+            return next(pages, "账户 mango\n今日已签到")
+
+        with patch.object(m, "page_text", fake_text), \
+             patch.object(m.asyncio, "sleep", AsyncMock()):
+            settled = asyncio.run(
+                m._settle_loading_state(
+                    object(),
+                    "当前真实余额 — 检测登录状态中… 立即签到",
+                    max_s=4.0,
+                    limit=900,
+                )
+            )
+            unchanged = asyncio.run(
+                m._settle_loading_state(object(), "normal page body", max_s=4.0, limit=900)
+            )
+        self.assertIn("今日已签到", settled)
+        self.assertEqual(unchanged, "normal page body")
+
     def test_connection_closed_navigation_is_upstream_unavailable(self):
         m = load_runner("review_connection_closed")
         self.assertEqual(
