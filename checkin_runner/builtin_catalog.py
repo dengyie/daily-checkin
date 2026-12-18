@@ -1420,6 +1420,23 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # false),共享 profile 会话已由用户手动建立,通用 newapi_profile 零新代码
     # (同 opsuse/ximupowers/anytoken 先例),签到入口 /profile「立即签到」。
     _N("lblb", "https://api1.lblb.eu/profile", prefer_catalog_url=True),
+    # nbapi(NBAPI / nbapi.moyuhut.top)—— 2026-12-18 接入,mac 节点(9222 已登录
+    # @mangoqwq)。Sub2API 网关变体(/api/status 404 非 New API,LinuxDO Connect,
+    # localStorage.auth_token Bearer JWT):/checkin 按钮「立即签到」→ POST
+    # /api/v1/user/daily-checkin/claim → 翻「今日已签到」(disabled) + +{reward}。
+    # API 要 Bearer(同 novalyte/gogo 先例)→ 禁 signin_api,纯 UI browser 通道。
+    _B(
+        "nbapi",
+        "https://nbapi.moyuhut.top/checkin",
+        signs=[
+            'button:has-text("立即签到")',
+        ],
+        already=[
+            'button:has-text("今日已签到")',
+            'text=今日已签到',
+        ],
+        prefer_catalog_url=True,
+    ),
 ]
 
 

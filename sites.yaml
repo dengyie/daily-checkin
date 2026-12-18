@@ -2356,3 +2356,25 @@ sites:
     already:
       - '#signInBtn[disabled]'
       - 'text=今日已签到'
+  # nbapi(NBAPI / nbapi.moyuhut.top)—— 2026-12-18 接入,mac 节点(9222 已登录
+  # @mangoqwq)。Sub2API 网关变体(/api/status 404 非 New API,LinuxDO Connect
+  # OAuth,localStorage auth_token Bearer JWT):签到页 /checkin,GET
+  # /api/v1/user/daily-checkin + POST /api/v1/user/daily-checkin/claim。
+  # 未签标题「今日尚未签到」+ 按钮「立即签到」→ 已签标题与按钮均翻
+  # 「今日已签到」(disabled=true) + 卡片「+{reward}」(5–20 额度)。
+  # API 要 Bearer(同 apifuli/novalyte/gogo 先例)→ 禁走 signin_api,纯 UI browser 通道。
+  - name: 'nbapi'
+    url: https://nbapi.moyuhut.top/checkin
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("立即签到")'
+    already:
+      - 'button:has-text("今日已签到")'
+      - 'text=今日已签到'
+  # nbapi_win(NBAPI 账号2: 台式机账号)—— 2026-12-18 接入。同 anytoken_win/
+  # gogo_win/birdman_win 先例:Windows 9222 浏览器自己的登录态跑同构 browser
+  # 通道;dispatch 按 *_win 命名约定 pin win,Mac staging DB 不登记防双跑;
+  # win 本地 data/tasks 每日投影行供调度 seed,不新增 Mac Obsidian 每日任务行。
+  - name: 'nbapi_win'
+    inherit: nbapi
