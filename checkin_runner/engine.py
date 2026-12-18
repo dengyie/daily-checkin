@@ -196,6 +196,7 @@ from checkin_runner.sso import (
     _attempt_account_login_then_reload,
     _ensure_account_logged_in,
     bypass_chrome_interstitial_if_needed,
+    is_terminal_sso_failure,
     maybe_sso_if_needed,
     result_from_sso_failure,
     sso_fail_msg,
@@ -786,9 +787,7 @@ async def legacy_checkin_on_page(
                 page, browser=browser, allow_linuxdo=not sso_disabled
             )
         )
-        if sso_status in ("CLOUDFLARE", "TIMEOUT", "UPSTREAM_UNAVAILABLE") or (
-            sso_status and str(sso_status).startswith("FAIL")
-        ):
+        if is_terminal_sso_failure(sso_status):
             return result_from_sso_failure(sso_status, kind)
         if sso_status == "NO_BUTTON":
             text0 = await page_text(page, 500)
@@ -842,9 +841,7 @@ async def legacy_checkin_on_page(
                 await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
                 await wait_text_ready(page, 40, 12)
                 await dismiss_obstructing_dialogs(page, stage="post_sso")
-            elif sso_status in ("CLOUDFLARE", "TIMEOUT", "UPSTREAM_UNAVAILABLE") or (
-                sso_status and str(sso_status).startswith("FAIL")
-            ):
+            elif is_terminal_sso_failure(sso_status):
                 return result_from_sso_failure(sso_status, kind)
             elif sso_status == "NO_BUTTON":
                 btn0, _ = await first_visible(page, sign_selectors, timeout_each=800)
@@ -1116,7 +1113,7 @@ async def legacy_checkin_on_page(
                         return fail_result("timeout",
                                            detail="sso authorize callback did not land",
                                            adapter=kind)
-                    if sso_retry == "UPSTREAM_UNAVAILABLE":
+                    if sso_retry in ("UPSTREAM_UNAVAILABLE", "BUSINESS_INELIGIBLE"):
                         return result_from_sso_failure(sso_retry, kind)
                     if sso_retry and str(sso_retry).startswith("FAIL"):
                         return fail_result("auth_required",

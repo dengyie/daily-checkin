@@ -699,7 +699,6 @@ sites:
     prefer_catalog_url: true
     signs:
       - 'button:has-text("立即签到")'
-      - 'button:has-text("每日签到")'
     already:
       - 'text=今日已签到'
       - 'text=签到成功'
@@ -2074,16 +2073,18 @@ sites:
   # 密码框不可见 → 探测必 NO_BUTTON,上述兜底从未真正触发(12-01/02/04/13
   # auth_required 全是这个根因)。先点「密码登录」tab 切出密码框再探测;
   # 登录表单 #phone/#pwd,无验证码(验证码登录 tab 才有算术 captcha)。
+  # 2026-12-18 改版: /membership 默认停在「会员套餐」tab,真实每日签到卡(.checkin-card /
+  # button.ck-go「今日签到 +10 鱼币」)迁入「签到与加购」tab(hash #checkin 直达该 tab)。
   - name: 'minekuai'
-    url: https://minekuai.cn/membership
+    url: https://minekuai.cn/membership#checkin
     kind: browser
     prefer_catalog_url: true
     ready_rounds: 20
     login_prep_selectors:
       - 'button:text-is("密码登录")'
     signs:
-      - 'button.ck-go:has-text("签到")'
-      - 'button:has-text("今日签到"):not(:disabled)'
+      - 'button.ck-go:has-text("签到"):not(:has-text("已签到")):not([disabled]):not([aria-disabled="true"])'
+      - 'button:has-text("今日签到"):not(:disabled):not([aria-disabled="true"])'
     already:
       - 'button.ck-go:has-text("今日已签到")'
       - 'text=今天已签到'
@@ -2390,3 +2391,22 @@ sites:
     url: https://free.bitwiseplus.cc/profile
     kind: newapi_profile
     prefer_catalog_url: true
+  # tianji(天机 AI / api.tianji.cc.cd)—— 2026-12-18 接入,mac 节点。
+  # 标准 New API v1.0.0-rc.52(/api/status 实证 linuxdo_oauth=true、
+  # turnstile_check=false、checkin_enabled=false、quota_per_unit=500000);
+  # 站方把每日签到放在独立静态页 /games/(games.js?v=2):未登录时 #gLoginTip
+  # 显出「请先 登录账号」(<a href="/login"> → 标准 LinuxDO 登录)且 #gCheckin
+  # 仍在 DOM 中;已登录未签 #gCheckin 显示「立即签到 ($0.10–$0.50)」enabled
+  # → POST /tianji-api/checkin → 已签翻 #gCheckin disabled「今日已签到」+
+  # #gCkMsg「签到成功！+$X / 今日奖励 +$X」。走 browser 通道,不登记账密。
+  - name: 'tianji'
+    url: https://api.tianji.cc.cd/games/
+    kind: browser
+    prefer_catalog_url: true
+    ready_rounds: 15
+    signs:
+      - '#gCheckin:has-text("立即签到"):not(:disabled)'
+    already:
+      - '#gCheckin[disabled]:has-text("今日已签到")'
+      - 'text=今日已签到'
+      - 'text=签到成功'

@@ -576,7 +576,7 @@ def looks_logged_out(text: str) -> bool:
     if ("用户名或电子邮件" in text and "密码" in text) or ("Forgot password" in text):
         return True
     if re.search(
-        r"(请先登录|需要登录|登录后继续|登录您的账户|登录您的帐户|"
+        r"(请先\s*登录|需要登录|登录后继续|登录您的账户|登录您的帐户|"
         r"立即登录|Sign in to|Please log in|Please sign in)",
         text,
     ):

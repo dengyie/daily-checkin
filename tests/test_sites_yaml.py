@@ -1809,13 +1809,12 @@ class TestSitesYaml(unittest.TestCase):
         self.assertIsNone(get_account_credential("linggan10s"))
 
     def test_yaml_registers_minekuai_entry(self):
-        """minekuai(麦块云 / minekuai.cn) 2026-11-19 接入:自研 SPA,签到在
-        /membership 会员中心「每日签到」卡;未签 button.ck-go「签到 +N 鱼币」,
-        已签变「今日已签到 +N」且 aria-disabled=true;已签卡 hint「今天已签到」。
-        共享 9222 手机号会话已登录。2026-12-13 补 login_prep_selectors:登录页
-        默认停在「验证码登录」tab,密码框不可见,账密兜底(12-05 登记账密)探测
-        必 NO_BUTTON 从未真正触发(12-01/02/04/13 auth_required 根因);先点
-        「密码登录」tab 切出密码框。"""
+        """minekuai(麦块云 / minekuai.cn) 2026-11-19 接入(2026-12-18 改版迁移
+        #checkin 锚点):自研 SPA,签到在 /membership#checkin「签到与加购」tab
+        「每日签到」卡;未签 button.ck-go「今日签到 +N 鱼币」,已签变「今日已签到
+        +N」且 aria-disabled=true;已签卡 hint「今天已签到」。共享 9222 手机号
+        会话已登录。2026-12-13 补 login_prep_selectors:登录页默认停在「验证码
+        登录」tab,密码框不可见,先点「密码登录」tab 切出密码框。"""
         import yaml
         yaml_path = ROOT / "sites.yaml"
         self.assertTrue(yaml_path.exists())
@@ -1829,22 +1828,22 @@ class TestSitesYaml(unittest.TestCase):
         )
         a = _adapter_from_yaml_entry(entry)
         self.assertEqual(a.kind, "browser")
-        self.assertEqual(a.url, "https://minekuai.cn/membership")
+        self.assertEqual(a.url, "https://minekuai.cn/membership#checkin")
         self.assertTrue(a.prefer_catalog_url)
         # 2026-12-13: 账密兜底前置 tab 切换——没有它密码框不可见,兜底形同虚设
         self.assertIn('button:text-is("密码登录")', " ".join(a.login_prep_selectors))
-        # 未签态按钮:ck-go「签到 +N 鱼币」;排除已签态文案防复点
+        # 未签态按钮:ck-go「今日签到 +N 鱼币」;排除已签态/禁用态文案防复点
         self.assertIn('button.ck-go:has-text("签到")', " ".join(a.sign_selectors))
         # 已签态:「今日已签到 +N」aria-disabled=true + hint「今天已签到」
         self.assertIn('button.ck-go:has-text("今日已签到")', " ".join(a.already_selectors))
         self.assertIn("今天已签到", " ".join(a.already_selectors))
         resolved = resolve_site("minekuai", "https://minekuai.cn/membership")
-        self.assertEqual(resolved.url, "https://minekuai.cn/membership")
+        self.assertEqual(resolved.url, "https://minekuai.cn/membership#checkin")
         self.assertEqual(resolved.kind, "browser")
         builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "minekuai"), None)
         self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 minekuai")
         self.assertEqual(builtin_entry.kind, "browser")
-        self.assertEqual(builtin_entry.url, "https://minekuai.cn/membership")
+        self.assertEqual(builtin_entry.url, "https://minekuai.cn/membership#checkin")
         self.assertEqual(builtin_entry.sign_selectors, a.sign_selectors)
         self.assertEqual(builtin_entry.already_selectors, a.already_selectors)
         # 账密兜底字段与 yaml 条目等价
@@ -3221,6 +3220,42 @@ class TestSitesYaml(unittest.TestCase):
             self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
         # LinuxDO OAuth 站(9222 共享 profile):不登记账密
         self.assertIsNone(get_account_credential("bitwiseplus"))
+
+    def test_yaml_registers_tianji_entry(self):
+        """tianji(天机 AI / api.tianji.cc.cd) 2026-12-18 接入:mac 节点(标准 LinuxDO
+        登录,仅登记不现场跑登录)。New API rc.52(linuxdo_oauth=true,
+        checkin_enabled=false),独立 /games/ 页 #gCheckin「立即签到 ($0.10–$0.50)」
+        → POST /tianji-api/checkin → #gCheckin[disabled]「今日已签到」+「签到成功」;
+        未登录时 #gLoginTip「请先 登录账号」(<a href="/login">) 须触发 looks_logged_out。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "tianji"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 tianji 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential, looks_logged_out,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://api.tianji.cc.cd/games/")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertEqual(a.ready_rounds, 15)
+        self.assertIn('#gCheckin:has-text("立即签到"):not(:disabled)', a.sign_selectors)
+        self.assertIn('#gCheckin[disabled]:has-text("今日已签到")', a.already_selectors)
+        resolved = resolve_site("tianji", "https://api.tianji.cc.cd/games/")
+        self.assertEqual(resolved.kind, "browser")
+        self.assertEqual(resolved.url, "https://api.tianji.cc.cd/games/")
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "tianji"), None)
+        self.assertIsNotNone(builtin_entry, "内置 adapter 应包含 tianji")
+        for k in vars(builtin_entry):
+            self.assertEqual(getattr(a, k), getattr(builtin_entry, k), f"字段 {k} 不等价")
+        self.assertTrue(looks_logged_out("请先 登录账号 后参与签到与游艺。"))
+        # 标准 LinuxDO OAuth 站:不登记账密
+        self.assertIsNone(get_account_credential("tianji"))
 
     def test_yaml_registers_switched_entry(self):
         """switched(panel.switched.cloud / Cloud Tokens) 2026-12-02 接入:

@@ -18,6 +18,7 @@ from checkin_runner.config import (
     CDP_CALL_TIMEOUT_S,
     CF_WAIT_S,
     CLOSE_TIMEOUT_S,
+    CTA_WAIT_S,
     CheckinResult,
     GITHUB_SELECTORS,
     GOTO_TIMEOUT_MS,
@@ -39,6 +40,7 @@ from checkin_runner.confirm import (
     click_first_visible,
     confirm_signal,
     disarm_checkin_response_watcher,
+    is_auth_page_url,
     is_valid_checkin_confirm,
     looks_logged_out,
     page_text,
@@ -929,9 +931,14 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         await page.goto("https://mzlone.top/profile", wait_until="commit", timeout=GOTO_TIMEOUT_MS)
     except Exception:
         pass
-    await wait_text_ready(page, 30, adapter.ready_rounds)
-    prof_url = await page_url(page)
-    if "sign-in" in prof_url:
+    await wait_text_ready(page, 30, max(adapter.ready_rounds, 10))
+    prof_url = (await page_url(page)).lower()
+    prof_text = await page_text(page, 900)
+    if (
+        "sign-in" in prof_url
+        or is_auth_page_url(prof_url)
+        or looks_logged_out(prof_text)
+    ):
         # 未登录 → 走 GitHub OAuth
         print("  mzlone not logged in, need GitHub OAuth", flush=True)
         cta = await click_first_visible(page, GITHUB_SELECTORS, timeout_each=1200)
@@ -952,7 +959,8 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     else:
         print("  mzlone already logged in, goto /profile directly", flush=True)
 
-    al_text = await page_text(page, 2000)
+    await dismiss_obstructing_dialogs(page, stage="post_load")
+    al_text = await page_text(page, 8000)
     # 「每日仅可签到一次」是说明文案,未签到页也有,绝不能当已签(同 guxiaomo/llmroutes).
     already_indicators = ['今日已签到', '今日已签', '已经签到', '已签到']
     if _has_done_indicator_with_cta_guard(al_text, already_indicators):
@@ -965,7 +973,7 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     # 扫「立即签到」按钮 → 点击
     btn = await click_first_visible(page, adapter.sign_selectors, timeout_each=1500)
     if not btn:
-        _, btn = await wait_for_any_visible(page, adapter.sign_selectors, 4.0)
+        _, btn = await wait_for_any_visible(page, adapter.sign_selectors, min(CTA_WAIT_S, 12.0))
         if btn:
             try:
                 await page.click(btn, timeout=2000)
@@ -973,16 +981,19 @@ async def mzlone_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
                 pass
 
     if not btn:
-        # 再次尝试确认是否已在“已签到”或没有签到按钮（如当日无资格或已完成）
-        curr_text = await page_text(page, 2000)
+        # 再次尝试确认是否已在“已签到”、掉回登录页或确实没有签到按钮
+        curr_text = await page_text(page, 8000)
         if _has_done_indicator_with_cta_guard(curr_text, already_indicators):
             return confirmed_done_result("already checked in on /profile", adapter=kind)
+        curr_url = (await page_url(page)).lower()
+        if "sign-in" in curr_url or is_auth_page_url(curr_url) or looks_logged_out(curr_text):
+            return fail_result("auth_required", detail="mzlone profile redirected to login", adapter=kind, stage="login")
         return fail_result("no_button", adapter=kind, stage="confirm")
 
     # 确认签到成功(立即签到 → 签到成功 / 今日已签到 等)
     await asyncio.sleep(2.5)
     try:
-        after_text = await page_text(page, 800)
+        after_text = await page_text(page, 8000)
     except Exception:
         after_text = ""
     confirmed = any(

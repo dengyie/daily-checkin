@@ -619,12 +619,54 @@ def is_github_authorize_url(url: str) -> bool:
     return "authorize" in path
 
 
+def _is_oauth_callback_pending(url: str) -> bool:
+    """True when URL is a login route or intermediate OAuth callback awaiting code exchange.
+
+    SPA sites (e.g. New API clones such as mzlone.top/oauth/github?code=...&is)
+    land on an empty callback route first while asynchronously exchanging `code`
+    for session cookies. Returning OK or navigating away before that exchange
+    completes leaves the session unauthenticated (mzlone 2026-12-18 FAIL:no_button).
+    """
+    try:
+        parsed = urlparse((url or "").strip())
+    except Exception:
+        return False
+    path = (parsed.path or "").lower().rstrip("/")
+    if is_auth_page_url(url):
+        return True
+    if any(seg in path for seg in ("/oauth/", "/oauth2/", "/auth/callback")) or path in {
+        "/oauth",
+        "/callback",
+    }:
+        return True
+    query = (parsed.query or "").lower()
+    if ("code=" in query or "token=" in query) and any(
+        seg in path for seg in ("oauth", "callback", "login", "sign-in", "signin")
+    ):
+        return True
+    return False
+
+
 def sso_terminal_page_status(text: str, url: str) -> str | None:
     """Map deterministic OAuth-path failures without waiting for SSO timeout."""
+    if is_linuxdo_authorize_url(url) and re.search(
+        r"(?:你的信任等级\s*\d+\s*[，,]?\s*)?不满足该应用的要求", text or ""
+    ):
+        return "BUSINESS_INELIGIBLE"
     block = classify_page_block(text, url)
     if block and block[0] == "upstream_unavailable":
         return "UPSTREAM_UNAVAILABLE"
     return None
+
+
+def is_terminal_sso_failure(status: object) -> bool:
+    """True when an SSO helper status represents a deterministic failure."""
+    return status in (
+        "CLOUDFLARE",
+        "TIMEOUT",
+        "UPSTREAM_UNAVAILABLE",
+        "BUSINESS_INELIGIBLE",
+    ) or (bool(status) and str(status).startswith("FAIL"))
 
 
 def _sso_origin_matches(origin_host: str, url: str) -> bool:
@@ -743,6 +785,7 @@ async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> 
         cloudflare_since = None
         cf_solve_tried = False
         reclicked = False
+        closed_polls = 0
 
         while time.monotonic() < deadline:
             try:
@@ -802,9 +845,17 @@ async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> 
                 continue
 
             if hasattr(active, "is_closed") and active.is_closed():
-                if active is not page:
+                if active is not page and not (hasattr(page, "is_closed") and page.is_closed()):
                     active = page
+                    closed_polls = 0
+                    continue
+                closed_polls += 1
+                if closed_polls >= 2:
+                    print("  SSO root tab closed with no replacement tab", flush=True)
+                    return "FAIL"
+                await asyncio.sleep(1.0)
                 continue
+            closed_polls = 0
 
             lower_url = url.lower()
             elapsed = time.monotonic() - click_t0
@@ -1042,15 +1093,20 @@ async def _try_github_oauth_locked(page, timeout: float | None = None, browser=N
                 await asyncio.sleep(1.5)
                 continue
 
-            # 站点回跳(非未登录态)且确实走过了授权页 → 视为授权完成
-            if saw_authorize and not looks_logged_out(text):
+            # 站点回跳(非未登录态、已离开 OAuth callback 换饼中转页)且走过授权页 → 视为授权完成
+            if (
+                saw_authorize
+                and not is_github_authorize_url(lower_url)
+                and not _is_oauth_callback_pending(lower_url)
+                and not looks_logged_out(text)
+            ):
                 return "OK"
 
             # GitHub 已登录时授权页常一闪即回跳,SSO_POLL_S 轮询未必抓到 authorize
             # URL,saw_authorize 永不为 True → 旧逻辑超时。且 OAuth 常在新 tab 打开
             # 完成回跳(原 gate page 仍停在 /login 未登录态),只看 cur 会漏判。
             # 故遍历所有 page:任一已落回目标站点(return_host,且非 GitHub 登录表单、
-            # 非未登录态)→ 视为授权完成回跳。
+            # 非 OAuth 换饼中转页、非未登录态)→ 视为授权完成回跳。
             # 实证:2026-08-26 smoke 点「使用 GitHub 继续」后新 tab 秒回 agentrouter
             # /console/token(已登录),原 page 仍在 /login,旧逻辑超时。
             # 收紧:必须回跳到目标站点本身,否则像 base64.us 这种早先开着
@@ -1070,6 +1126,7 @@ async def _try_github_oauth_locked(page, timeout: float | None = None, browser=N
                         if (
                             not is_github_authorize_url(tu)
                             and not _is_github_login_page(tt, tu)
+                            and not _is_oauth_callback_pending(tu)
                             and not looks_logged_out(tt)
                         ):
                             print(f"  GitHub OAuth: 回跳 {return_host} 已登录态 {tu[:60]},视为授权完成", flush=True)
@@ -1326,6 +1383,13 @@ def sso_fail_msg(status: str | None) -> str:
 
 
 def result_from_sso_failure(status: str, adapter: str) -> CheckinResult:
+    if status == "BUSINESS_INELIGIBLE":
+        return fail_result(
+            "business_ineligible",
+            detail="LinuxDO trust level below app requirement",
+            adapter=adapter,
+            stage="auth",
+        )
     if status == "UPSTREAM_UNAVAILABLE":
         return fail_result(
             "upstream_unavailable",

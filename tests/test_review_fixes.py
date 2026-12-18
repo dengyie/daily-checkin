@@ -114,6 +114,16 @@ class ReviewFixTests(unittest.TestCase):
             ),
             "UPSTREAM_UNAVAILABLE",
         )
+        self.assertEqual(
+            m.sso_terminal_page_status(
+                "LINUX DO Connect\nAzureKilnAPI\n最低 3 级\n你的信任等级 2，不满足该应用的要求",
+                "https://connect.linux.do/oauth2/authorize?client_id=abc",
+            ),
+            "BUSINESS_INELIGIBLE",
+        )
+        res = m.result_from_sso_failure("BUSINESS_INELIGIBLE", "newapi_profile")
+        self.assertEqual(res.reason, "business_ineligible")
+        self.assertTrue(m.is_terminal_sso_failure("BUSINESS_INELIGIBLE"))
         self.assertIsNone(
             m.sso_terminal_page_status(
                 "授权应用访问您的 LinuxDO 账户",

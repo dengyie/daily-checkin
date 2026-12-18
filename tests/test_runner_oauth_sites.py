@@ -1008,6 +1008,165 @@ class TestMzloneLoginPlusSignin(unittest.TestCase):
         self.assertEqual(res.status, "OK")
         self.assertIn("mzlone sign-in", res.detail)
 
+    def test_try_github_oauth_waits_past_oauth_callback_before_ok(self):
+        """GitHub 回跳停在 /oauth/github?code=... 时正值前端异步换 cookie,
+        绝不能当成授权完成提前放行,必须等跳离 callback 页后再返回 OK。"""
+        from unittest.mock import AsyncMock
+        from checkin_runner import sso
+
+        self.assertTrue(sso._is_oauth_callback_pending("https://mzlone.top/oauth/github?code=abc&is"))
+        self.assertTrue(sso._is_oauth_callback_pending("https://mzlone.top/sign-in?redirect=%2Fprofile"))
+        self.assertFalse(sso._is_oauth_callback_pending("https://mzlone.top/dashboard/overview"))
+        self.assertFalse(sso._is_oauth_callback_pending("https://mzlone.top/profile"))
+
+        class CallbackPage:
+            def __init__(self, urls):
+                self._urls = list(urls)
+                self._idx = 0
+
+            @property
+            def url(self):
+                u = self._urls[min(self._idx, len(self._urls) - 1)]
+                return u
+
+            def advance(self):
+                if self._idx + 1 < len(self._urls):
+                    self._idx += 1
+
+        cb_page = CallbackPage([
+            "https://mzlone.top/oauth/github?code=9087958e1eb1420d70d5&is",
+            "https://mzlone.top/oauth/github?code=9087958e1eb1420d70d5&is",
+            "https://mzlone.top/dashboard/overview",
+        ])
+
+        class FakeContext:
+            def __init__(self, pages):
+                self.pages = pages
+
+        class FakeBrowser:
+            def __init__(self, pages):
+                self.contexts = [FakeContext(pages)]
+
+        observed_urls = []
+
+        async def fake_text(target, _limit=900):
+            return ""
+
+        async def fake_url(target):
+            return target.url
+
+        async def fake_sleep(_s):
+            cb_page.advance()
+
+        browser = FakeBrowser([cb_page])
+        with mock.patch.object(sso, "page_text", fake_text), \
+             mock.patch.object(sso, "page_url", fake_url), \
+             mock.patch.object(sso, "page_cdp_target_id", AsyncMock(return_value=None)), \
+             mock.patch.object(sso, "SSO_POLL_S", 0.01), \
+             mock.patch.object(sso.asyncio, "sleep", fake_sleep), \
+             mock.patch("builtins.print", side_effect=lambda *a, **k: observed_urls.append(" ".join(str(x) for x in a))):
+            status = self.asyncio.run(
+                sso._try_github_oauth_locked(cb_page, timeout=2.0, browser=browser, return_host="mzlone.top")
+            )
+        self.assertEqual(status, "OK")
+        self.assertTrue(any("/dashboard/overview" in msg for msg in observed_urls), observed_urls)
+
+    def test_mzlone_checkin_reports_auth_required_when_profile_bounces_to_signin(self):
+        """OAuth 后落 /profile 若因会话未落稳被踢回 /sign-in,应报 auth_required 而非 no_button。"""
+        m = self.m
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                return None
+
+        urls = iter([
+            "https://mzlone.top/sign-in?redirect=%2Fprofile",
+            "https://mzlone.top/sign-in?redirect=%2Fprofile",
+        ])
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dismiss(*a, **k):
+            return 0
+
+        async def fake_click(page, selectors, timeout_each=800):
+            if "GitHub" in " ".join(selectors or []):
+                return "github-sel"
+            return None
+
+        async def fake_wait_vis(*a, **k):
+            return None, None
+
+        async def fake_oauth(*a, **k):
+            return "OK"
+
+        async def fake_terms(*a, **k):
+            return 0
+
+        async def fake_text(*a, **k):
+            return "使用 GitHub 继续 登录"
+
+        async def fake_purl(*a, **k):
+            return next(urls, "https://mzlone.top/sign-in")
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dismiss), \
+             mock.patch.object(m, "click_first_visible", fake_click), \
+             mock.patch.object(m, "wait_for_any_visible", fake_wait_vis), \
+             mock.patch.object(m, "try_github_oauth", fake_oauth), \
+             mock.patch.object(m, "check_terms", fake_terms), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "page_url", fake_purl):
+            builtin = next(ad for ad in m._BUILTIN_SITE_ADAPTERS if ad.name == "mzlone")
+            res = self.asyncio.run(m.mzlone_checkin(FakePage(), builtin, browser=None))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "auth_required")
+
+    def test_mzlone_checkin_already_detected_past_2000_chars(self):
+        """/profile 会话列表超过 2000 字时,已签到状态位于 2500+ 字处,必须判 ALREADY 且不点折叠标题。"""
+        m = self.m
+        long_profile_text = ("登录会话 Chrome macOS\n" * 180) + "每日签到\n已签到\n\n今天 +$0.068\n"
+
+        class FakePage:
+            async def goto(self, url, **kwargs):
+                return None
+
+        async def fake_wait(*a, **k):
+            return True
+
+        async def fake_cf(*a, **k):
+            return None
+
+        async def fake_dismiss(*a, **k):
+            return 0
+
+        async def fake_click(*a, **k):
+            raise AssertionError("must not click CTA when already checked in")
+
+        async def fake_text(page, limit=900):
+            return long_profile_text[:limit]
+
+        async def fake_purl(*a, **k):
+            return "https://mzlone.top/profile"
+
+        with mock.patch.object(m, "wait_text_ready", fake_wait), \
+             mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", fake_dismiss), \
+             mock.patch.object(m, "click_first_visible", fake_click), \
+             mock.patch.object(m, "page_text", fake_text), \
+             mock.patch.object(m, "page_url", fake_purl):
+            builtin = next(ad for ad in m._BUILTIN_SITE_ADAPTERS if ad.name == "mzlone")
+            self.assertEqual(builtin.sign_selectors, ['button:has-text("立即签到")'])
+            res = self.asyncio.run(m.mzlone_checkin(FakePage(), builtin, browser=None))
+
+        self.assertEqual(res.status, "ALREADY")
+
 
 class TestLlmroutesDualOAuth(unittest.TestCase):
     """llmroutes.cn(LLM Routes / New API):双账号(GitHub + Linux Do OAuth)登录 + 签到两步.

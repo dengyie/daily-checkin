@@ -399,12 +399,14 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # 2026-12-13 补 login_prep_selectors: 账密兜底(12-05 登记账密)从未真正
     # 触发——登录页默认停在「验证码登录」tab,密码框不可见,探测必 NO_BUTTON
     # (12-01/02/04/13 auth_required 全是这个根因)。先点「密码登录」tab 再探测。
+    # 2026-12-18 改版: /membership 默认停在「会员套餐」tab,真实 .checkin-card /
+    # button.ck-go「今日签到 +10 鱼币」收在「签到与加购」tab(URL 带 #checkin 直达)。
     _B(
         "minekuai",
-        "https://minekuai.cn/membership",
+        "https://minekuai.cn/membership#checkin",
         signs=[
-            'button.ck-go:has-text("签到")',
-            'button:has-text("今日签到"):not(:disabled)',
+            'button.ck-go:has-text("签到"):not(:has-text("已签到")):not([disabled]):not([aria-disabled="true"])',
+            'button:has-text("今日签到"):not(:disabled):not([aria-disabled="true"])',
         ],
         already=[
             'button.ck-go:has-text("今日已签到")',
@@ -617,7 +619,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     _B(
         "mzlone",
         "https://mzlone.top/profile",
-        signs=['button:has-text("立即签到")', 'button:has-text("每日签到")'],
+        signs=['button:has-text("立即签到")'],
         already=['text=今日已签到', 'text=签到成功', 'text=今日已签', 'text=已签到'],
         prefer_catalog_url=True,
         kind="mzlone",
@@ -1442,6 +1444,25 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     # turnstile_check=false, quota_per_unit=500000),签到入口 /profile「立即签到」。
     # 通用 newapi_profile 通道(同 opsuse/ximupowers/anytoken 先例)。
     _N("bitwiseplus", "https://free.bitwiseplus.cc/profile", prefer_catalog_url=True),
+    # tianji(天机 AI / api.tianji.cc.cd)—— 2026-12-18 接入,mac 节点。
+    # New API rc.52(linuxdo_oauth=true, turnstile_check=false, checkin_enabled=false):
+    # 独立静态游艺签到页 /games/,按钮 #gCheckin「立即签到 ($0.10–$0.50)」→
+    # POST /tianji-api/checkin → #gCheckin[disabled]「今日已签到」+「签到成功！+$X」。
+    _B(
+        "tianji",
+        "https://api.tianji.cc.cd/games/",
+        signs=[
+            '#gCheckin:has-text("立即签到"):not(:disabled)',
+        ],
+        already=[
+            '#gCheckin[disabled]:has-text("今日已签到")',
+            'text=今日已签到',
+            'text=签到成功',
+        ],
+        prefer_catalog_url=True,
+        ready_rounds=15,
+        kind="browser",
+    ),
 ]
 
 
