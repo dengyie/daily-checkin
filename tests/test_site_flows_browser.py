@@ -2800,5 +2800,177 @@ class TestTianjiDualCheckin(unittest.TestCase):
             self.assertEqual(res.reason, expected_reason)
 
 
+class TestPipiwangRedesignAndMengmaBlock(unittest.TestCase):
+    """2026-12-19 排查修复回归: pipiwangcom 落地页展卡误匹配 + mengmaai_checkin 断连归类."""
+
+    def setUp(self):
+        self.m = load_mod()
+        self.asyncio = __import__("asyncio")
+
+    def test_console_ready_ignores_landing_showcase_card_and_checks_real_cta(self):
+        """落地页 showcase card 含「独立签到」, _pipiwangcom_console_ready 不得再用宽泛签到匹配."""
+        m = self.m
+        seen_selectors = []
+
+        async def fake_first_visible(_page, selectors, timeout_each=700):
+            seen_selectors.append(tuple(selectors))
+            return None, None
+
+        class FakePage:
+            async def evaluate(self, _expr):
+                return False
+
+        with mock.patch.object(m, "first_visible", fake_first_visible):
+            ready = self.asyncio.run(m._pipiwangcom_console_ready(FakePage()))
+
+        self.assertFalse(ready)
+        self.assertEqual(seen_selectors, [m._PIPI_CONSOLE_CTA_SELECTORS])
+        self.assertNotIn('button:has-text("签到")', m._PIPI_CONSOLE_CTA_SELECTORS)
+        self.assertIn("#checkinBtn", m._PIPI_CONSOLE_CTA_SELECTORS)
+
+    def test_pipiwangcom_catalog_selectors_avoid_landing_showcase_card(self):
+        """pipiwangcom / pipiwangcom-2 必须锚定 #checkinBtn，移除宽泛 button:has-text(\"签到\")."""
+        m = self.m
+        for name in ("pipiwangcom", "pipiwangcom-2"):
+            a = m.resolve_site(name, "https://img.pipiwangcom.com/")
+            self.assertEqual(a.sign_selectors[0], "#checkinBtn:not([disabled])")
+            self.assertNotIn('button:has-text("签到")', a.sign_selectors)
+
+    def test_mengmaai_checkin_classifies_connection_closed_as_upstream_unavailable(self):
+        """mengmaai 遭遇 Chrome ERR_CONNECTION_CLOSED 错误页应报 upstream_unavailable 而非 no_button."""
+        m = self.m
+        adapter = m.resolve_site("mengmaai_win", "https://mengmaai.pro/checkin")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        err_body = "无法访问此网站\nmengmaai.pro 意外终止了连接。\nERR_CONNECTION_CLOSED"
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="chrome-error://chromewebdata/")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value=err_body)):
+            res = self.asyncio.run(m.mengmaai_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "upstream_unavailable")
+
+
+class TestNovalyteCheckinFlow(unittest.TestCase):
+    """2026-12-19 novalyte SPA 白屏崩溃时通过同源 Bearer API 签到并核账."""
+
+    def setUp(self):
+        self.m = load_mod()
+        self.asyncio = __import__("asyncio")
+
+    def test_spa_blank_claims_via_bearer_api_and_verifies_status(self):
+        m = self.m
+        adapter = m.resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        calls = []
+
+        async def fake_api(_page, method, path):
+            calls.append((method, path))
+            if (method, path) == ("GET", "/api/checkin/status") and len(calls) == 1:
+                return {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": False, "reward": 0, "balance": 17.4}}
+            if (method, path) == ("POST", "/api/checkin"):
+                return {"hasToken": True, "status": 200, "data": {"ok": True, "reward": 1.25, "balance": 18.65}}
+            if (method, path) == ("GET", "/api/checkin/status"):
+                return {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": True, "reward": 1.25, "balance": 18.65}}
+            raise AssertionError(f"unexpected call: {method} {path}")
+
+        with mock.patch.object(m, "_novalyte_api", fake_api), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+
+        self.assertEqual(calls, [("GET", "/api/checkin/status"), ("POST", "/api/checkin"), ("GET", "/api/checkin/status")])
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(res.action.kind, "api_post")
+        self.assertEqual(res.balance.currency, "CNY")
+        self.assertAlmostEqual(res.balance.amount, 18.65)
+        self.assertEqual(res.balance.reward_text, "+¥1.25")
+
+    def test_spa_blank_already_checked_in_skips_post_and_reward_attribution(self):
+        m = self.m
+        adapter = m.resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        calls = []
+
+        async def fake_api(_page, method, path):
+            calls.append((method, path))
+            return {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": True, "reward": 1.25, "balance": 18.65}}
+
+        with mock.patch.object(m, "_novalyte_api", fake_api), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+
+        self.assertEqual(calls, [("GET", "/api/checkin/status")])
+        self.assertEqual(res.status, "ALREADY")
+        self.assertIsNone(res.balance.reward_text)
+
+    def test_spa_blank_missing_token_returns_auth_required(self):
+        m = self.m
+        adapter = m.resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        with mock.patch.object(m, "_novalyte_api", mock.AsyncMock(return_value={"hasToken": False, "status": 0, "data": None})), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "auth_required")
+
+    def test_spa_blank_post_without_status_confirm_returns_no_confirm(self):
+        m = self.m
+        adapter = m.resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        seq = iter([
+            {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": False, "balance": 17.4}},
+            {"hasToken": True, "status": 200, "data": {"ok": True, "reward": 1.0}},
+            {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": False, "balance": 17.4}},
+        ])
+        with mock.patch.object(m, "_novalyte_api", mock.AsyncMock(side_effect=lambda *_: next(seq))), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "no_confirm")
+
+
 if __name__ == "__main__":
     unittest.main()

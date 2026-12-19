@@ -5,7 +5,7 @@ import asyncio
 import re
 import time
 from datetime import datetime
-from checkin_core.models import ActionEvidence
+from checkin_core.models import ActionEvidence, BalanceEvidence
 
 from checkin_runner.config import (
     CF_WAIT_S,
@@ -190,6 +190,9 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
+    block = classify_page_block(await page_text(page, 900), await page_url(page))
+    if block:
+        return fail_result(block[0], detail=block[1], adapter=kind)
     # 2026-12-14 站方新增「站点公告」模态(「关于余额少的问题…」+「知道了」),
     # 盖住签到卡 → 按钮点击被遮罩吞掉 → no_confirm(当日晨批两连实证; 探针
     # 实证通用 dismiss 可关: dismissed=1, 公告含显式「知道了」dismiss 词)。
@@ -1316,6 +1319,9 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
+    block = classify_page_block(await page_text(page, 900), await page_url(page))
+    if block:
+        return fail_result(block[0], detail=block[1], adapter=kind)
 
     # 2. 定位签到 iframe(特征参数化:sub2api=operations-ui, chatflowsai=/checkin/)
     # deadline 40s:chatflowsai SPA 新 tab 冷启动水合实测 ~25-30s 才挂 iframe
@@ -1739,21 +1745,43 @@ async def lucky_flip_if_needed(page, site_url: str) -> CheckinResult | None:
     return None
 
 
+_PIPI_CONSOLE_CTA_SELECTORS = (
+    "#checkinBtn",
+    "#mpCheckinBtn",
+    'button[data-act="checkin"]',
+)
+
+
 async def _pipiwangcom_console_ready(page) -> bool:
-    """签到按钮只在登录后的控制台可见;落地页里同名节点是隐藏的。"""
+    """签到按钮只在登录后的 /app/ 控制台可见;未登录落地页 showcase 卡片也含「签到」字样。"""
     try:
-        btn, _ = await first_visible(page, ['button:has-text("签到")'], timeout_each=700)
+        btn, _ = await first_visible(page, _PIPI_CONSOLE_CTA_SELECTORS, timeout_each=700)
     except Exception:
         return False
-    return btn is not None
+    if btn is not None:
+        return True
+    try:
+        has_token = bool(await page.evaluate("() => !!localStorage.getItem('pipi_pc_token')"))
+    except Exception:
+        has_token = False
+    if not has_token:
+        return False
+    for _ in range(8):
+        await asyncio.sleep(0.5)
+        try:
+            btn, _ = await first_visible(page, _PIPI_CONSOLE_CTA_SELECTORS, timeout_each=400)
+        except Exception:
+            return False
+        if btn is not None:
+            return True
+    return False
 
 
 async def _pipiwangcom_login(page) -> str:
-    """皮皮智绘 2026-10-25 改版后的登录入口。
+    """皮皮智绘 2026-10-25 / 2026-12-17 改版后的登录入口。
 
-    改版后未登录页是 SPA 落地页,登录入口是遮罩层里的 <button>(无 href),
-    通用 LinuxDO CTA 扫描看不到它,会话过期时只能报 no_button。流程:
-    落地页「进入控制台」→ 遮罩层「Linux.do 登录」→ connect.linux.do 授权。
+    未登录落地页含「进入控制台」「登录 / 注册」和 showcase 展卡;
+    点击「进入控制台」打开遮罩层 →「Linux.do 登录」→ connect.linux.do 授权 → /app/。
     """
     # 遮罩层可能已由站点自己弹开;此时「进入控制台」被盖住,别再点,否则宽泛的
     # 「登录」选择器会命中遮罩层里的「账号密码登录」并提交空表单。
@@ -1767,6 +1795,7 @@ async def _pipiwangcom_login(page) -> str:
         for sel in (
             'button.btn-primary:has-text("进入控制台")',
             'button:has-text("进入控制台")',
+            'button.ion-login',
             'button.btn-ghost:has-text("登录")',
         ):
             try:
@@ -1997,6 +2026,9 @@ async def tianji_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
+    block = classify_page_block(await page_text(page, 900), await page_url(page))
+    if block:
+        return fail_result(block[0], detail=block[1], adapter=kind)
 
     cur_url = await page_url(page)
     body = await page_text(page, 1200)
@@ -2064,6 +2096,242 @@ async def tianji_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     if bal:
         summary = f"{summary} | 余额 {bal}"
     return confirmed_done_result(summary, adapter=kind, action=last_action)
+
+
+def _fmt_cny_num(val) -> str:
+    if isinstance(val, (int, float)):
+        s = f"{float(val):.2f}".rstrip("0").rstrip(".")
+        return s or "0"
+    return ""
+
+
+def _novalyte_unwrap(data) -> dict:
+    if isinstance(data, dict):
+        inner = data.get("data")
+        if isinstance(inner, dict):
+            return inner
+        return data
+    return {}
+
+
+def _novalyte_balance_evidence(balance, reward=None) -> BalanceEvidence | None:
+    bal_num = float(balance) if isinstance(balance, (int, float)) else None
+    rew_txt = None
+    if isinstance(reward, (int, float)) and reward > 0:
+        rew_txt = f"+¥{_fmt_cny_num(reward)}"
+    if bal_num is None and rew_txt is None:
+        return None
+    raw = f"余额 ¥{_fmt_cny_num(bal_num)}" if bal_num is not None else ""
+    return BalanceEvidence(
+        amount=bal_num,
+        raw_text=raw,
+        currency="CNY",
+        reward_text=rew_txt,
+        source="api",
+        captured_at=datetime.now().isoformat(timespec="seconds"),
+    )
+
+
+async def _novalyte_api(page, method: str, path: str) -> dict:
+    """In-page Bearer fetch against api.novalyte.cn using localStorage.auth_token."""
+    try:
+        res = await page.evaluate(
+            """async ({method, path}) => {
+              const tok = localStorage.getItem('auth_token') || '';
+              if (!tok) return {hasToken: false, status: 0, data: null, text: 'missing auth_token'};
+              try {
+                const headers = {'Accept': 'application/json', 'Authorization': 'Bearer ' + tok};
+                if (method !== 'GET') headers['Content-Type'] = 'application/json';
+                const r = await fetch(path, {method, headers, body: method === 'POST' ? '{}' : undefined});
+                const text = await r.text();
+                let data = null;
+                try { data = JSON.parse(text); } catch (_) {}
+                return {hasToken: true, status: r.status, data, text: text.slice(0, 300)};
+              } catch (e) {
+                return {hasToken: true, status: 0, data: null, text: String(e).slice(0, 200)};
+              }
+            }""",
+            {"method": method, "path": path},
+        )
+        return res if isinstance(res, dict) else {"hasToken": False, "status": 0, "data": None, "text": ""}
+    except Exception as exc:
+        return {"hasToken": False, "status": 0, "data": None, "text": str(exc)[:200]}
+
+
+async def novalyte_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
+    """novalyte (Huan api / api.novalyte.cn) UI + Bearer API 双通道签到。
+
+    2026-12-19 上游 Vue 前端升级出现 mount 异常 (`Cannot read properties of null
+    (reading 'nextSibling')`) 且 `/custom/checkin.js` 404，导致 /dashboard 整页白屏；
+    浏览器会话 `localStorage.auth_token` 与后端 `GET /api/checkin/status`、
+    `POST /api/checkin` 仍健康可用。优先走 UI（前端恢复后无缝兼容），UI 未渲染时
+    通过同源 Bearer API 签到并用 `/api/checkin/status` 二次核账。
+    """
+    kind = adapter.kind or "browser"
+    site_url = adapter.url or "https://api.novalyte.cn/dashboard"
+    print(f"  novalyte flow: {adapter.name}", flush=True)
+
+    try:
+        await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    await bypass_chrome_interstitial_if_needed(page)
+    await wait_text_ready(page, 40, min(adapter.ready_rounds, 4))
+    cf = await wait_out_cloudflare(page, CF_WAIT_S)
+    if cf:
+        return fail_result("cloudflare", adapter=kind)
+    body = await page_text(page, 900)
+    cur_url = await page_url(page)
+    block = classify_page_block(body, cur_url)
+    if block:
+        return fail_result(block[0], detail=block[1], adapter=kind)
+
+    ui_action: ActionEvidence | None = None
+    if body.strip():
+        await dismiss_obstructing_dialogs(page, stage="novalyte_pre_check")
+        already_btn, _ = await first_visible(page, adapter.already_selectors, timeout_each=500)
+        if already_btn is not None:
+            st = await _novalyte_api(page, "GET", "/api/checkin/status")
+            bal = _novalyte_unwrap(st.get("data")).get("balance")
+            res = confirmed_done_result("今日已签到", adapter=kind)
+            res.balance = _novalyte_balance_evidence(bal)
+            return res
+        sign_btn, sign_sel = await first_visible(page, adapter.sign_selectors, timeout_each=500)
+        if sign_btn is not None:
+            pre_st = await _novalyte_api(page, "GET", "/api/checkin/status")
+            pre_bal = _novalyte_unwrap(pre_st.get("data")).get("balance")
+            try:
+                await sign_btn.click(timeout=3000)
+            except Exception:
+                await sign_btn.click(timeout=3000, force=True)
+            ui_action = ActionEvidence(
+                kind="dom_click",
+                target=str(sign_sel or "novalyte-cta")[:160],
+                attempted_at=datetime.now().isoformat(timespec="seconds"),
+            )
+            for _ in range(8):
+                await asyncio.sleep(1.0)
+                text_now = await page_text(page, 900)
+                if "今日已签到" in text_now or confirm_signal(text_now):
+                    st_after = await _novalyte_api(page, "GET", "/api/checkin/status")
+                    after_data = _novalyte_unwrap(st_after.get("data"))
+                    bal_after = after_data.get("balance")
+                    rew = after_data.get("reward")
+                    if not rew and isinstance(bal_after, (int, float)) and isinstance(pre_bal, (int, float)) and bal_after > pre_bal:
+                        rew = round(bal_after - pre_bal, 4)
+                    return ok_result(
+                        "OK",
+                        adapter=kind,
+                        detail=f"签到成功 +¥{_fmt_cny_num(rew)}" if isinstance(rew, (int, float)) and rew > 0 else "今日已签到",
+                        action=ui_action,
+                        confirmation=dom_confirmation("今日已签到", done_state=True),
+                        pre_state="PENDING",
+                        post_state="DONE",
+                        transition="PENDING_TO_DONE",
+                        attribution="runner",
+                        balance=_novalyte_balance_evidence(bal_after, reward=rew),
+                    )
+
+    # SPA 空白/未渲染 .s2c-check 浮窗 → 走同源 localStorage.auth_token Bearer API
+    st = await _novalyte_api(page, "GET", "/api/checkin/status")
+    if not st.get("hasToken") or st.get("status") in (401, 403):
+        if body.strip() and (looks_logged_out(body) or "login" in cur_url.lower()):
+            sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+            if sso_status == "OK":
+                await asyncio.sleep(2.5)
+                try:
+                    await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+                except Exception:
+                    pass
+                st = await _novalyte_api(page, "GET", "/api/checkin/status")
+            elif is_terminal_sso_failure(sso_status):
+                return result_from_sso_failure(sso_status, kind)
+        if not st.get("hasToken") or st.get("status") in (401, 403):
+            return fail_result(
+                "auth_required",
+                detail=f"novalyte auth_token invalid/missing (HTTP {st.get('status')})",
+                adapter=kind,
+                stage="auth",
+            )
+
+    if st.get("status") != 200 or not isinstance(st.get("data"), dict):
+        return fail_result(
+            "upstream_unavailable",
+            detail=f"novalyte /api/checkin/status HTTP {st.get('status')}: {st.get('text', '')[:120]}",
+            adapter=kind,
+        )
+
+    pre = _novalyte_unwrap(st.get("data"))
+    pre_bal = pre.get("balance")
+    if pre.get("checked_in_today"):
+        bal_str = f" (api 余额 ¥{_fmt_cny_num(pre_bal)})" if pre_bal is not None else " (api)"
+        res = confirmed_done_result(f"今日已签到{bal_str}", adapter=kind)
+        res.balance = _novalyte_balance_evidence(pre_bal)
+        return res
+
+    if ui_action is not None:
+        return fail_result("no_confirm", detail="UI clicked without check-in confirmation", adapter=kind, action=ui_action, stage="confirm")
+
+    post = await _novalyte_api(page, "POST", "/api/checkin")
+    post_status = int(post.get("status") or 0)
+    action = ActionEvidence(
+        kind="api_post",
+        target="/api/checkin",
+        request_seen=True,
+        response_status=post_status or None,
+        attempted_at=datetime.now().isoformat(timespec="seconds"),
+    )
+    if post_status in (401, 403):
+        return fail_result("auth_required", detail=f"POST /api/checkin HTTP {post_status}", adapter=kind, action=action, stage="auth")
+    if post_status not in (200, 201, 409):
+        return fail_result(
+            "no_confirm",
+            detail=f"POST /api/checkin HTTP {post_status}: {post.get('text', '')[:120]}",
+            adapter=kind,
+            action=action,
+            stage="confirm",
+        )
+
+    verify = await _novalyte_api(page, "GET", "/api/checkin/status")
+    vdata = _novalyte_unwrap(verify.get("data"))
+    if verify.get("status") != 200 or not vdata.get("checked_in_today"):
+        return fail_result(
+            "no_confirm",
+            detail=f"POST /api/checkin HTTP {post_status} 但 /api/checkin/status 未落账",
+            adapter=kind,
+            action=action,
+            stage="confirm",
+        )
+
+    post_data = _novalyte_unwrap(post.get("data"))
+    v_bal = vdata.get("balance") if vdata.get("balance") is not None else post_data.get("balance")
+    if v_bal is None:
+        v_bal = pre_bal
+    if post_status == 409:
+        bal_str = f" (409 幂等 余额 ¥{_fmt_cny_num(v_bal)})" if v_bal is not None else " (409 幂等)"
+        res = confirmed_done_result(f"今日已签到{bal_str}", adapter=kind)
+        res.action = action
+        res.balance = _novalyte_balance_evidence(v_bal)
+        return res
+
+    rew = post_data.get("reward") if isinstance(post_data.get("reward"), (int, float)) else vdata.get("reward")
+    if (not rew or rew <= 0) and isinstance(v_bal, (int, float)) and isinstance(pre_bal, (int, float)) and v_bal > pre_bal:
+        rew = round(v_bal - pre_bal, 4)
+    rew_txt = f"+¥{_fmt_cny_num(rew)}" if isinstance(rew, (int, float)) and rew > 0 else ""
+    bal_part = f" (余额 ¥{_fmt_cny_num(v_bal)})" if v_bal is not None else ""
+    detail = f"签到成功 {rew_txt}{bal_part}".strip() if rew_txt else f"签到成功{bal_part}"
+    return ok_result(
+        "OK",
+        adapter=kind,
+        detail=detail,
+        action=action,
+        confirmation=dom_confirmation(f"今日已签到 {rew_txt}".strip(), done_state=True),
+        pre_state="PENDING",
+        post_state="DONE",
+        transition="PENDING_TO_DONE",
+        attribution="runner",
+        balance=_novalyte_balance_evidence(v_bal, reward=rew),
+    )
 
 
 from checkin_runner import _runtime as _rt

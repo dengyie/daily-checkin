@@ -892,19 +892,20 @@ sites:
   - name: 'pipiwangcom'
     url: https://img.pipiwangcom.com/
     kind: browser
-    # LinuxDO-OAuth 站：登录态失效时必须走 LinuxDO SSO，不能用 prefer_cta_before_auth
-    # 提前命中恒常存在的顶栏「签到 +10」按钮而跳过登录（会话过期即 auth_required）。
-    # 2026-10-25 改版为 SPA 落地页：签到按钮只在登录后的控制台可见，登录入口是
-    # 遮罩层里的 <button>（无 href，遮罩层默认关闭→不可见），通用 SSO 的可见 CTA
-    # 扫描扫不到。runner 用 is_pipiwangcom_site 专属前置（排在 CF/upstream 分类
-    # 之后，避免错误页误判 auth_required）：未登录 →「进入控制台」→「Linux.do
-    # 登录」→ 授权 → 再走通用 CTA。控制台公告 #noticeModal 由
-    # dismiss_obstructing_dialogs 的站点分支清理。
+    # LinuxDO-OAuth 站：登录态失效时必须走 LinuxDO SSO，不能用 prefer_cta_before_auth。
+    # 2026-12-17 改版：img.pipiwangcom.com/ 302 到 pipiwangcom.com/ 落地页（已登录进 /app/）；
+    # 落地页新增 3D 展卡 <button class="p3d-showcase-card">...独立签到...</button>，
+    # 旧的宽泛 `button:has-text("签到")` 会在未登录态误命中该展卡并让 _pipiwangcom_console_ready
+    # 误判已登录从而跳过 Linux.do 授权。现锚定控制台真按钮 #checkinBtn / button[data-act="checkin"]。
     signs:
-      - 'button:has-text("签到")'
+      - '#checkinBtn:not([disabled])'
+      - 'button[data-act="checkin"]:not([disabled])'
+      - '#mpCheckinBtn:not([disabled])'
       - 'button:has-text("立即签到")'
       - 'button:has-text("今日签到")'
     already:
+      - '#checkinBtn[disabled]:has-text("今日已签到")'
+      - 'button[data-act="checkin"][disabled]:has-text("已签到")'
       - 'text=今日已签到'
       - 'text=签到成功'
       - 'text=今日已签'

@@ -335,8 +335,13 @@ def is_lucky_flip_site(site_url: str) -> bool:
 
 
 def is_pipiwangcom_site(site_url: str) -> bool:
-    """皮皮智绘 img.pipiwangcom.com 专属站判定。"""
+    """皮皮智绘 img.pipiwangcom.com / pipiwangcom.com 专属站判定。"""
     return "pipiwangcom.com" in (site_url or "").lower()
+
+
+def is_novalyte_site(site_url: str) -> bool:
+    """novalyte (Huan api / api.novalyte.cn) 专属站判定。"""
+    return "api.novalyte.cn" in (site_url or "").lower()
 
 
 def is_amnew_site(site_url: str) -> bool:

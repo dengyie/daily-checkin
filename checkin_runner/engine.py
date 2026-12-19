@@ -95,6 +95,7 @@ from checkin_runner.predicates import (
     is_nexa_email_name,
     is_nexa_name,
     is_nexa_site,
+    is_novalyte_site,
     is_pipiwangcom_site,
     is_pmcat_site,
     is_pool_site,
@@ -229,6 +230,7 @@ from checkin_runner.adapters.spin_and_web import (
     lucky_flip_if_needed,
     mengmaai_checkin,
     nailao_checkin,
+    novalyte_checkin,
     pool_checkin,
     receler_checkin,
     sub2api_checkin,
@@ -699,6 +701,8 @@ async def legacy_checkin_on_page(
             return await receler_checkin(page, adapter, browser=browser)
         if kind == "tianji":
             return await tianji_checkin(page, adapter, browser=browser)
+        if is_novalyte_site(site_url):
+            return await novalyte_checkin(page, adapter, browser=browser)
         if kind == "switched" or is_switched_site(site_url):
             return await switched_checkin(page, adapter, browser=browser)
         if kind == "sub2api" or is_sub2api_site(site_url) or is_sub2api_name(adapter.name):

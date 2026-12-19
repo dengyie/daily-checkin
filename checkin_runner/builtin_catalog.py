@@ -774,19 +774,23 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         "pipiwangcom",
         "https://img.pipiwangcom.com/",
         signs=[
-            'button:has-text("签到")',
+            '#checkinBtn:not([disabled])',
+            'button[data-act="checkin"]:not([disabled])',
+            '#mpCheckinBtn:not([disabled])',
             'button:has-text("立即签到")',
             'button:has-text("今日签到")',
         ],
         already=[
+            '#checkinBtn[disabled]:has-text("今日已签到")',
+            'button[data-act="checkin"][disabled]:has-text("已签到")',
             'text=今日已签到',
             'text=签到成功',
             'text=今日已签',
             'button:has-text("已签到")',
         ],
-        # LinuxDO-OAuth 站：顶栏恒常的「签到 +10 / 签到」按钮在登录态逸出时也会出现在
-        # 未登录页。prefer_cta_before_auth 会在 SSO 前提前命中该按钮而跳过登录，
-        # 会话过期即报 auth_required。必须走默认流程：未登录 → LinuxDO SSO 先行。
+        # LinuxDO-OAuth 站：/app/ 控制台真按钮是 #checkinBtn[data-act="checkin"]；
+        # 2026-12-17 改版后的未登录落地页 showcase 卡片含「独立签到」字样，禁用宽泛
+        # button:has-text("签到") 避免未登录态误中落地页卡片而跳过 SSO。
     ),
     _B(
         "pigeonw",
