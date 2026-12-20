@@ -2412,3 +2412,30 @@ sites:
     already:
       - '#gCheckin[disabled]:has-text("今日已签到")'
       - '#gMemStart[disabled]:has-text("今日挑战已完成")'
+  # openminds(OpenMinds 公益站 / openminds.one)—— 2026-12-21 接入,mac 节点
+  # (9222 已登录 dengyietech)。自研网关(/api/status 404 非 New API,同
+  # apifuli/novalyte 判据):/custom/claim 父页经 iframe 嵌同源 /claim/
+  # ?user_id=&token=<JWT>(token 由 /api/v1/auth/me 会话换发,只活在
+  # iframe URL query,HTTP-only cookie 不落地)。「每日领取」= iframe 内
+  # #b1(onclick=go('daily',this)) → POST /claim/api/daily(Bearer JWT)
+  # → toast「已到账 $X.XX」。业务语义与常规签到不同:
+  # ①领取是「补满」不是「加额」——今日额度 $200(0 点刷新,不累积),
+  #   balance≈target 时可领额只剩差额(available),用掉一些才能再领;
+  # ②balance 已满且今日无用量的正常业务态 = #b1 disabled + 文案
+  #   「用掉一些再来领」+ #avail「余额已满」——这是当日无需动作,非故障;
+  # ③claimed_today=false 只表示今天没领过,不代表按钮可点。
+  # 复用 sub2api_checkin 泛化 iframe 通道(chatflowsai 同款):
+  # iframe_url_hint=/claim/ + iframe_btn_id=b1;差异点(成功文案「已到账」、
+  # disabled 业务态、无 #b1-badge)由 flow 内 openminds 分支处理。
+  - name: 'openminds'
+    url: https://openminds.one/custom/claim
+    kind: sub2api
+    prefer_catalog_url: true
+    iframe_url_hint: '/claim/'
+    iframe_btn_id: 'b1'
+    signs:
+      - '#b1:not([disabled])'
+      - 'button:has-text("领取")'
+    already:
+      - 'text=已到账'
+      - 'text=余额已满'

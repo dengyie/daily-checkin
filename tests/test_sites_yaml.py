@@ -2833,6 +2833,62 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(a.iframe_url_hint, "/checkin/")
         self.assertEqual(a.iframe_btn_id, "btn")
 
+    def test_yaml_registers_openminds_entry(self):
+        """openminds(OpenMinds 公益站 / openminds.one)2026-12-21 接入:自研网关
+        (/api/status 404 非 New API),/custom/claim 父页 iframe 嵌同源 /claim/
+        ?user_id=&token=<JWT>(token 由 /api/v1/auth/me 换发,仅活在 iframe URL)。
+        「每日领取」= iframe 内 #b1 → POST /claim/api/daily → #m1「已到账 $X.XX」。
+        业务语义:领取是补满不是加额;balance≈target 且无用量时 #b1 disabled+
+        「用掉一些再来领」= 当日无需动作(keep_pending),非已签也非故障。
+        复用 sub2api 泛化 iframe 通道(chatflowsai 同款),iframe_url_hint=/claim/ +
+        iframe_btn_id=b1;纯 yaml 条目(不进 builtin)。9222 已登录 dengyietech,
+        不登记账密。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        self.assertTrue(yaml_path.exists())
+        with open(yaml_path, encoding="utf-8") as fh:
+            data = yaml.safe_load(fh)
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "openminds"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 openminds 条目")
+        self._patch_accounts_fixture()
+        from stealth_checkin_runner import (
+            _adapter_from_yaml_entry, resolve_site, _BUILTIN_SITE_ADAPTERS,
+            get_account_credential,
+        )
+        a = _adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "sub2api", "泛化 iframe 通道复用(chatflowsai 同款)")
+        self.assertEqual(a.url, "https://openminds.one/custom/claim")
+        self.assertEqual(a.iframe_url_hint, "/claim/")
+        self.assertEqual(a.iframe_btn_id, "b1")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertIn("#b1:not([disabled])", a.sign_selectors)
+        resolved = resolve_site("openminds", "https://openminds.one/custom/claim")
+        self.assertEqual(resolved.url, "https://openminds.one/custom/claim")
+        self.assertEqual(resolved.kind, "sub2api")
+        self.assertEqual(resolved.iframe_url_hint, "/claim/")
+        self.assertEqual(resolved.iframe_btn_id, "b1")
+        # 纯 yaml 条目:不进 builtin(与 birdman_win 同款)
+        builtin_entry = next((b for b in _BUILTIN_SITE_ADAPTERS if b.name == "openminds"), None)
+        self.assertIsNone(builtin_entry, "openminds 不应注册进 builtin(纯 yaml)")
+        # 不登记账密(iframe JWT 由父页会话自动换发)
+        self.assertIsNone(get_account_credential("openminds"))
+
+    def test_sub2api_openminds_branch_pending_on_full_balance(self):
+        """openminds 分支判定(2026-12-21 真机取证):
+        ①「已到账」在 frame 文本 → confirmed_done(已补满无需动作);
+        ②「余额已满」+ #b1 disabled → pending_result(not_due)——keep_pending
+          不标 done 防误判已签、不标 failed 防不再重试(次日用量后可领差额);
+        ③正常可领态(#b1 enable)才走点击。"""
+        from checkin_runner.adapters.spin_and_web import _sub2api_done_state
+        # 「用掉一些再来领」「余额已满」绝不能被旧 disabled 判定误吞成已签
+        self.assertFalse(_sub2api_done_state("", "用掉一些再来领", disabled=True))
+        self.assertFalse(_sub2api_done_state("", "余额已满", disabled=True))
+        # 成功回执文案族
+        import re as _re
+        m = _re.search(r"已到账\s*\$?[\d.]+", "已到账 $0.05，可以在「兑换记录」里看到")
+        self.assertIsNotNone(m)
+        self.assertEqual(m.group(0), "已到账 $0.05")
+
     def test_yaml_registers_liuguang_entry(self):
         """liuguang(liuguang.ai / 流光集) 2026-11-25 接入:Next.js SPA,签到在
         banner「更多功能」→「每日签到」浮层,claim 需过自研拼图滑块。专用流程

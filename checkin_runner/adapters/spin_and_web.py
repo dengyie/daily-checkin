@@ -1394,13 +1394,37 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     except Exception:
         pass
 
-    if _sub2api_done_state(badge_text, btn_text):
-        return confirmed_done_result(f"sub2api 已签到 (badge={badge_text}, btn={btn_text})", adapter=kind)
-    try:
-        if await btn.count() > 0 and not await btn.is_enabled() and _sub2api_done_state("", btn_text, disabled=True):
-            return confirmed_done_result(f"sub2api 已签到 (btn disabled: {btn_text})", adapter=kind)
-    except Exception:
-        pass
+    # openminds(openminds.one /claim/ iframe)—— 2026-12-21 接入分支。
+    # ①已领确认:load() 渲染的 #avail 大字「余额已满」= 今天已补满无需动作;
+    #   toast「已到账 $X.XX」= 本次点击刚到账。都是正常完成态,不算 exhausted。
+    # ②#b1 disabled + 「用掉一些再来领」= balance≈target 且今日没用量(可领额
+    #   只剩差额 $0.05 级),站方业务语义就是「今天无事可做」→ keep_pending
+    #   (FAIL+pending_result 语义:不标 done 防误判已签,不标 failed 防不再重试)。
+    #   这与 sub2api/chatflowsai 的「disabled=已签」完全不同,不能走旧判定。
+    if "openminds.one" in (site_url or "").lower():
+        frame_txt = ""
+        try:
+            frame_txt = await target_frame.evaluate("() => document.body ? document.body.innerText : ''") or ""
+        except Exception:
+            pass
+        if "已到账" in frame_txt:
+            sig = re.search(r"已到账\s*\$?[\d.]+", frame_txt)
+            return confirmed_done_result(f"openminds 已到账 ({sig.group(0) if sig else 'toast'})", adapter=kind)
+        if "余额已满" in frame_txt and await btn.count() > 0 and not await btn.is_enabled():
+            return pending_result(
+                "not_due",
+                detail="openminds 余额已满且今日无用量,#b1 业务性 disabled(差额可领后自然解锁)",
+                adapter=kind,
+            )
+        # 未满:正常走点击(下方主流程,#b1 enable 时才到这)
+    else:
+        if _sub2api_done_state(badge_text, btn_text):
+            return confirmed_done_result(f"sub2api 已签到 (badge={badge_text}, btn={btn_text})", adapter=kind)
+        try:
+            if await btn.count() > 0 and not await btn.is_enabled() and _sub2api_done_state("", btn_text, disabled=True):
+                return confirmed_done_result(f"sub2api 已签到 (btn disabled: {btn_text})", adapter=kind)
+        except Exception:
+            pass
 
     if "未开放" in badge_text:
         return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
@@ -1501,6 +1525,27 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
             confirmed = True
             confirm_detail = toast_text[:120]
             break
+
+        # openminds:go() 把回执写进 #m1(无 #toast):「领取中…」→
+        # 「已到账 $X.XX，可以在「兑换记录」里看到」或错误 <span class="bad">。
+        # 401 文案「登录已过期」= 会话失效,归 auth_required 而非 no_confirm。
+        if "openminds.one" in (site_url or "").lower():
+            try:
+                m1_text = await target_frame.evaluate('''() => {
+                    const el = document.querySelector("#m1");
+                    return el ? (el.textContent || "") : "";
+                }''')
+            except Exception:
+                m1_text = ""
+            m1_text = (m1_text or "").strip()
+            if "已到账" in m1_text:
+                confirmed = True
+                sig = re.search(r"已到账\s*\$?[\d.]+", m1_text)
+                confirm_detail = sig.group(0) if sig else m1_text[:120]
+                break
+            if "登录已过期" in m1_text or "登录已过期" in (btn_text or ""):
+                return fail_result("auth_required", detail=f"openminds JWT 过期: {m1_text[:80]}", adapter=kind, action=action, stage="confirm")
+            continue
 
         # 检查 badge 与 button(sub2api:今日已签/今日已签到; chatflowsai:已领取)
         try:
