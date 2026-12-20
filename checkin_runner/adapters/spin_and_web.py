@@ -190,9 +190,36 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
-    block = classify_page_block(await page_text(page, 900), await page_url(page))
+    cur_text = await page_text(page, 900)
+    cur_url = await page_url(page)
+    block = classify_page_block(cur_text, cur_url)
     if block:
         return fail_result(block[0], detail=block[1], adapter=kind)
+    # 站点重启/会话失效会跳 /login?redirect=/checkin；补走 LinuxDO SSO。
+    if "/login" in (cur_url or "").lower() or looks_logged_out(cur_text):
+        sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+        if sso_status == "OK":
+            await asyncio.sleep(2.5)
+            try:
+                await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+            except Exception as goto_err:
+                print(f"  ! mengmaai post-sso goto note: {goto_err}", flush=True)
+            await wait_text_ready(page, 40, max(adapter.ready_rounds, 12))
+            cf = await wait_out_cloudflare(page, CF_WAIT_S)
+            if cf:
+                return fail_result("cloudflare", adapter=kind)
+            post_block = classify_page_block(await page_text(page, 900), await page_url(page))
+            if post_block:
+                return fail_result(post_block[0], detail=post_block[1], adapter=kind)
+        elif is_terminal_sso_failure(sso_status):
+            return result_from_sso_failure(sso_status, kind)
+        else:
+            return fail_result(
+                "auth_required",
+                detail=sso_fail_msg(sso_status or "logged out"),
+                adapter=kind,
+                stage="auth",
+            )
     # 2026-12-14 站方新增「站点公告」模态(「关于余额少的问题…」+「知道了」),
     # 盖住签到卡 → 按钮点击被遮罩吞掉 → no_confirm(当日晨批两连实证; 探针
     # 实证通用 dismiss 可关: dismissed=1, 公告含显式「知道了」dismiss 词)。
@@ -1319,9 +1346,6 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
-    block = classify_page_block(await page_text(page, 900), await page_url(page))
-    if block:
-        return fail_result(block[0], detail=block[1], adapter=kind)
 
     # 2. 定位签到 iframe(特征参数化:sub2api=operations-ui, chatflowsai=/checkin/)
     # deadline 40s:chatflowsai SPA 新 tab 冷启动水合实测 ~25-30s 才挂 iframe
@@ -1794,21 +1818,29 @@ async def _pipiwangcom_login(page) -> str:
     if not overlay_open:
         for sel in (
             'button.btn-primary:has-text("进入控制台")',
-            'button:has-text("进入控制台")',
             'button.ion-login',
+            'button:has-text("进入控制台")',
             'button.btn-ghost:has-text("登录")',
         ):
             try:
-                await page.click(sel, timeout=1200)
+                await page.click(sel, timeout=3000)
                 break
             except Exception:
                 continue
         else:
+            print("  pipiwangcom login: NO_BUTTON at opener", flush=True)
             return "NO_BUTTON"
         await asyncio.sleep(0.8)
     try:
-        await page.click('button.btn-linux:has-text("Linux.do")', timeout=4000)
-    except Exception:
+        linux_sel = 'button.btn-linux:has-text("Linux.do")'
+        btn_linux = page.locator(linux_sel).first if hasattr(page, "locator") else None
+        if btn_linux is not None and hasattr(btn_linux, "wait_for") and hasattr(btn_linux, "click"):
+            await btn_linux.wait_for(state="visible", timeout=6000)
+            await btn_linux.click(timeout=4000)
+        else:
+            await page.click(linux_sel, timeout=6000)
+    except Exception as exc:
+        print(f"  pipiwangcom login: NO_BUTTON at linuxdo_btn ({exc})", flush=True)
         return "NO_BUTTON"
     for _ in range(max(1, int(SSO_TIMEOUT_S))):
         await asyncio.sleep(1.0)
@@ -1982,14 +2014,16 @@ async def _tianji_complete_memory(page) -> tuple[str, ActionEvidence | None, str
     if len(pairs) * 2 != len(deck):
         return "NO_CONFIRM", action, f"unexpected deck layout: {len(deck)} cards"
 
+    # Pace card flips naturally: server enforces a stricter minimum elapsed time
+    # than games.js?v=5's 3200ms client timer ("完成过快，请正常翻牌").
     cards = page.locator("#gMemGrid .mcard")
     for idx1, idx2 in pairs:
         if not await _tianji_click(cards.nth(idx1)):
             return "CLICK_FAILED", action, f"click card {idx1} failed"
-        await asyncio.sleep(0.12)
+        await asyncio.sleep(0.4)
         if not await _tianji_click(cards.nth(idx2)):
             return "CLICK_FAILED", action, f"click card {idx2} failed"
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(0.95)
 
     # games.js sleeps max(0, 3200 - elapsed) before POST /tianji-api/challenge/memory
     confirm_deadline = time.monotonic() + 14.0
@@ -1999,7 +2033,7 @@ async def _tianji_complete_memory(page) -> tuple[str, ActionEvidence | None, str
         mem_out = st.get("memOut") or ""
         if _tianji_memory_done(st):
             return "OK", action, st.get("memBadge") or mem_out or "今日挑战已完成"
-        if any(err in mem_out for err in ("领取失败", "请先登录")):
+        if any(err in mem_out for err in ("领取失败", "请先登录", "完成过快")):
             return "NO_CONFIRM", action, mem_out
     return "NO_CONFIRM", action, st.get("memOut") or st.get("memBadge") or "memory challenge no confirm"
 
@@ -2026,9 +2060,6 @@ async def tianji_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     cf = await wait_out_cloudflare(page, CF_WAIT_S)
     if cf:
         return fail_result("cloudflare", adapter=kind)
-    block = classify_page_block(await page_text(page, 900), await page_url(page))
-    if block:
-        return fail_result(block[0], detail=block[1], adapter=kind)
 
     cur_url = await page_url(page)
     body = await page_text(page, 1200)

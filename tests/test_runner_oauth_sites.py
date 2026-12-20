@@ -1016,8 +1016,12 @@ class TestMzloneLoginPlusSignin(unittest.TestCase):
 
         self.assertTrue(sso._is_oauth_callback_pending("https://mzlone.top/oauth/github?code=abc&is"))
         self.assertTrue(sso._is_oauth_callback_pending("https://mzlone.top/sign-in?redirect=%2Fprofile"))
+        self.assertTrue(
+            sso._is_oauth_callback_pending("https://images.aihappy.indevs.in/#/login?oauth_ticket=94595d")
+        )
         self.assertFalse(sso._is_oauth_callback_pending("https://mzlone.top/dashboard/overview"))
         self.assertFalse(sso._is_oauth_callback_pending("https://mzlone.top/profile"))
+        self.assertFalse(sso._is_oauth_callback_pending("https://images.aihappy.indevs.in/#/profile"))
 
         class CallbackPage:
             def __init__(self, urls):

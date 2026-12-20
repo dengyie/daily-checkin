@@ -640,10 +640,23 @@ def _is_oauth_callback_pending(url: str) -> bool:
     }:
         return True
     query = (parsed.query or "").lower()
-    if ("code=" in query or "token=" in query) and any(
+    if any(tok in query for tok in ("code=", "token=", "oauth_ticket=")) and any(
         seg in path for seg in ("oauth", "callback", "login", "sign-in", "signin")
     ):
         return True
+    frag = (parsed.fragment or "").lower()
+    if frag:
+        frag_path, _, frag_query = frag.partition("?")
+        frag_path = frag_path.rstrip("/")
+        if any(seg in frag_path for seg in ("/oauth/", "/oauth2/", "/auth/callback")) or frag_path in {
+            "/oauth",
+            "/callback",
+        }:
+            return True
+        if any(tok in frag_query for tok in ("code=", "token=", "oauth_ticket=")) and any(
+            seg in frag_path for seg in ("oauth", "callback", "login", "sign-in", "signin")
+        ):
+            return True
     return False
 
 

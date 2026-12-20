@@ -2972,5 +2972,113 @@ class TestNovalyteCheckinFlow(unittest.TestCase):
         self.assertEqual(res.reason, "no_confirm")
 
 
+class TestTianjiPacingAndPipiOpener(unittest.TestCase):
+    """2026-12-20 回归: tianji 翻牌节流防「完成过快」+ pipiwangcom 优先点顶栏 ion-login."""
+
+    def setUp(self):
+        self.m = load_mod()
+        self.asyncio = __import__("asyncio")
+
+    def test_tianji_memory_paces_flips_and_fast_fails_too_fast(self):
+        m = self.m
+        sleeps = []
+
+        async def fake_sleep(dt):
+            sleeps.append(dt)
+
+        class Card:
+            async def click(self, timeout=0):
+                return None
+
+            async def evaluate(self, _js):
+                return None
+
+        class Cards:
+            def nth(self, _i):
+                return Card()
+
+        class FakePage:
+            def locator(self, _sel):
+                return type("W", (), {"first": Card(), "nth": lambda self, i: Card()})()
+
+        deck = ["a", "b", "c", "d", "e", "f", "a", "b", "c", "d", "e", "f"]
+        states = iter([
+            {"memBtnText": "开始今日记忆挑战", "memDisabled": False, "memBadge": "", "memOut": ""},
+            {"memBtnText": "开始今日记忆挑战", "memDisabled": True, "memBadge": "", "memOut": "挑战已开启"},
+            {"memBtnText": "开始今日记忆挑战", "memDisabled": False, "memBadge": "", "memOut": "完成过快，请正常翻牌"},
+        ])
+        with mock.patch.object(m, "_tianji_probe_state", mock.AsyncMock(side_effect=lambda *_: next(states))), \
+             mock.patch.object(m, "_tianji_read_memory_deck", mock.AsyncMock(return_value=deck)), \
+             mock.patch.object(m.asyncio, "sleep", fake_sleep):
+            status, _action, detail = self.asyncio.run(m._tianji_complete_memory(FakePage()))
+
+        self.assertEqual(status, "NO_CONFIRM")
+        self.assertIn("完成过快", detail)
+        # 6 pairs * (0.4 + 0.95) >= 8.0s pacing (excluding start/poll sleeps)
+        self.assertGreaterEqual(sum(sleeps), 8.0)
+
+    def test_pipiwangcom_login_uses_ion_login_and_waits_for_linux_modal(self):
+        m = self.m
+        events = []
+
+        class BtnLinux:
+            async def is_visible(self, timeout=0):
+                return False
+
+            async def wait_for(self, state="visible", timeout=0):
+                events.append(("wait_linux", state, timeout))
+
+            async def click(self, timeout=0):
+                events.append(("click_linux", timeout))
+                page.url = "https://connect.linux.do/oauth2/authorize?client_id=test"
+
+        class FakePage:
+            url = "https://pipiwangcom.com/"
+
+            def locator(self, _sel):
+                return type("W", (), {"first": BtnLinux()})()
+
+            async def click(self, sel, timeout=0):
+                events.append(("click", sel, timeout))
+                if "btn-primary" in sel:
+                    raise RuntimeError("not found")
+
+        page = FakePage()
+
+        async def fake_approve(_p):
+            page.url = "https://pipiwangcom.com/app/"
+
+        with mock.patch.object(m, "SSO_TIMEOUT_S", 3), \
+             mock.patch.object(m, "_approve_linuxdo_authorize", fake_approve), \
+             mock.patch.object(m, "_pipiwangcom_console_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            status = self.asyncio.run(m._pipiwangcom_login(page))
+
+        self.assertEqual(status, "OK")
+        self.assertIn(("click", "button.ion-login", 3000), events)
+        self.assertIn(("wait_linux", "visible", 6000), events)
+        self.assertIn(("click_linux", 4000), events)
+
+    def test_mengmaai_login_redirect_triggers_sso_and_propagates_failure(self):
+        m = self.m
+        adapter = m.resolve_site("mengmaai", "https://mengmaai.pro/checkin")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        sso_mock = mock.AsyncMock(return_value="NO_BUTTON")
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://mengmaai.pro/login?redirect=/checkin")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="登录 MengMa AI Linux.do 账号登录")), \
+             mock.patch.object(m, "maybe_sso_if_needed", sso_mock):
+            res = self.asyncio.run(m.mengmaai_checkin(FakePage(), adapter))
+
+        sso_mock.assert_awaited_once()
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "auth_required")
+
+
 if __name__ == "__main__":
     unittest.main()
