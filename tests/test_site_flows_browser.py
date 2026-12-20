@@ -3028,8 +3028,8 @@ class TestTianjiPacingAndPipiOpener(unittest.TestCase):
             async def wait_for(self, state="visible", timeout=0):
                 events.append(("wait_linux", state, timeout))
 
-            async def click(self, timeout=0):
-                events.append(("click_linux", timeout))
+            async def click(self, timeout=0, no_wait_after=False):
+                events.append(("click_linux", timeout, no_wait_after))
                 page.url = "https://connect.linux.do/oauth2/authorize?client_id=test"
 
         class FakePage:
@@ -3057,7 +3057,7 @@ class TestTianjiPacingAndPipiOpener(unittest.TestCase):
         self.assertEqual(status, "OK")
         self.assertIn(("click", "button.ion-login", 3000), events)
         self.assertIn(("wait_linux", "visible", 6000), events)
-        self.assertIn(("click_linux", 4000), events)
+        self.assertIn(("click_linux", 4000, True), events)
 
     def test_mengmaai_login_redirect_triggers_sso_and_propagates_failure(self):
         m = self.m

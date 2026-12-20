@@ -195,8 +195,12 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     block = classify_page_block(cur_text, cur_url)
     if block:
         return fail_result(block[0], detail=block[1], adapter=kind)
-    # 站点重启/会话失效会跳 /login?redirect=/checkin；补走 LinuxDO SSO。
-    if "/login" in (cur_url or "").lower() or looks_logged_out(cur_text):
+    # 站点重启/会话失效会跳 /login?redirect=/checkin；SPA 可能在 sleep(2.0) 期间才跳。
+    async def _try_sso_if_login() -> CheckinResult | None:
+        u_now = await page_url(page)
+        t_now = await page_text(page, 900)
+        if "/login" not in (u_now or "").lower() and not looks_logged_out(t_now):
+            return None
         sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
         if sso_status == "OK":
             await asyncio.sleep(2.5)
@@ -205,21 +209,24 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
             except Exception as goto_err:
                 print(f"  ! mengmaai post-sso goto note: {goto_err}", flush=True)
             await wait_text_ready(page, 40, max(adapter.ready_rounds, 12))
-            cf = await wait_out_cloudflare(page, CF_WAIT_S)
-            if cf:
+            if await wait_out_cloudflare(page, CF_WAIT_S):
                 return fail_result("cloudflare", adapter=kind)
             post_block = classify_page_block(await page_text(page, 900), await page_url(page))
             if post_block:
                 return fail_result(post_block[0], detail=post_block[1], adapter=kind)
-        elif is_terminal_sso_failure(sso_status):
+            return None
+        if is_terminal_sso_failure(sso_status):
             return result_from_sso_failure(sso_status, kind)
-        else:
-            return fail_result(
-                "auth_required",
-                detail=sso_fail_msg(sso_status or "logged out"),
-                adapter=kind,
-                stage="auth",
-            )
+        return fail_result(
+            "auth_required",
+            detail=sso_fail_msg(sso_status or "logged out"),
+            adapter=kind,
+            stage="auth",
+        )
+
+    sso_res = await _try_sso_if_login()
+    if sso_res is not None:
+        return sso_res
     # 2026-12-14 站方新增「站点公告」模态(「关于余额少的问题…」+「知道了」),
     # 盖住签到卡 → 按钮点击被遮罩吞掉 → no_confirm(当日晨批两连实证; 探针
     # 实证通用 dismiss 可关: dismissed=1, 公告含显式「知道了」dismiss 词)。
@@ -233,6 +240,9 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     # 再采样；按钮等不到时复采样一次文本认 done，而不是报 no_button。
     await asyncio.sleep(2.0)
     await dismiss_obstructing_dialogs(page, stage="mengmaai_post_settle")
+    sso_res = await _try_sso_if_login()
+    if sso_res is not None:
+        return sso_res
     text = await page_text(page, 900)
     action: ActionEvidence | None = None
     if not _sign_done(text):
@@ -1836,7 +1846,7 @@ async def _pipiwangcom_login(page) -> str:
         btn_linux = page.locator(linux_sel).first if hasattr(page, "locator") else None
         if btn_linux is not None and hasattr(btn_linux, "wait_for") and hasattr(btn_linux, "click"):
             await btn_linux.wait_for(state="visible", timeout=6000)
-            await btn_linux.click(timeout=4000)
+            await btn_linux.click(timeout=4000, no_wait_after=True)
         else:
             await page.click(linux_sel, timeout=6000)
     except Exception as exc:
