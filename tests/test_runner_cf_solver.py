@@ -2263,5 +2263,23 @@ class TestCheckinResponseWatcher(unittest.TestCase):
         self.assertIsNone(w_fail.verdict())
 
 
+class TestStationTimeoutBreaker(unittest.TestCase):
+    """连续 2 次 pigeonw_timeout/network 超时应熔断本轮求解器，避免拖死 17 个 Turnstile 站。"""
+
+    def test_breaker_opens_after_two_consecutive_station_timeouts_and_resets_on_solve(self):
+        cf_solver.reset_run_state()
+        self.assertEqual(cf_solver._admit("turnstile"), "")
+        cf_solver._record_station_failure("pigeonw_timeout")
+        self.assertEqual(cf_solver._admit("turnstile"), "")
+        cf_solver._record_station_failure("pigeonw_timeout")
+        self.assertIn("breaker open", cf_solver._admit("turnstile"))
+        # 成功后清零计数
+        cf_solver.reset_run_state()
+        cf_solver._record_station_failure("network")
+        cf_solver._RUN.consecutive_station_failures = 0
+        cf_solver._record_station_failure("timeout")
+        self.assertEqual(cf_solver._admit("turnstile"), "")
+
+
 if __name__ == "__main__":
     unittest.main()

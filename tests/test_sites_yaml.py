@@ -2879,6 +2879,8 @@ class TestSitesYaml(unittest.TestCase):
         ②「余额已满」+ #b1 disabled → pending_result(not_due)——keep_pending
           不标 done 防误判已签、不标 failed 防不再重试(次日用量后可领差额);
         ③正常可领态(#b1 enable)才走点击。"""
+        from checkin_runner.adapters import spin_and_web as _sw
+        self.assertTrue(callable(getattr(_sw, "pending_result", None)), "spin_and_web 必须导入 pending_result")
         from checkin_runner.adapters.spin_and_web import _sub2api_done_state
         # 「用掉一些再来领」「余额已满」绝不能被旧 disabled 判定误吞成已签
         self.assertFalse(_sub2api_done_state("", "用掉一些再来领", disabled=True))
@@ -2888,6 +2890,99 @@ class TestSitesYaml(unittest.TestCase):
         m = _re.search(r"已到账\s*\$?[\d.]+", "已到账 $0.05，可以在「兑换记录」里看到")
         self.assertIsNotNone(m)
         self.assertEqual(m.group(0), "已到账 $0.05")
+
+    def test_sub2api_openminds_waits_for_disabled_hydration_before_pending(self):
+        """2026-12-23 真机回归: openminds /claim/ iframe 初始 #b1 为 disabled '领取',
+        load() 异步水合后才渲染「余额已满」+「用掉一些再来领」。必须在 disabled 等待
+        循环内重查 openminds 状态，返回 keep_pending 的 not_due 而非 button_disabled。"""
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+        from checkin_runner.adapters import spin_and_web as _sw
+        from checkin_runner.models import SiteAdapter
+
+        class _FakeBtn:
+            def __init__(self):
+                self.polls = 0
+
+            @property
+            def first(self):
+                return self
+
+            async def wait_for(self, state="attached", timeout=10000):
+                return None
+
+            async def count(self):
+                return 1
+
+            async def is_enabled(self):
+                return False
+
+            async def inner_text(self, timeout=2000):
+                self.polls += 1
+                return "领取" if self.polls <= 1 else "用掉一些再来领"
+
+        class _FakeBadge:
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                return 0
+
+            async def inner_text(self, timeout=2000):
+                return ""
+
+        class _FakeFrame:
+            def __init__(self):
+                self.url = "https://openminds.one/claim/"
+                self.btn = _FakeBtn()
+                self.badge = _FakeBadge()
+                self.evals = 0
+
+            def locator(self, sel):
+                return self.badge if sel.endswith("-badge") else self.btn
+
+            async def evaluate(self, _script):
+                self.evals += 1
+                return "加载中…" if self.evals == 1 else "余额已满\n用掉一些再来领"
+
+        class _FakeLoc:
+            async def count(self):
+                return 0
+
+        class _FakePage:
+            def __init__(self, frame):
+                self.frames = [frame]
+                self.url = "https://openminds.one/custom/claim"
+
+            def locator(self, _sel):
+                return _FakeLoc()
+
+            async def goto(self, *_a, **_kw):
+                return None
+
+        frame = _FakeFrame()
+        page = _FakePage(frame)
+        adapter = SiteAdapter(
+            name="openminds",
+            url="https://openminds.one/custom/claim",
+            kind="sub2api",
+            iframe_url_hint="/claim/",
+            iframe_btn_id="b1",
+        )
+        with (
+            patch.object(_sw, "get_account_credential", return_value=None),
+            patch.object(_sw, "bypass_chrome_interstitial_if_needed", new=AsyncMock()),
+            patch.object(_sw, "wait_text_ready", new=AsyncMock()),
+            patch.object(_sw, "dismiss_obstructing_dialogs", new=AsyncMock()),
+            patch.object(_sw, "page_url", new=AsyncMock(return_value="https://openminds.one/custom/claim")),
+            patch.object(_sw, "wait_out_cloudflare", new=AsyncMock(return_value=False)),
+            patch.object(_sw.asyncio, "sleep", new=AsyncMock()),
+        ):
+            res = asyncio.run(_sw.sub2api_checkin(page, adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "not_due")
+        self.assertTrue(res.keep_pending)
 
     def test_yaml_registers_liuguang_entry(self):
         """liuguang(liuguang.ai / 流光集) 2026-11-25 接入:Next.js SPA,签到在

@@ -2217,10 +2217,12 @@ sites:
     kind: mengmaai
     prefer_catalog_url: true
     signs:
+      - 'button:has-text("立即签到抽奖")'
       - 'button:has-text("签到并开启盲盒")'
     already:
       - 'text=今日盲盒已开启'
       - 'button:has-text("今日盲盒已开启")'
+      - 'text=今日已签到'
       - 'text=已签到'
   # mengmaai_win(MengMa AI 账号2: 台式机账号)—— 2026-12-07 接入。同 luminaai_win/
   # abnt_win/yunzhi_win 先例:Windows 9222 浏览器自己的 LinuxDO 登录态跑同构二步

@@ -1560,8 +1560,12 @@ class TestIsAbntSite(unittest.TestCase):
         self.assertEqual(entry["kind"], "mengmaai")
         self.assertNotIn("signin_api", entry)
         self.assertTrue(entry["prefer_catalog_url"])
-        self.assertEqual(entry["signs"], ['button:has-text("签到并开启盲盒")'])
+        self.assertEqual(
+            entry["signs"],
+            ['button:has-text("立即签到抽奖")', 'button:has-text("签到并开启盲盒")'],
+        )
         self.assertIn("text=今日盲盒已开启", entry["already"])
+        self.assertIn("text=今日已签到", entry["already"])
 
     def test_mengmaai_flow_draws_blind_box_after_sign(self):
         """mengmaai 专属 flow 二步语义:签到 done 后检测到「开启幸运盲盒」按钮

@@ -17,6 +17,7 @@ from checkin_runner.models import (
     SiteAdapter,
     fail_result,
     ok_result,
+    pending_result,
 )
 from checkin_runner.predicates import (
     is_lucky_flip_site,
@@ -1401,22 +1402,36 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     #   只剩差额 $0.05 级),站方业务语义就是「今天无事可做」→ keep_pending
     #   (FAIL+pending_result 语义:不标 done 防误判已签,不标 failed 防不再重试)。
     #   这与 sub2api/chatflowsai 的「disabled=已签」完全不同,不能走旧判定。
-    if "openminds.one" in (site_url or "").lower():
+    is_openminds = "openminds.one" in (site_url or "").lower()
+
+    async def _openminds_state(frame, button, b_text: str):
+        if not is_openminds:
+            return None
         frame_txt = ""
         try:
-            frame_txt = await target_frame.evaluate("() => document.body ? document.body.innerText : ''") or ""
+            frame_txt = await frame.evaluate("() => document.body ? document.body.innerText : ''") or ""
         except Exception:
             pass
         if "已到账" in frame_txt:
             sig = re.search(r"已到账\s*\$?[\d.]+", frame_txt)
             return confirmed_done_result(f"openminds 已到账 ({sig.group(0) if sig else 'toast'})", adapter=kind)
-        if "余额已满" in frame_txt and await btn.count() > 0 and not await btn.is_enabled():
+        if (
+            ("余额已满" in frame_txt or "用掉一些再来领" in (b_text or ""))
+            and await button.count() > 0
+            and not await button.is_enabled()
+        ):
             return pending_result(
                 "not_due",
                 detail="openminds 余额已满且今日无用量,#b1 业务性 disabled(差额可领后自然解锁)",
                 adapter=kind,
             )
-        # 未满:正常走点击(下方主流程,#b1 enable 时才到这)
+        return None
+
+    if is_openminds:
+        om_state = await _openminds_state(target_frame, btn, btn_text)
+        if om_state is not None:
+            return om_state
+        # 未满或 iframe 尚未水合完成:进入下方 enable 等待 / 点击流程
     else:
         if _sub2api_done_state(badge_text, btn_text):
             return confirmed_done_result(f"sub2api 已签到 (badge={badge_text}, btn={btn_text})", adapter=kind)
@@ -1445,15 +1460,23 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
                 if await btn.count() == 0 or await btn.is_enabled():
                     break
                 btn_text = (await btn.inner_text(timeout=1000) or "").strip()
-                if _sub2api_done_state("", btn_text, disabled=True):
+                if is_openminds:
+                    om_state = await _openminds_state(target_frame, btn, btn_text)
+                    if om_state is not None:
+                        return om_state
+                elif _sub2api_done_state("", btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (btn disabled wait: {btn_text})", adapter=kind)
                 badge_text = (await badge.inner_text(timeout=500) or "").strip() if await badge.count() > 0 else ""
-                if _sub2api_done_state(badge_text, "", include_badge_claimed=True):
+                if not is_openminds and _sub2api_done_state(badge_text, "", include_badge_claimed=True):
                     return confirmed_done_result(f"sub2api 已签到 (badge during wait: {badge_text})", adapter=kind)
             if not await btn.is_enabled():
                 btn_text = (await btn.inner_text(timeout=2000) or "").strip()
                 badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
-                if _sub2api_done_state(badge_text, btn_text, disabled=True):
+                if is_openminds:
+                    om_state = await _openminds_state(target_frame, btn, btn_text)
+                    if om_state is not None:
+                        return om_state
+                elif _sub2api_done_state(badge_text, btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (btn disabled late-read: {btn_text})", adapter=kind)
                 if "未开放" in badge_text:
                     return fail_result("not_enabled", detail=f"sub2api 签到未开放 (badge={badge_text})", adapter=kind, stage="action")
@@ -1480,7 +1503,11 @@ async def sub2api_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
                 await btn.wait_for(state="attached", timeout=10000)
                 btn_text = (await btn.inner_text(timeout=2000) or "").strip()
                 badge_text = (await badge.inner_text(timeout=2000) or "").strip() if await badge.count() > 0 else ""
-                if _sub2api_done_state(badge_text, btn_text, disabled=True):
+                if is_openminds:
+                    om_state = await _openminds_state(target_frame, btn, btn_text)
+                    if om_state is not None:
+                        return om_state
+                elif _sub2api_done_state(badge_text, btn_text, disabled=True):
                     return confirmed_done_result(f"sub2api 已签到 (disabled+reload re-read: {btn_text})", adapter=kind)
                 if not await btn.is_enabled():
                     return fail_result(

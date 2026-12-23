@@ -397,7 +397,25 @@ class _RunState:
     solved: int = 0
     rejects: int = 0
     consecutive_rejects: int = 0
+    consecutive_station_failures: int = 0
     breaker_reason: str = ""
+
+
+_STATION_FAILURE_BREAKER = 2
+_STATION_BREAKER_KINDS = frozenset(
+    {"pigeonw_timeout", "network", "timeout", "station_unreachable"}
+)
+
+
+def _record_station_failure(exc_kind: str) -> None:
+    if exc_kind not in _STATION_BREAKER_KINDS:
+        return
+    _RUN.consecutive_station_failures += 1
+    if _RUN.consecutive_station_failures >= _STATION_FAILURE_BREAKER and not _RUN.breaker_reason:
+        _RUN.breaker_reason = (
+            f"{_RUN.consecutive_station_failures} consecutive solver timeouts/unreachable ({exc_kind})"
+        )
+        print(f"  cf-solver: breaker open — {_RUN.breaker_reason}", flush=True)
 
 
 _RUN = _RunState()
@@ -817,10 +835,13 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         finally:
             _charge_end(page)
     except (CFSolverError, asyncio.TimeoutError) as exc:
-        detail = f"turnstile[{stage}] failed: {getattr(exc, 'kind', 'timeout')} {exc}"
+        exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
+        detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
         _note(page, detail)
+        _record_station_failure(exc_kind)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
+    _RUN.consecutive_station_failures = 0
     token = str(data.get("token") or "")
     # 只喂求解时选定的那个 widget（sitekey 是它的）；非挂钩来源没有 seq，走页面级回填。
     wanted = widget.get("seq") if isinstance(widget.get("seq"), int) else 0
@@ -940,10 +961,13 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
         finally:
             _charge_end(page)
     except (CFSolverError, asyncio.TimeoutError) as exc:
-        detail = f"cf_clearance[{stage}] failed: {getattr(exc, 'kind', 'timeout')} {exc}"
+        exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
+        detail = f"cf_clearance[{stage}] failed: {exc_kind} {exc}"
         _note(page, detail)
+        _record_station_failure(exc_kind)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
+    _RUN.consecutive_station_failures = 0
     cookies = data.get("cookies") if isinstance(data.get("cookies"), dict) else {}
     value = str(data.get("cf_clearance") or cookies.get("cf_clearance") or "")
     user_agent = str(data.get("userAgent") or "")
