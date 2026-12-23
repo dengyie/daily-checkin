@@ -1593,6 +1593,72 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("mengmaai_win"), "win")
 
+    def test_mengmaai_late_login_redirect_triggers_sso_and_retries_button(self):
+        """2026-12-23 win 实证: 慢网下 SPA 在 12s wait_for_any_visible 期间才跳
+        /login?redirect=/checkin。按钮超时后必须补判 SSO，成功后重新找签到按钮。"""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from checkin_runner.adapters import spin_and_web as _sw
+        from checkin_runner.models import SiteAdapter
+
+        state = {"url": "https://mengmaai.pro/checkin", "text": "加载中"}
+
+        async def _fake_url(_p):
+            return state["url"]
+
+        async def _fake_text(_p, _limit=900):
+            return state["text"]
+
+        fake_btn = AsyncMock()
+
+        async def _fake_click(**_kw):
+            state["text"] = "今日已签到 +¥35.00"
+
+        fake_btn.click = AsyncMock(side_effect=_fake_click)
+        wait_calls = {"n": 0}
+
+        async def _fake_wait_vis(_p, sels, _timeout, **_kw):
+            if "开启幸运盲盒" in str(sels):
+                return None, ""
+            wait_calls["n"] += 1
+            if wait_calls["n"] == 1:
+                state["url"] = "https://mengmaai.pro/login?redirect=/checkin"
+                state["text"] = "MengMa AI 生图 欢迎回来 使用 Linux.do 一键登录"
+                return None, ""
+            return fake_btn, 'button:has-text("立即签到抽奖")'
+
+        async def _fake_sso(*_a, **_kw):
+            state["url"] = "https://mengmaai.pro/checkin"
+            state["text"] = "每日签到 立即签到抽奖"
+            return "OK"
+
+        sso_mock = AsyncMock(side_effect=_fake_sso)
+        page = MagicMock()
+        page.goto = AsyncMock()
+        adapter = SiteAdapter(
+            name="mengmaai_win",
+            url="https://mengmaai.pro/checkin",
+            kind="mengmaai",
+            sign_selectors=('button:has-text("立即签到抽奖")',),
+        )
+        with (
+            patch.object(_sw, "wait_text_ready", new=AsyncMock()),
+            patch.object(_sw, "wait_out_cloudflare", new=AsyncMock(return_value=False)),
+            patch.object(_sw, "classify_page_block", return_value=None),
+            patch.object(_sw, "looks_logged_out", return_value=False),
+            patch.object(_sw, "dismiss_obstructing_dialogs", new=AsyncMock()),
+            patch.object(_sw, "page_url", side_effect=_fake_url),
+            patch.object(_sw, "page_text", side_effect=_fake_text),
+            patch.object(_sw, "maybe_sso_if_needed", new=sso_mock),
+            patch.object(_sw, "wait_for_any_visible", side_effect=_fake_wait_vis),
+            patch.object(_sw.asyncio, "sleep", new=AsyncMock()),
+        ):
+            res = asyncio.run(_sw.mengmaai_checkin(page, adapter))
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(sso_mock.await_count, 1)
+        self.assertEqual(wait_calls["n"], 2)
+        self.assertEqual(fake_btn.click.await_count, 1)
+
     def test_azurekiln_win_inherits_azurekiln_catalog_entry(self):
         """azurekiln_win(台式机账号)经 inherit: azurekiln 克隆通道,同 mengmaai_win 先例。"""
         from stealth_checkin_runner import SITE_ADAPTERS
