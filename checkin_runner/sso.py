@@ -562,6 +562,12 @@ async def click_linuxdo_cta(page, timeout_each: int = 1200) -> str | None:
         return None
     base_url, on_auth_page = await _linuxdo_page_context(page)
     for sel in LINUXDO_SELECTORS:
+        cur_url = await page_url(page)
+        if _linuxdo_own_host(_linuxdo_page_host(cur_url)):
+            print("  skip LinuxDO CTA scan (navigated onto linux.do host)", flush=True)
+            return None
+        if cur_url and cur_url != base_url:
+            base_url, on_auth_page = await _linuxdo_page_context(page)
         loc, skipped = await _linuxdo_cta_candidate(
             page, sel, timeout_each, base_url, on_auth_page
         )
@@ -569,6 +575,9 @@ async def click_linuxdo_cta(page, timeout_each: int = 1200) -> str | None:
             if skipped:
                 print(f"  skip LinuxDO CTA {sel} (LINUX DO chrome/dashboard link)", flush=True)
             continue
+        if _linuxdo_own_host(_linuxdo_page_host(await page_url(page))):
+            print("  skip LinuxDO CTA click (navigated onto linux.do host)", flush=True)
+            return None
         try:
             await loc.click(timeout=3000, force=True)
             return sel
@@ -776,11 +785,21 @@ async def _try_linuxdo_sso_locked(page, origin_host: str = "", browser=None) -> 
         print(f"  clicked LinuxDO: {clicked}", flush=True)
     else:
         await wait_turnstile_token(page)
-        clicked = await click_linuxdo_cta(page, timeout_each=1200)
-        if not clicked:
-            await check_terms(page)
-            await asyncio.sleep(0.4)
-            clicked = await click_linuxdo_cta(page, timeout_each=1500)
+        if is_linuxdo_authorize_url(await page_url(page)):
+            clicked = "redirected-to-authorize"
+        else:
+            clicked = await click_linuxdo_cta(page, timeout_each=1200)
+            if not clicked and is_linuxdo_authorize_url(await page_url(page)):
+                clicked = "redirected-to-authorize"
+            if not clicked:
+                await check_terms(page)
+                await asyncio.sleep(0.4)
+                if is_linuxdo_authorize_url(await page_url(page)):
+                    clicked = "redirected-to-authorize"
+                else:
+                    clicked = await click_linuxdo_cta(page, timeout_each=1500)
+                    if not clicked and is_linuxdo_authorize_url(await page_url(page)):
+                        clicked = "redirected-to-authorize"
         if not clicked:
             return "NO_BUTTON"
 

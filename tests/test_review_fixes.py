@@ -1672,6 +1672,31 @@ class LinuxdoCtaSelectionTests(unittest.TestCase):
                 asyncio.run(m.click_linuxdo_cta(page, timeout_each=10)), url)
             self.assertEqual(page.clicks, [], url)
 
+    def test_aborts_cta_scan_if_page_navigates_to_linuxdo_mid_scan(self):
+        """2026-12-23 mengmaai_win 实证: click_linuxdo_cta 入口检查时仍在 /login，
+        扫描 selector 期间页面已跳到 connect.linux.do/oauth2/authorize，旧 base_url
+        导致 <a href="/">LINUX DO Connect</a> 命中 "connect" 被误点跳回根路径 /。"""
+        m = load_runner("cta_linuxdo_mid_scan_race")
+
+        class _RacyCtaPage(_CtaPage):
+            def __init__(self):
+                super().__init__(
+                    "https://mengmaai.pro/login",
+                    {'a:has-text("Linux DO")': [(True, "/", "LINUX DO Connect")]},
+                )
+                self._locator_calls = 0
+
+            def locator(self, sel):
+                self._locator_calls += 1
+                if self._locator_calls >= 2:
+                    self.url = "https://connect.linux.do/oauth2/authorize?client_id=x"
+                return super().locator(sel)
+
+        page = _RacyCtaPage()
+        used = asyncio.run(m.click_linuxdo_cta(page, timeout_each=10))
+        self.assertIsNone(used)
+        self.assertEqual(page.clicks, [])
+
     def test_login_page_exemption_excludes_site_root_logo(self):
         """The login-page exemption must not turn a brand logo into a CTA: an
         anchor pointing at the site root is chrome even on a login page, and a
