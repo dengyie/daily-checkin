@@ -184,6 +184,8 @@ class WebRemoteSingleDbContractTests(unittest.TestCase):
                 "DAILY_CHECKIN_PANEL_AUTHORITY",
                 "DAILY_CHECKIN_DATA_DIR",
                 "DAILY_CHECKIN_DISPATCH_DB",
+                "DAILY_CHECKIN_DISPATCH_SWEEP_INTERVAL",
+                "DAILY_CHECKIN_DISPATCH_AUTO_WAKE",
             )
         }
         self.td = TemporaryDirectory()
@@ -193,6 +195,14 @@ class WebRemoteSingleDbContractTests(unittest.TestCase):
         os.environ["DAILY_CHECKIN_PANEL_AUTHORITY"] = "single_db"
         os.environ["DAILY_CHECKIN_DATA_DIR"] = self.td.name
         os.environ["DAILY_CHECKIN_DISPATCH_DB"] = str(Path(self.td.name) / "dispatch.db")
+        # Park the background delivery worker (same contract as
+        # DispatchRemoteWebTests): an auto-wake sweeper pushes jobs to the fake
+        # node base_urls from a daemon thread and can outlive tearDown's
+        # stop() join(2.0) still holding an open dispatch.db handle, which
+        # makes td.cleanup() fail with WinError 32 on Windows. Sweeper behavior
+        # is exercised directly in tests/test_dispatch.py.
+        os.environ["DAILY_CHECKIN_DISPATCH_SWEEP_INTERVAL"] = "3600"
+        os.environ["DAILY_CHECKIN_DISPATCH_AUTO_WAKE"] = "0"
 
         self.store = SystemStore(Path(self.td.name) / "system.db")
         self.store.upsert_site("mac_site", url="https://mac.example.com", provider="newapi", node="mac")
@@ -271,6 +281,37 @@ class WebRemoteSingleDbContractTests(unittest.TestCase):
         delete_jobs = [j for j in self.app.dispatch.jobs() if j["kind"] == "delete_site"]
         self.assertEqual(len(delete_jobs), 1)
         self.assertEqual(delete_jobs[0]["node"], "win")
+
+    def test_delivery_worker_parked_so_temp_dir_cleanup_is_deterministic(self):
+        """Regression for windows-smoke WinError 32 on dispatch.db (run 51358543941).
+
+        With default DAILY_CHECKIN_DISPATCH_AUTO_WAKE the app's DeliveryWorker
+        is wired as on_enqueue and sweeps dispatch.db (per-call sqlite handles
+        plus HTTP pushes to fake node base_urls) in a background thread every
+        time a job is queued. tearDown's delivery.stop() only joins for 2s, so
+        a mid-sweep worker survives tearDown still holding an open dispatch.db
+        handle and TemporaryDirectory.cleanup() then fails on Windows (open
+        file). Like DispatchRemoteWebTests, this class must park the worker so
+        stop() is deterministic before td.cleanup(); sweeper behavior itself is
+        exercised directly in tests/test_dispatch.py.
+        """
+        self.assertIsNotNone(self.app.delivery)
+        self.assertFalse(
+            self.app.delivery.auto_wake,
+            "AUTO_WAKE must be parked (0) so enqueues never wake the background sweeper",
+        )
+        self.assertIsNone(
+            self.app.dispatch.on_enqueue,
+            "parked worker must not be wired as on_enqueue",
+        )
+        self.assertGreaterEqual(self.app.delivery.interval_s, 3600)
+        worker = self.app.delivery
+        worker.stop()
+        worker._thread.join(5)
+        self.assertFalse(
+            worker._thread.is_alive(),
+            "stop() must fully join the parked worker before td.cleanup()",
+        )
 
     def test_remote_update_config_fans_out_to_all_registered_nodes(self):
         _, state = self._req("GET", "/api/state")
