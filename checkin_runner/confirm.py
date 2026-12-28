@@ -995,6 +995,28 @@ class CheckinResponseWatcher:
                 return parsed
         return None
 
+    _BALANCE_CAP_RE = re.compile(
+        r"余额超过.*(?:不能|无法)签到|签到后余额最多|余额已满.*(?:不能|无法|先用掉)|先用掉一些再来签到",
+        re.I,
+    )
+
+    def balance_cap_verdict(self) -> dict | None:
+        """识别服务端因账户余额达到上限拒绝签到的业务提示(归 pending/not_due,非故障)。"""
+        for rec in self.records:
+            if not rec["done"] or (rec.get("method") or "").upper() == "GET":
+                continue
+            body = rec.get("body")
+            if not isinstance(body, dict) or body.get("success") is True:
+                continue
+            msg = str(body.get("message") or "").strip()
+            if msg and self._BALANCE_CAP_RE.search(msg):
+                return {
+                    "method": rec["method"],
+                    "status": rec["status"],
+                    "message": msg[:120],
+                }
+        return None
+
 
 async def arm_checkin_response_watcher(page) -> CheckinResponseWatcher:
     watcher = CheckinResponseWatcher()
@@ -1016,6 +1038,14 @@ def checkin_response_verdict(watcher) -> dict | None:
     """核对捕获记录;可定罪返回摘要 dict,否则 None。异常吞掉(核对失败不得改判)。"""
     try:
         return watcher.verdict()
+    except Exception:
+        return None
+
+
+def checkin_balance_cap_verdict(watcher) -> dict | None:
+    """识别账户余额封顶拒签响应(如 bitwiseplus >¥18 上限),归 pending/not_due。"""
+    try:
+        return watcher.balance_cap_verdict()
     except Exception:
         return None
 

@@ -2261,6 +2261,31 @@ class TestCheckinResponseWatcher(unittest.TestCase):
             }
         ]
         self.assertIsNone(w_fail.verdict())
+        self.assertIsNone(w_fail.balance_cap_verdict())
+
+    def test_balance_cap_verdict_matches_bitwiseplus_message(self):
+        from checkin_runner import confirm
+        w = confirm.CheckinResponseWatcher()
+        w.records = [
+            {
+                "url": "https://free.bitwiseplus.cc/api/user/checkin",
+                "method": "POST",
+                "status": 200,
+                "body": {
+                    "success": False,
+                    "message": "余额超过 ¥18 时不能签到（签到后余额最多 ¥20），先用掉一些再来签到。",
+                },
+                "done": True,
+            }
+        ]
+        self.assertIsNone(w.verdict())
+        cap = w.balance_cap_verdict()
+        self.assertIsNotNone(cap)
+        self.assertIn("余额超过 ¥18", cap["message"])
+
+        w_get = confirm.CheckinResponseWatcher()
+        w_get.records = [{**w.records[0], "method": "GET"}]
+        self.assertIsNone(w_get.balance_cap_verdict())
 
 
 class TestStationTimeoutBreaker(unittest.TestCase):

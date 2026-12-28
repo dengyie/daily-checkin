@@ -62,6 +62,7 @@ from checkin_runner.models import (
     SiteAdapter,
     fail_result,
     ok_result,
+    pending_result,
 )
 from checkin_runner.predicates import (
     is_91token_name,
@@ -136,6 +137,7 @@ from checkin_runner.confirm import (
     already_done,
     arm_checkin_response_watcher,
     captcha_blocking,
+    checkin_balance_cap_verdict,
     checkin_response_verdict,
     classify_missing_checkin_feature,
     classify_navigation_error,
@@ -595,6 +597,7 @@ async def _click_cta_and_confirm(
     # 只认服务端响应体成功 —— 点击本身依旧不单独定罪。改判 OK 时不信 quota 文案,
     # 走标准 ok_result;余额由 _enrich_result_balance 照常补。
     verdict = checkin_response_verdict(watcher)
+    cap_verdict = checkin_balance_cap_verdict(watcher)
     disarm_checkin_response_watcher(page, watcher)
     if verdict:
         sig = f"network confirm: {verdict['method']} {verdict['status']} {verdict['message']}".strip()
@@ -611,6 +614,15 @@ async def _click_cta_and_confirm(
             ),
             pre_state="PENDING", post_state="DONE",
             transition="PENDING_TO_DONE", attribution="runner",
+        )
+    if cap_verdict:
+        sig = f"balance cap: {cap_verdict['message']}".strip()
+        print(f"  pending(balance cap): {sig}", flush=True)
+        return pending_result(
+            "not_due",
+            detail=f"{sig}{cf_solver.detail_suffix(page)}",
+            adapter=kind,
+            action=action,
         )
 
     return fail_result(
