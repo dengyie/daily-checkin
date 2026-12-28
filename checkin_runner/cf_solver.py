@@ -403,12 +403,33 @@ class _RunState:
 
 _STATION_FAILURE_BREAKER = 2
 _STATION_BREAKER_KINDS = frozenset(
-    {"pigeonw_timeout", "network", "timeout", "station_unreachable"}
+    {
+        "pigeonw_timeout",
+        "turnstile_backup_timeout",
+        "pigeonw_not_configured",
+        "turnstile_backup_not_configured",
+        "network",
+        "timeout",
+        "station_unreachable",
+    }
 )
+_STATION_HTTP_BREAKER_KINDS = frozenset(
+    {"pigeonw_http_error", "turnstile_backup_http_error"}
+)
+_STATION_HTTP_BREAKER_CODES = ("HTTP_502", "HTTP_503", "HTTP_504", "HTTP_402", "HTTP_403")
 
 
-def _record_station_failure(exc_kind: str) -> None:
-    if exc_kind not in _STATION_BREAKER_KINDS:
+def _is_station_breaker_failure(exc_kind: str, detail: str = "") -> bool:
+    if exc_kind in _STATION_BREAKER_KINDS:
+        return True
+    if exc_kind in _STATION_HTTP_BREAKER_KINDS:
+        d_upper = (detail or "").upper()
+        return any(code in d_upper for code in _STATION_HTTP_BREAKER_CODES)
+    return False
+
+
+def _record_station_failure(exc_kind: str, detail: str = "") -> None:
+    if not _is_station_breaker_failure(exc_kind, detail):
         return
     _RUN.consecutive_station_failures += 1
     if _RUN.consecutive_station_failures >= _STATION_FAILURE_BREAKER and not _RUN.breaker_reason:
@@ -838,7 +859,7 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
         detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
         _note(page, detail)
-        _record_station_failure(exc_kind)
+        _record_station_failure(exc_kind, detail)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
     _RUN.consecutive_station_failures = 0
@@ -941,6 +962,10 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
         return SolverOutcome("skipped", kind, "already attempted on this page")
     if not _cfg.CF_SOLVER_PROXY:
         return SolverOutcome("skipped", kind, "no CF_SOLVER_PROXY (clearance is bound to the solving exit IP)")
+    if _cfg.CF_SOLVER_PROXY.strip().lower().startswith("socks"):
+        msg = "cf_clearance requires http/https proxy (socks unsupported)"
+        _note(page, f"skipped: {msg}")
+        return SolverOutcome("skipped", kind, msg)
     skip = _admit(kind)
     if skip:
         # 熔断 / 配额用尽要留痕：否则面板上只看到「白鸽没帮忙」，看不出是被闸挡了。
@@ -964,7 +989,7 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
         exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
         detail = f"cf_clearance[{stage}] failed: {exc_kind} {exc}"
         _note(page, detail)
-        _record_station_failure(exc_kind)
+        _record_station_failure(exc_kind, detail)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
     _RUN.consecutive_station_failures = 0

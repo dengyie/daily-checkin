@@ -2381,6 +2381,19 @@ async def novalyte_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
 
     # SPA 空白/未渲染 .s2c-check 浮窗 → 走同源 localStorage.auth_token Bearer API
     st = await _novalyte_api(page, "GET", "/api/checkin/status")
+    if st.get("hasToken") and st.get("status") == 401:
+        # 2026-12-28 实证: localStorage.auth_token 过期但 refresh_token 仍在,
+        # 首次进 /dashboard 会返回 401,重载一次待 SPA 静默续期即可恢复 200。
+        print("  novalyte: auth_token returned 401, reloading once for silent refresh...", flush=True)
+        try:
+            await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+        except Exception:
+            pass
+        await wait_text_ready(page, 40, min(adapter.ready_rounds, 4))
+        await asyncio.sleep(2.5)
+        body = await page_text(page, 900)
+        cur_url = await page_url(page)
+        st = await _novalyte_api(page, "GET", "/api/checkin/status")
     if not st.get("hasToken") or st.get("status") in (401, 403):
         if body.strip() and (looks_logged_out(body) or "login" in cur_url.lower()):
             sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)

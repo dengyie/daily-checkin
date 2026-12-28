@@ -488,7 +488,7 @@ class TestClearance(unittest.TestCase):
     def test_clearance_writes_host_cookie_and_aligns_user_agent(self):
         page = self._page()
         solver_ua = "Mozilla/5.0 (solver) Chrome/149.0.0.0"
-        proxy = "socks5h://u:p@proxy.example:1080"
+        proxy = "http://u:p@proxy.example:8080"
         body = ok_body(cf_clearance="clr-1", cookies={"cf_clearance": "clr-1"}, userAgent=solver_ua)
         with solver_env(CF_SOLVER_PROXY=proxy), station([body]) as calls:
             outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, page.url))
@@ -2304,6 +2304,40 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         cf_solver._RUN.consecutive_station_failures = 0
         cf_solver._record_station_failure("timeout")
         self.assertEqual(cf_solver._admit("turnstile"), "")
+
+    def test_breaker_opens_on_http_503_and_backup_timeout_and_skips_socks_clearance(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        # 2026-12-28 cron 实证: pigeonw 返 HTTP 503 连刷 26 次未熔断
+        cf_solver.reset_run_state()
+        cf_solver._record_station_failure("pigeonw_http_error", "HTTP_503: no worker")
+        self.assertEqual(cf_solver._admit("turnstile"), "")
+        cf_solver._record_station_failure("pigeonw_http_error", "HTTP_503: no worker")
+        self.assertIn("breaker open", cf_solver._admit("turnstile"))
+
+        # turnstile_backup_timeout 同样熔断；单站 unsolvable 不误熔断
+        cf_solver.reset_run_state()
+        cf_solver._record_station_failure("pigeonw_unsolvable", "ERROR_CAPTCHA_UNSOLVABLE")
+        cf_solver._record_station_failure("pigeonw_unsolvable", "ERROR_CAPTCHA_UNSOLVABLE")
+        self.assertEqual(cf_solver._admit("turnstile"), "")
+        cf_solver._record_station_failure("turnstile_backup_timeout", "timeout")
+        cf_solver._record_station_failure("turnstile_backup_timeout", "timeout")
+        self.assertIn("breaker open", cf_solver._admit("turnstile"))
+
+        # socks5h 代理在 cf_clearance 通道前直接跳过，不白发 422 请求
+        cf_solver.reset_run_state()
+        solve_mock = AsyncMock()
+        page = type("_P", (), {"url": "https://mailhub.pigeonw.com/wallet"})()
+        with (
+            patch.object(cf_solver, "enabled", return_value=True),
+            patch.object(cf_solver._cfg, "CF_SOLVER_PROXY", "socks5h://u:p@1.2.3.4:20840"),
+            patch.object(cf_solver, "solve", new=solve_mock),
+        ):
+            out = asyncio.run(cf_solver.solve_page_cf_clearance(page, "https://mailhub.pigeonw.com/wallet"))
+        self.assertEqual(out.status, "skipped")
+        self.assertIn("http/https", out.detail)
+        self.assertEqual(solve_mock.await_count, 0)
 
 
 if __name__ == "__main__":

@@ -3232,6 +3232,45 @@ class TestSitesYaml(unittest.TestCase):
         # Bearer 在页面 localStorage:不登记账密
         self.assertIsNone(get_account_credential("novalyte"))
 
+    def test_novalyte_reloads_once_on_stale_401_token(self):
+        """2026-12-28 实证: localStorage.auth_token 过期但 refresh_token 仍在时，
+        首次 GET /api/checkin/status 返 401，重载一次待 SPA 静默续期即可恢复 200。"""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from checkin_runner.adapters import spin_and_web as _sw
+        from checkin_runner.models import SiteAdapter
+
+        api_seq = iter([
+            {"hasToken": True, "status": 401, "data": {}, "text": "unauthorized"},
+            {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": False, "balance": 28.29}, "text": ""},
+            {"hasToken": True, "status": 200, "data": {"ok": True, "reward": 1.89, "balance": 30.18}, "text": ""},
+            {"hasToken": True, "status": 200, "data": {"ok": True, "checked_in_today": True, "reward": 1.89, "balance": 30.18}, "text": ""},
+        ])
+        page = MagicMock()
+        page.goto = AsyncMock()
+        adapter = SiteAdapter(name="novalyte", url="https://api.novalyte.cn/dashboard", kind="browser")
+        with (
+            patch.object(_sw, "bypass_chrome_interstitial_if_needed", new=AsyncMock()),
+            patch.object(_sw, "wait_text_ready", new=AsyncMock()),
+            patch.object(_sw, "wait_out_cloudflare", new=AsyncMock(return_value=False)),
+            patch.object(_sw, "page_text", new=AsyncMock(return_value="Huan api 仪表盘")),
+            patch.object(_sw, "page_url", new=AsyncMock(return_value="https://api.novalyte.cn/dashboard")),
+            patch.object(_sw, "classify_page_block", return_value=None),
+            patch.object(_sw, "dismiss_obstructing_dialogs", new=AsyncMock()),
+            patch.object(_sw, "first_visible", new=AsyncMock(return_value=(None, None))),
+            patch.object(_sw, "_novalyte_api", side_effect=lambda *_a: next(api_seq)),
+            patch.object(_sw.asyncio, "sleep", new=AsyncMock()),
+        ):
+            res = asyncio.run(_sw.novalyte_checkin(page, adapter))
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(page.goto.await_count, 2)
+        self.assertIn("1.89", res.detail)
+
+    def test_looks_logged_out_matches_nodeseek_login_banner(self):
+        from checkin_runner.confirm import looks_logged_out
+        self.assertTrue(looks_logged_out("NodeSeekbeta\n日常\n登录后签到\n今日签到鸡腿排行榜"))
+        self.assertFalse(looks_logged_out("NodeSeekbeta\n退出登录\n登录后签到"))
+
     def test_yaml_registers_lblb_entry(self):
         """lblb(天使API / api1.lblb.eu) 2026-12-13 接入:标准 New API
         (/api/status 实证 system_name=天使API、version v1.0.0-rc.52、
