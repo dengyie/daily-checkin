@@ -1072,13 +1072,24 @@ async def receler_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRe
     # Next.js 水合:积分按钮 ~2s 后才渲染(同 xiebanle 12-09 教训,先 settle 再判)
     await asyncio.sleep(2.0)
 
-    # 登出态判别:页内无「积分」入口且有「登录」
+    # 登出态判别:页内无「积分」入口且有「登录」→ 尝试 LinuxDO SSO 后重进一次
     body_probe = await page_text(page, 1200)
     if "积分" not in body_probe and "登录" in body_probe:
-        return fail_result(
-            "auth_required", detail=f"points entry absent, page logged out: {body_probe[:120]}",
-            adapter=kind, stage="auth",
-        )
+        sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+        if sso_status == "OK":
+            try:
+                await page.goto(site_url, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+            except Exception:
+                pass
+            await bypass_chrome_interstitial_if_needed(page)
+            await wait_text_ready(page, 30, adapter.ready_rounds)
+            await asyncio.sleep(2.0)
+            body_probe = await page_text(page, 1200)
+        if "积分" not in body_probe and "登录" in body_probe:
+            return fail_result(
+                "auth_required", detail=f"points entry absent, page logged out: {body_probe[:120]}",
+                adapter=kind, stage="auth",
+            )
 
     # 第一步:点顶栏「积分 N」按钮打开「积分与账号中心」弹层
     # 「积分」是「积分流水」等词的前缀,button 限定 + has-text 防误命中其它元素
