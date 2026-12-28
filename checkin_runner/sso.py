@@ -227,7 +227,16 @@ async def check_terms(page) -> int:
                     if key in clicked:
                         continue
                     clicked.add(key)
-                    await item.click(timeout=1200, force=True)
+                    if await boxloc.count():
+                        # 2026-12-29: <label> 内常嵌 <a>用户协议</a>，点 label 中心会误跳协议页
+                        # 而漏勾 checkbox（minekuai #agree 实证）。优先直点 input[type=checkbox]，
+                        # 仅在自定义组件未变 checked 时回退点 label 左缘。
+                        await boxloc.first.click(timeout=1200, force=True)
+                        await asyncio.sleep(0.1)
+                        if not await boxloc.first.is_checked():
+                            await item.click(timeout=1200, force=True, position={"x": 8, "y": 8})
+                    else:
+                        await item.click(timeout=1200, force=True)
                     hits += 1
                     await asyncio.sleep(0.15)
                 except Exception:
@@ -1268,15 +1277,24 @@ async def try_account_login_if_needed(
     # auth_required 的根因)。配置了 prep 选择器就先逐个点击,切出密码 tab 再探测。
     prep = list(getattr(adapter, "login_prep_selectors", []) or [])
     if prep:
-        for sel in prep:
-            try:
-                loc = page.locator(sel).first
-                if await loc.is_visible(timeout=1000):
-                    await loc.click(timeout=2000)
-                    await asyncio.sleep(0.8)
-                    break  # 一次成功切换即够,不必全点
-            except Exception:
-                continue
+        # 懒加载 SPA 登录页(如 minekuai Login-*.js)首次 is_visible 可能早于 chunk 渲染，
+        # 短轮询至多 4s 等待前置 tab 按钮出现并点击切出密码框。
+        prep_clicked = False
+        prep_deadline = time.monotonic() + 4.0
+        while not prep_clicked:
+            for sel in prep:
+                try:
+                    loc = page.locator(sel).first
+                    if await loc.is_visible(timeout=500):
+                        await loc.click(timeout=2000)
+                        await asyncio.sleep(0.8)
+                        prep_clicked = True
+                        break
+                except Exception:
+                    continue
+            if prep_clicked or time.monotonic() >= prep_deadline:
+                break
+            await asyncio.sleep(0.4)
     try:
         pw_loc = page.locator("input[type='password']").first
         pw_visible = await pw_loc.is_visible(timeout=1000)
@@ -1286,12 +1304,14 @@ async def try_account_login_if_needed(
     except Exception:
         pw_visible = False
     if not pw_visible:
+        print(f"  account login {adapter.name}: NO_BUTTON (no password input)", flush=True)
         return "NO_BUTTON"
 
     account, password = creds[0], creds[1]
     acct_sel = await fill(page, ACCOUNT_FIELD_SELECTORS, account)
     pw_sel = await fill(page, PASSWORD_FIELD_SELECTORS, password)
     if acct_sel is None or pw_sel is None:
+        print(f"  account login {adapter.name}: FAIL (field missing)", flush=True)
         return "FAIL"  # password box existed but account/password field missing
 
     # Some clones gate the submit button behind a terms checkbox.
@@ -1331,6 +1351,7 @@ async def try_account_login_if_needed(
         except Exception:
             pass
     if submit_sel is None:
+        print(f"  account login {adapter.name}: FAIL (no submit button)", flush=True)
         return "FAIL"
 
     # Verify login succeeded: URL leaves /login AND page no longer looks logged
@@ -1350,6 +1371,7 @@ async def try_account_login_if_needed(
             print(f"  account login OK for {adapter.name}", flush=True)
             return "OK"
         if time.monotonic() >= deadline:
+            print(f"  account login {adapter.name}: FAIL (still on auth page)", flush=True)
             return "FAIL"
 
 

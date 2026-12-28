@@ -456,5 +456,119 @@ class TestSigninApi(unittest.TestCase):
         self.assertEqual(kept.status, "OK")
 
 
+class TestLoginPrepAndTermsCheckbox(unittest.TestCase):
+    def setUp(self):
+        self.m = load_mod()
+
+    def test_prep_selector_waits_for_lazy_tab(self):
+        """懒加载登录页(minekuai Login-*.js)前置 tab 按钮延迟出现时仍须等待点击."""
+        state = {"prep_checks": 0, "prep_clicked": False}
+
+        class PrepLoc:
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=None):
+                state["prep_checks"] += 1
+                return state["prep_checks"] >= 2
+
+            async def click(self, timeout=None, force=False):
+                state["prep_clicked"] = True
+
+        class PwLoc:
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=None):
+                return state["prep_clicked"]
+
+        class LazyPage:
+            def locator(self, sel):
+                if "密码登录" in sel:
+                    return PrepLoc()
+                if "password" in sel:
+                    return PwLoc()
+                return PwLoc()
+
+        adapter = self.m.SiteAdapter(
+            name="minekuai",
+            url="https://minekuai.cn/membership#checkin",
+            login_prep_selectors=['button:text-is("密码登录")'],
+        )
+        res = self.m.asyncio.run(
+            self.m.try_account_login_if_needed(
+                LazyPage(), adapter,
+                _get_credential=lambda _n: ("13800000000", "not-a-real-pw"),
+                _fill_first_visible=mock.AsyncMock(return_value=None),
+            )
+        )
+        # 点击了前置 tab 并看到了密码框(未填到返回 FAIL，而非早退 NO_BUTTON)
+        self.assertTrue(state["prep_clicked"])
+        self.assertEqual(res, "FAIL")
+
+    def test_check_terms_clicks_inner_checkbox_not_label_center(self):
+        """<label> 包裹 <a>用户协议</a> 时直点 inner input[type=checkbox]，防误跳协议页."""
+        events = []
+
+        class InnerBox:
+            checked = False
+
+            async def count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            async def is_checked(self):
+                return self.checked
+
+            async def evaluate(self, _js):
+                return '<input id="agree" type="checkbox">'
+
+            async def click(self, timeout=None, force=False):
+                events.append("inner_click")
+                self.checked = True
+
+        class LabelItem:
+            def __init__(self):
+                self._inner = InnerBox()
+
+            async def is_visible(self, timeout=None):
+                return True
+
+            async def get_attribute(self, _name):
+                return None
+
+            async def evaluate(self, _js):
+                return "wrap"
+
+            def locator(self, sel):
+                return self._inner
+
+            async def click(self, timeout=None, force=False, position=None):
+                events.append(("label_click", position))
+
+        class TermLoc:
+            def __init__(self):
+                self._item = LabelItem()
+
+            async def count(self):
+                return 1
+
+            def nth(self, _i):
+                return self._item
+
+        class Page:
+            def locator(self, sel):
+                return TermLoc()
+
+        hits = self.m.asyncio.run(self.m.check_terms(Page()))
+        self.assertGreaterEqual(hits, 1)
+        self.assertEqual(events, ["inner_click"])
+
+
 if __name__ == "__main__":
     unittest.main()

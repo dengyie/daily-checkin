@@ -1451,16 +1451,13 @@ async def llmroutes_checkin(page, adapter: SiteAdapter, browser=None) -> Checkin
 
 
 async def ultrarouter_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
-    """ultrarouter.org(New API 克隆)单账号 LinuxDo 签到(New API 两步)。
+    """ultrarouter.org(New API 克隆)单账号 GitHub OAuth 签到(New API /slot 拉杆)。
 
-    2026-09-16 更新:该站 GitHub OAuth 已被站方移除(/sign-in 只剩
-    「使用 LinuxDo 继续」,/auth/github 返回 404),站点账号 your_github(GitHub)
-    已无法再登录;因此删除双账号流程,只保留唯一入口 LinuxDo。
+    2026-12-29 更新:站方已移除 LinuxDO 登录、恢复 GitHub OAuth 登录;用户确认
+    以后统一走 GitHub OAuth。
 
     2026-09-21:与其它 New API 站对齐——优先复用 9222 已有登录态,直接在
-    /profile 点「立即签到」。强制 CDP 删 cookie 再 SSO 会把已登录会话打到
-    /sign-in(无 LinuxDo 按钮 → NO_BUTTON),且 /profile 现文案是 @mangoqwq
-    不是旧的 @yourhandle(→ WRONG_ACCOUNT(none))。仅确认未登录才走 SSO。
+    /slot 执行签到。仅确认未登录才走 OAuth。
 
     若必须登出,只清 ultrarouter.org 域 cookie,绝不用
      BrowserContext.clear_cookies()(共享 9222 profile,全清会破坏 GitHub + 其他站
@@ -1491,7 +1488,7 @@ async def ultrarouter_checkin(page, adapter: SiteAdapter, browser=None) -> Check
             return await _ultrarouter_signin_current(authed, adapter)
         return fail_result(
             g2,
-            detail=f"ultrarouter linuxdo login {g2}",
+            detail=f"ultrarouter github login {g2}",
             adapter=kind, stage="login",
         )
     res = await _ultrarouter_signin_current(authed, adapter)
@@ -1648,14 +1645,14 @@ async def _ultrarouter_signin_current(page, adapter) -> CheckinResult:
 async def _ultrarouter_oauth_login(
     page, adapter, browser
 ) -> tuple:
-    """对 ultrarouter LinuxDo 账号走 OAuth 登录,回跳后校验真的切到目标账号.
+    """对 ultrarouter GitHub 账号走 OAuth 登录,回跳后校验登录态并防串号.
 
-    该站 GitHub OAuth 已被站方移除(2026-09-16 实证),不再走 GitHub 分支。
-    仅剩 LinuxDo 入口,用 try_linuxdo_sso(不预点,SSO 自点)登录 yourhandle。
+    2026-12-29 更新:用户确认 ultrarouter 改用 GitHub OAuth 登录;复用
+    GITHUB_SELECTORS + try_github_oauth(不代填 GitHub 账密,未登录返 AUTH_REQUIRED)。
 
     登出/清 session 仅限 ultrarouter.org 域(P0 红线)。返回 (authed_page_or_None, status)。
     """
-    expect = "linuxdo"
+    expect = "github"
     await _ultrarouter_close_stale_tabs(page, browser)
     try:
         await page.goto(ULTRAROUTER_SIGNIN_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
@@ -1668,8 +1665,13 @@ async def _ultrarouter_oauth_login(
         return None, "CLOUDFLARE"
     await dismiss_obstructing_dialogs(page)
 
-    print("  ultrarouter linuxdo: try_linuxdo_sso (no pre-click)", flush=True)
-    status = await try_linuxdo_sso(page, origin_host="ultrarouter.org", browser=browser)
+    cta = await click_first_visible(page, GITHUB_SELECTORS, timeout_each=1200)
+    if not cta:
+        return None, "NO_BUTTON"
+    print(f"  ultrarouter github CTA: {cta}", flush=True)
+    await asyncio.sleep(1.0)
+    await check_terms(page)
+    status = await try_github_oauth(page, browser=browser, return_host="ultrarouter.org")
     if status != "OK":
         return None, status
 
@@ -1692,9 +1694,9 @@ async def _ultrarouter_oauth_login(
             await asyncio.sleep(1.5)
             await _ultrarouter_goto_profile(tgt, adapter)
             cur = await _ultrarouter_profile_account(tgt)
-        if cur != expect:
-            return None, f"WRONG_ACCOUNT({cur or 'none'})"
-        return tgt, "OK"
+        if cur == expect or (not cur and await _ultrarouter_session_ready(tgt)):
+            return tgt, "OK"
+        return None, f"WRONG_ACCOUNT({cur or 'none'})"
 
     await _ultrarouter_goto_profile(tgt, adapter)
     cur = await _ultrarouter_profile_account(tgt)
@@ -1702,9 +1704,9 @@ async def _ultrarouter_oauth_login(
         await asyncio.sleep(1.5)
         await _ultrarouter_goto_profile(tgt, adapter)
         cur = await _ultrarouter_profile_account(tgt)
-    if cur != expect:
-        return None, f"WRONG_ACCOUNT({cur or 'none'})"
-    return tgt, "OK"
+    if cur == expect or (not cur and await _ultrarouter_session_ready(tgt)):
+        return tgt, "OK"
+    return None, f"WRONG_ACCOUNT({cur or 'none'})"
 
 
 async def _ultrarouter_find_authed_tab(page, browser, *, expect: str):
@@ -1753,12 +1755,16 @@ def _ultrarouter_profile_account_page_text(txt: str) -> str:
     # 2026-09-07:@yourhandle + LinuxDO/已绑定 各占一行。
     # 2026-09-21 9222 实况:不再展示 LinuxDO 字样,账号行是 @mangoqwq。
     # 旧检测只认 @yourhandle/LinuxDO → SSO 成功后仍 WRONG_ACCOUNT(none)。
+    if "GitHub 已绑定" in txt or ("GitHub" in txt and "OAuth" in txt):
+        return "github"
+    # 2026-12-29 实证: GitHub 登录态 /profile 显示「用户 ID 552 | @dengyie」且无 GitHub 字样,
+    # 必须置于通用 @handle -> linuxdo 兜底之前,避免误判串号。
+    if "@dengyie" in txt:
+        return "github"
     if "privaterelay.linux.do" in txt:
         return "linuxdo"
     if "@yourhandle" in txt or "@mangoqwq" in txt or "LinuxDO" in txt or "Linux Do" in txt:
         return "linuxdo"
-    if "GitHub 已绑定" in txt or ("GitHub" in txt and "OAuth" in txt):
-        return "github"
     if re.search(r"@[A-Za-z0-9_.-]+", txt) and any(
         k in txt for k in ("用户 ID", "立即签到", "累计签到", "已签到")
     ):

@@ -1474,6 +1474,11 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             "$392\n本月获得"
         )
         self.assertEqual(f(live), "linuxdo")
+        live_gh = (
+            "D\nmango\n用户\n用户 ID 552\n@dengyie\n•\ndefault\n"
+            "当前余额\n🐳 1,000\n剩余配额"
+        )
+        self.assertEqual(f(live_gh), "github")
 
     def test_ultrarouter_constants_nonempty(self):
         g = self.m.GITHUB_SELECTORS
@@ -1486,11 +1491,8 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertEqual(a.url, "https://ultrarouter.org/keys")
         self.assertIn("立即签到", " ".join(a.sign_selectors))
 
-    def test_ultrarouter_checkin_linuxdo_ok(self):
-        """未登录才走 LinuxDo SSO + /slot 拉杆签到 → OK;不先清 cookie,不调 GitHub.
-
-        2026-11-22 改版:签到从 /profile「立即签到」迁到 /slot「拉杆」.
-        """
+    def test_ultrarouter_checkin_github_ok(self):
+        """2026-12-29: 未登录走 GitHub OAuth + /slot 拉杆签到 → OK;不先清 cookie,不调 LinuxDO."""
         m = self.m
         calls = []
 
@@ -1511,29 +1513,35 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             return 0
         async def fake_click(page, selectors, timeout_each=800):
             joined = " ".join(selectors or [])
+            if "GitHub" in joined:
+                calls.append("click_github_cta")
+                return 'button:has-text("使用 GitHub 继续")'
             if "拉杆" in joined:
                 calls.append("click_signin_btn")
                 return 'button:has-text("拉杆")'
             return None
-        async def fake_linuxdo_sso(page, origin_host="", browser=None):
-            calls.append("try_linuxdo_sso"); calls.append(("ld_origin", origin_host)); return "OK"
+        async def fake_github_oauth(page, browser=None, return_host="agentrouter.org", **kw):
+            calls.append("try_github_oauth"); calls.append(("gh_host", return_host)); return "OK"
+        async def fake_linuxdo_sso(*a, **k):
+            calls.append("try_linuxdo_sso"); return "OK"
         async def fake_terms(*a, **k):
             return 0
         async def fake_text(page, n=1500):
             if "click_signin_btn" in calls:
                 # 拉杆一次后按钮消失 + 用尽文案(实证终态)。
                 return "幸运老虎机 今日剩余次数 0 / 20 今日 20 次已用完，北京时间零点后再来。"
-            if "try_linuxdo_sso" not in calls:
-                return "使用 LinuxDO 继续 登录您的账户"
-            return "用户 ID 515 @mangoqwq 幸运老虎机 拉杆！ 今日剩余次数 20 / 20"
+            if "try_github_oauth" not in calls:
+                return "使用 GitHub 继续 登录您的账户"
+            return "幸运老虎机 拉杆！ 今日剩余次数 20 / 20"
         async def fake_purl(page):
-            return "https://ultrarouter.org/sign-in" if "try_linuxdo_sso" not in calls else "https://ultrarouter.org/slot"
+            return "https://ultrarouter.org/sign-in" if "try_github_oauth" not in calls else "https://ultrarouter.org/slot"
         async def fake_account_page(page):
-            return "linuxdo"
+            return ""  # /slot 页不含 @dengyie，应以 session_ready 兜底放行
 
         with mock.patch.object(m, "wait_text_ready", fake_wait), \
              mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
              mock.patch.object(m, "click_first_visible", fake_click), \
+             mock.patch.object(m, "try_github_oauth", fake_github_oauth), \
              mock.patch.object(m, "try_linuxdo_sso", fake_linuxdo_sso), \
              mock.patch.object(m, "check_terms", fake_terms), \
              mock.patch.object(m, "page_text", fake_text), \
@@ -1546,13 +1554,14 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
 
         self.assertEqual(res.status, "OK")
         self.assertEqual(calls.count("clear_session"), 0)
-        self.assertIn("try_linuxdo_sso", calls)
-        self.assertNotIn("try_github_oauth", calls)
-        self.assertNotIn("click_github_cta", calls)
+        self.assertIn("click_github_cta", calls)
+        self.assertIn("try_github_oauth", calls)
+        self.assertIn(("gh_host", "ultrarouter.org"), calls)
+        self.assertNotIn("try_linuxdo_sso", calls)
         self.assertIn("click_signin_btn", calls)
 
-    def test_ultrarouter_checkin_linuxdo_login_fail(self):
-        """LinuxDo 登录失败 → 直接 FAIL,不再尝试 GitHub(理由透传 SSO 状态)."""
+    def test_ultrarouter_checkin_github_login_fail(self):
+        """GitHub OAuth 登录失败 → 直接 FAIL,不再尝试 LinuxDO(理由透传 OAuth 状态)."""
         m = self.m
 
         class FakePage:
@@ -1568,18 +1577,23 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
             return True
         async def fake_dismiss(*a, **k):
             return 0
-        async def fake_linuxdo_sso(page, origin_host="", browser=None):
+        async def fake_click(page, selectors, timeout_each=800):
+            if "GitHub" in " ".join(selectors or []):
+                return 'button:has-text("使用 GitHub 继续")'
+            return None
+        async def fake_github_oauth(page, browser=None, return_host="", **kw):
             return "TIMEOUT"
         async def fake_terms(*a, **k):
             return 0
         async def fake_text(page, n=1500):
-            return "使用 LinuxDO 继续 登录您的账户"
+            return "使用 GitHub 继续 登录您的账户"
         async def fake_purl(page):
             return "https://ultrarouter.org/sign-in"
 
         with mock.patch.object(m, "wait_text_ready", fake_wait), \
              mock.patch.object(m, "wait_out_cloudflare", fake_cf), \
-             mock.patch.object(m, "try_linuxdo_sso", fake_linuxdo_sso), \
+             mock.patch.object(m, "click_first_visible", fake_click), \
+             mock.patch.object(m, "try_github_oauth", fake_github_oauth), \
              mock.patch.object(m, "check_terms", fake_terms), \
              mock.patch.object(m, "page_text", fake_text), \
              mock.patch.object(m, "page_url", fake_purl), \
@@ -1589,7 +1603,7 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
 
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.reason, "TIMEOUT")
-        self.assertIn("linuxdo", res.detail if res else "")
+        self.assertIn("github", res.detail if res else "")
 
     def test_ultrarouter_reuses_existing_session_skips_forced_sso(self):
         """2026-09-21:9222 已登录时,不得清 cookie / 走 SSO.

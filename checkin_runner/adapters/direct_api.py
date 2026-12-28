@@ -1270,7 +1270,7 @@ async def yunzhi_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
                 )
             return fail_result(
                 "auth_required",
-                detail=f"{adapter.name} 未登录: 9222 profile 无 cloud_phone_token 且无本地凭据文件 (请在浏览器登录或配置 credentials)",
+                detail=f"{adapter.name} 未登录(重要站，手机号验证码登录): 9222 profile 无 cloud_phone_token 且无本地凭据文件 (请在浏览器手机号验证码重登或配置 credentials)",
                 adapter=kind, stage="auth",
             )
     else:

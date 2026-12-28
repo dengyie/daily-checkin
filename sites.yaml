@@ -984,8 +984,8 @@ sites:
       - 'button:has-text("0次机会")'
       - 'text=明日再来'
   # ultrarouter.org(Ultra Router · 艺の公益站):New API 克隆。
-  # 2026-09 GitHub OAuth 被站方移除(/sign-in 只剩「使用 LinuxDo 继续」, 所以改为
-  # 单账号 LinuxDo -> yourhandle 签到)。专属 ultrarouter_checkin 流程按 kind 分发。
+  # 2026-12-29 用户确认改用 GitHub OAuth 登录(专属 ultrarouter_checkin 流程
+  # 复用 try_github_oauth,优先复用 9222 已有会话)。
   # 登出只清本域 session cookie(P0 红线,见运维手册「P0:共享 9222 profile 的
   # Cookie 全清禁令」)。
   # 2026-11-22 改版:签到入口 /profile「立即签到」→ /slot 幸运老虎机
@@ -1337,6 +1337,8 @@ sites:
       - 'text=Return tomorrow'
       - 'text=Please Try Tomorrow'
   # yunzhi(yunzhi.play.cn/ai 云智手机「今日登录福利」,赠 2 天云机空间权益)—— 2026-10-01 接入。
+  # 2026-12-29 标注:高优先级核心站点,使用手机号验证码登录(不可自动重登,掉态必须提醒用户
+  # 在 9222 Chrome 手机验证码重登)。
   # 纯 RPC 流程(2026-10-01 抓包逆向):9222 页面内 fetch 调 yunzhi.new-gm.cn API,
   # HMAC-SHA256 头签名(/yunzhi+path,盐 8822FF81...) + MD5 体签名(盐 7f9e2d08...);
   # 流程: home-popups/init → {popupId}/claim → benefit/user/benefit(158) 取 userItems
@@ -2076,8 +2078,11 @@ sites:
   # 登录表单 #phone/#pwd,无验证码(验证码登录 tab 才有算术 captcha)。
   # 2026-12-18 改版: /membership 默认停在「会员套餐」tab,真实每日签到卡(.checkin-card /
   # button.ck-go「今日签到 +10 鱼币」)迁入「签到与加购」tab(hash #checkin 直达该 tab)。
+  # 2026-12-29 补显式 login_url=/login 并修复 sso.check_terms 直点 #agree、
+  # login_prep_selectors 轮询等懒加载 chunk(异地/新设备触发 40310 才需短信验证)。
   - name: 'minekuai'
     url: https://minekuai.cn/membership#checkin
+    login_url: https://minekuai.cn/login
     kind: browser
     prefer_catalog_url: true
     ready_rounds: 20
