@@ -862,8 +862,9 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         _record_station_failure(exc_kind, detail)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
-    _RUN.consecutive_station_failures = 0
     token = str(data.get("token") or "")
+    if token:
+        _RUN.consecutive_station_failures = 0
     # 只喂求解时选定的那个 widget（sitekey 是它的）；非挂钩来源没有 seq，走页面级回填。
     wanted = widget.get("seq") if isinstance(widget.get("seq"), int) else 0
     delivery = await _eval(page, TURNSTILE_DELIVER_JS, [token, wanted]) if token else None
@@ -992,7 +993,6 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
         _record_station_failure(exc_kind, detail)
         return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
 
-    _RUN.consecutive_station_failures = 0
     cookies = data.get("cookies") if isinstance(data.get("cookies"), dict) else {}
     value = str(data.get("cf_clearance") or cookies.get("cf_clearance") or "")
     user_agent = str(data.get("userAgent") or "")
@@ -1000,6 +1000,7 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
         detail = f"cf_clearance[{stage}] station returned no cookie"
         _note(page, detail)
         return SolverOutcome("failed", kind, detail, retryable=True)
+    _RUN.consecutive_station_failures = 0
     await _apply_clearance(page, target, value, user_agent)
     elapsed = time.monotonic() - started
     detail = f"cf_clearance[{stage}] solved in {elapsed:.1f}s ({data.get('_base', 'station')}, ua {'aligned' if user_agent else 'kept'})"

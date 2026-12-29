@@ -664,16 +664,19 @@ def classify_page_block(
     ):
         return "business_ineligible", (text or "business eligibility unmet")[:160]
     m_open = re.search(r"(\d{1,2}):(\d{2})\s*(?:开放|开始)签到", eligibility_blob)
-    if m_open:
-        hh, mm = int(m_open.group(1)), int(m_open.group(2))
-        if 0 <= hh <= 23 and 0 <= mm <= 59:
-            now_bj = (now if now is not None else datetime.now(timezone.utc)).astimezone(
-                timezone(timedelta(hours=8))
-            )
-            if (now_bj.hour, now_bj.minute) < (hh, mm):
-                return "window_not_open", (
-                    f"今日签到窗口未开（北京时间 {hh:02d}:{mm:02d} 开放）"
-                )
+    if m_open and not re.search(r"今日已签到|今天已签", eligibility_blob):
+        prefix = eligibility_blob[max(0, m_open.start() - 8):m_open.start()]
+        if not re.search(r"\butc\s*$", prefix):
+            hh, mm = int(m_open.group(1)), int(m_open.group(2))
+            if 0 <= hh <= 23 and 0 <= mm <= 59:
+                now_dt = now if now is not None else datetime.now(timezone.utc)
+                if now_dt.tzinfo is None:
+                    now_dt = now_dt.replace(tzinfo=timezone.utc)
+                now_bj = now_dt.astimezone(timezone(timedelta(hours=8)))
+                if (now_bj.hour, now_bj.minute) < (hh, mm):
+                    return "window_not_open", (
+                        f"今日签到窗口未开（北京时间 {hh:02d}:{mm:02d} 开放）"
+                    )
     if re.search(
         r"今日(?:的)?(?:签到)?奖励已领取?完|今日已发放（?已领完）?|"
         r"today'?s\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed",
@@ -1012,13 +1015,16 @@ class CheckinResponseWatcher:
         re.I,
     )
     _BUSINESS_INELIGIBLE_RE = re.compile(
-        r"已用完.*免费签到|免费签到机会.*(?:充值|兑换)|充值或兑换.*可继续签到",
+        r"已用完.{0,12}累计.{0,12}免费签到|免费签到机会.*(?:充值|兑换)|充值或兑换.*可继续签到",
         re.I,
     )
 
     def _match_non_error_refusal(self, pattern: re.Pattern[str]) -> dict | None:
         for rec in self.records:
             if not rec["done"] or (rec.get("method") or "").upper() == "GET":
+                continue
+            status = rec.get("status")
+            if not isinstance(status, int) or not (200 <= status < 300 or status in (400, 403)):
                 continue
             body = rec.get("body")
             if not isinstance(body, dict) or body.get("success") is True:
@@ -1027,7 +1033,7 @@ class CheckinResponseWatcher:
             if msg and pattern.search(msg):
                 return {
                     "method": rec["method"],
-                    "status": rec["status"],
+                    "status": status,
                     "message": msg[:120],
                 }
         return None

@@ -370,6 +370,14 @@ class TestCliAndSummary(unittest.TestCase):
         ]
         self.m.print_run_summary(rs)
 
+    def test_engine_passes_pending_reason_and_guards_empty_prior_status(self):
+        src = runner_source()
+        self.assertIn(
+            'store.set_task_result(today_str, name, "pending", result.reason or "", only_if_not_done=True)',
+            src,
+        )
+        self.assertIn('or "pending") != "pending"', src)
+
 
 if __name__ == "__main__":
     unittest.main()

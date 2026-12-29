@@ -569,6 +569,94 @@ class TestLoginPrepAndTermsCheckbox(unittest.TestCase):
         self.assertGreaterEqual(hits, 1)
         self.assertEqual(events, ["inner_click"])
 
+    def test_check_terms_falls_back_to_label_left_edge_when_checkbox_click_raises(self):
+        events = []
+
+        class InnerBox:
+            async def count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            async def is_checked(self):
+                return False
+
+            async def evaluate(self, _js):
+                return '<input type="checkbox" id="agree">'
+
+            async def click(self, timeout=None, force=False):
+                events.append("inner_raise")
+                raise RuntimeError("obscured")
+
+        class LabelItem:
+            def __init__(self):
+                self._inner = InnerBox()
+
+            async def is_visible(self, timeout=None):
+                return True
+
+            async def get_attribute(self, _name):
+                return None
+
+            async def evaluate(self, _js):
+                return "wrap"
+
+            def locator(self, sel):
+                return self._inner
+
+            async def click(self, timeout=None, force=False, position=None):
+                events.append(("label_click", position))
+
+        class TermLoc:
+            def __init__(self):
+                self._item = LabelItem()
+
+            async def count(self):
+                return 1
+
+            def nth(self, _i):
+                return self._item
+
+        class Page:
+            def locator(self, sel):
+                return TermLoc()
+
+        hits = self.m.asyncio.run(self.m.check_terms(Page()))
+        self.assertGreaterEqual(hits, 1)
+        self.assertEqual(events, ["inner_raise", ("label_click", {"x": 8, "y": 8})])
+
+    def test_prep_selector_exits_early_when_already_on_authed_page(self):
+        from unittest import mock
+
+        class HiddenLoc:
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=None):
+                return False
+
+        class Page:
+            def locator(self, _sel):
+                return HiddenLoc()
+
+        adapter = type("_A", (), {"name": "minekuai", "login_prep_selectors": ['button:has-text("密码登录")']})()
+        sleep_mock = mock.AsyncMock()
+        with mock.patch.object(self.m, "page_url", mock.AsyncMock(return_value="https://minekuai.cn/dashboard")), \
+             mock.patch.object(self.m, "page_text", mock.AsyncMock(return_value="控制台 余额 退出登录")), \
+             mock.patch.object(self.m.asyncio, "sleep", sleep_mock):
+            res = self.m.asyncio.run(
+                self.m.try_account_login_if_needed(
+                    Page(),
+                    adapter,
+                    _get_credential=lambda _n: ("user", "pw"),
+                )
+            )
+        self.assertEqual(res, "NO_BUTTON")
+        self.assertEqual(sleep_mock.await_count, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

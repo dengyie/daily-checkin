@@ -80,6 +80,28 @@ class TestSuccessGate(unittest.TestCase):
         self.assertEqual(res_before[0], "window_not_open")
         self.assertIsNone(self.m.classify_page_block(text, "https://emrank.tech/account", now=after))
 
+        # naive datetime 按 UTC 处理（16:30 UTC == 00:30 +08）
+        res_naive = self.m.classify_page_block(text, "https://emrank.tech/account", now=datetime(2026, 12, 29, 16, 30))
+        self.assertIsNotNone(res_naive)
+        self.assertEqual(res_naive[0], "window_not_open")
+        # 显式 UTC 前缀不误按北京时间算
+        self.assertIsNone(
+            self.m.classify_page_block("每日 UTC 08:00 开放签到", "https://emrank.tech/account", now=before)
+        )
+        # 已签到文本优先于开放时间提示
+        self.assertIsNone(
+            self.m.classify_page_block("今日已签到，08:00 开放签到", "https://emrank.tech/account", now=before)
+        )
+
+    def test_result_from_page_block_keeps_pending_only_for_window_not_open(self):
+        from checkin_runner.models import result_from_page_block
+        r_wait = result_from_page_block("window_not_open", "未开", adapter="mengmaai")
+        self.assertTrue(r_wait.keep_pending)
+        self.assertEqual(r_wait.reason, "window_not_open")
+        r_fail = result_from_page_block("upstream_unavailable", "502", adapter="mengmaai")
+        self.assertFalse(r_fail.keep_pending)
+        self.assertEqual(r_fail.reason, "upstream_unavailable")
+
     def test_permanent_balance_reward_copy_is_not_an_eligibility_failure(self):
         self.assertIsNone(
             self.m.classify_page_block(

@@ -2971,6 +2971,84 @@ class TestNovalyteCheckinFlow(unittest.TestCase):
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.reason, "no_confirm")
 
+    def test_novalyte_401_reload_classifies_cloudflare_and_window_not_open(self):
+        m = self.m
+        adapter = m.resolve_site("novalyte", "https://api.novalyte.cn/dashboard")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        # 重载后遇到 Cloudflare -> 返回 cloudflare，而非裸 401/502
+        with mock.patch.object(m, "_novalyte_api", mock.AsyncMock(return_value={"hasToken": True, "status": 401, "data": None})), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(side_effect=[None, "cf_timeout"])), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res_cf = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+        self.assertEqual(res_cf.reason, "cloudflare")
+
+        # 重载后页面返回 window_not_open -> 保留 keep_pending=True
+        with mock.patch.object(m, "_novalyte_api", mock.AsyncMock(return_value={"hasToken": True, "status": 401, "data": None})), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "classify_page_block", side_effect=[None, ("window_not_open", "08:00 开放")]), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/dashboard")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res_win = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+        self.assertEqual(res_win.reason, "window_not_open")
+        self.assertTrue(res_win.keep_pending)
+
+    def test_mengmaai_window_not_open_keeps_pending_and_late_sso_detects_manual_verify(self):
+        m = self.m
+        adapter = m.resolve_site("mengmaai", "https://mengmaai.pro/checkin")
+
+        class FakePage:
+            async def goto(self, *a, **k):
+                return None
+
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://mengmaai.pro/checkin")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="每日北京时间 08:00 开放签到")), \
+             mock.patch.object(m, "classify_page_block", return_value=("window_not_open", "08:00 开放")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.mengmaai_checkin(FakePage(), adapter))
+        self.assertEqual(res.reason, "window_not_open")
+        self.assertTrue(res.keep_pending)
+
+        # 晚到 SSO 完成后出现随机验证 -> 仍能报 interactive
+        verify_txt = "使用前随机验证 请在群聊发一句口令 继续验证"
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(m, "maybe_sso_if_needed", mock.AsyncMock(return_value="OK")), \
+             mock.patch.object(m, "wait_for_any_visible", mock.AsyncMock(return_value=(None, None))), \
+             mock.patch.object(m, "classify_page_block", return_value=None), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(side_effect=[
+                 "https://mengmaai.pro/checkin",
+                 "https://mengmaai.pro/checkin",
+                 "https://mengmaai.pro/checkin",
+                 "https://mengmaai.pro/login?redirect=/checkin",
+                 "https://mengmaai.pro/checkin",
+             ])), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(side_effect=[
+                 "欢迎回来",
+                 "欢迎回来",
+                 "欢迎回来",
+                 "加载中",
+                 "登录",
+                 "欢迎回来",
+                 verify_txt,
+             ])), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res_v = self.asyncio.run(m.mengmaai_checkin(FakePage(), adapter))
+        self.assertEqual(res_v.reason, "interactive")
+
 
 class TestTianjiPacingAndPipiOpener(unittest.TestCase):
     """2026-12-20 回归: tianji 翻牌节流防「完成过快」+ pipiwangcom 优先点顶栏 ion-login."""

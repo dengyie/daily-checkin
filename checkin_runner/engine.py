@@ -63,6 +63,7 @@ from checkin_runner.models import (
     fail_result,
     ok_result,
     pending_result,
+    result_from_page_block as _result_from_page_block,
 )
 from checkin_runner.predicates import (
     is_91token_name,
@@ -1728,17 +1729,7 @@ def print_run_summary(results: list[CheckinResult]) -> None:
         )
 
 
-def _result_from_page_block(
-    reason: str,
-    detail: str,
-    *,
-    adapter: str,
-    action: ActionEvidence | None = None,
-) -> CheckinResult:
-    """window_not_open keeps daily_tasks pending for the post-open cron; other blocks fail."""
-    if reason == "window_not_open":
-        return pending_result(reason, detail=detail, adapter=adapter, action=action)
-    return fail_result(reason, detail=detail, adapter=adapter, action=action)
+# _result_from_page_block is imported from checkin_runner.models (shared with adapters).
 
 
 def warn_if_task_file_resurrected(
@@ -1924,7 +1915,7 @@ async def _run_batch_with_store(
             prior_task_count = len(prior_tasks)
             prior_executed_count = sum(
                 1 for t in prior_tasks
-                if (t.get("status") if isinstance(t, dict) else getattr(t, "status", "pending")) != "pending"
+                if ((t.get("status") if isinstance(t, dict) else getattr(t, "status", "pending")) or "pending") != "pending"
             )
         except Exception:
             prior_task_count = 0
@@ -2456,7 +2447,7 @@ async def _run_batch_with_store(
                                 flush=True,
                             )
                             try:
-                                store.set_task_result(today_str, name, "pending", only_if_not_done=True)
+                                store.set_task_result(today_str, name, "pending", result.reason or "", only_if_not_done=True)
                                 _emit_site_outbox(name, "pending", result.reason or "", result, only_if_not_done=True, emit_health=False)
                             except Exception as db_err:
                                 print(f"  ! set_task_result pending failed [{name}]: {db_err}", flush=True)

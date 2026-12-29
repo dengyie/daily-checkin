@@ -1560,6 +1560,50 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertNotIn("try_linuxdo_sso", calls)
         self.assertIn("click_signin_btn", calls)
 
+    def test_ultrarouter_oauth_checks_profile_and_rejects_wrong_account(self):
+        """回跳校验必须查 /profile 账号标识，检测到错号立即返回 WRONG_ACCOUNT 且不继续签到。"""
+        m = self.m
+        visited = []
+        signed_in = []
+
+        class FakePage:
+            url = "https://ultrarouter.org/slot"
+            async def goto(self, url, **kwargs):
+                visited.append(url)
+                self.url = url
+
+        class FakeCtx:
+            def __init__(self, p):
+                self.pages = [p]
+
+        class FakeBrowser:
+            def __init__(self, p):
+                self.contexts = [FakeCtx(p)]
+
+        page = FakePage()
+        browser = FakeBrowser(page)
+
+        async def fake_signin(*a, **k):
+            signed_in.append(True)
+            return m.ok_result("OK", adapter="ultrarouter")
+
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(m, "_ultrarouter_session_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "click_first_visible", mock.AsyncMock(return_value="button:GitHub")), \
+             mock.patch.object(m, "check_terms", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(m, "try_github_oauth", mock.AsyncMock(return_value="OK")), \
+             mock.patch.object(m, "_ultrarouter_profile_account", mock.AsyncMock(return_value="linuxdo")), \
+             mock.patch.object(m, "_ultrarouter_signin_current", fake_signin), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = self.asyncio.run(m.ultrarouter_checkin(page, self._ultrarouter_adapter(), browser=browser))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "WRONG_ACCOUNT(linuxdo)")
+        self.assertIn(m.ULTRAROUTER_PROFILE_URL, visited)
+        self.assertEqual(signed_in, [])
+
     def test_ultrarouter_checkin_github_login_fail(self):
         """GitHub OAuth 登录失败 → 直接 FAIL,不再尝试 LinuxDO(理由透传 OAuth 状态)."""
         m = self.m

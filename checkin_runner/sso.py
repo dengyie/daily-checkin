@@ -230,10 +230,15 @@ async def check_terms(page) -> int:
                     if await boxloc.count():
                         # 2026-12-29: <label> 内常嵌 <a>用户协议</a>，点 label 中心会误跳协议页
                         # 而漏勾 checkbox（minekuai #agree 实证）。优先直点 input[type=checkbox]，
-                        # 仅在自定义组件未变 checked 时回退点 label 左缘。
-                        await boxloc.first.click(timeout=1200, force=True)
-                        await asyncio.sleep(0.1)
-                        if not await boxloc.first.is_checked():
+                        # 仅在点击失败或自定义组件未变 checked 时回退点 label 左缘。
+                        checked = False
+                        try:
+                            await boxloc.first.click(timeout=1200, force=True)
+                            await asyncio.sleep(0.1)
+                            checked = await boxloc.first.is_checked()
+                        except Exception:
+                            checked = False
+                        if not checked:
                             await item.click(timeout=1200, force=True, position={"x": 8, "y": 8})
                     else:
                         await item.click(timeout=1200, force=True)
@@ -1294,6 +1299,13 @@ async def try_account_login_if_needed(
                     continue
             if prep_clicked or time.monotonic() >= prep_deadline:
                 break
+            try:
+                cur_u = await page_url(page)
+                cur_t = await page_text(page, 400) if cur_u and not is_auth_page_url(cur_u) else ""
+                if cur_u and not is_auth_page_url(cur_u) and cur_t.strip() and not looks_logged_out(cur_t):
+                    break
+            except Exception:
+                pass
             await asyncio.sleep(0.4)
     try:
         pw_loc = page.locator("input[type='password']").first

@@ -2312,6 +2312,20 @@ class TestCheckinResponseWatcher(unittest.TestCase):
         w_get.records = [{**w.records[0], "method": "GET"}]
         self.assertIsNone(w_get.business_ineligible_verdict())
 
+        # 日常已签完提示不能误判为 business_ineligible
+        w_daily = confirm.CheckinResponseWatcher()
+        w_daily.records = [{
+            **w.records[0],
+            "body": {"success": False, "message": "已用完今日免费签到次数，明天再来"},
+        }]
+        self.assertIsNone(w_daily.business_ineligible_verdict())
+
+        # 5xx / 401 等非业务状态码不能被吞为 pending 业务拒绝
+        for bad_status in (500, 502, 503, 401):
+            w_err = confirm.CheckinResponseWatcher()
+            w_err.records = [{**w.records[0], "status": bad_status}]
+            self.assertIsNone(w_err.business_ineligible_verdict(), bad_status)
+
 
 class TestStationTimeoutBreaker(unittest.TestCase):
     """连续 2 次 pigeonw_timeout/network 超时应熔断本轮求解器，避免拖死 17 个 Turnstile 站。"""
@@ -2329,6 +2343,22 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         cf_solver._RUN.consecutive_station_failures = 0
         cf_solver._record_station_failure("timeout")
         self.assertEqual(cf_solver._admit("turnstile"), "")
+
+    def test_empty_solver_payload_does_not_reset_breaker_counter(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        cf_solver.reset_run_state()
+        cf_solver._record_station_failure("pigeonw_http_error", "HTTP_503: down")
+        page = type("_P", (), {"url": "https://example.test/wallet"})()
+        with (
+            patch.object(cf_solver, "enabled", return_value=True),
+            patch.object(cf_solver._cfg, "CF_SOLVER_PROXY", "http://u:p@1.2.3.4:8080"),
+            patch.object(cf_solver, "solve", new=AsyncMock(return_value={})),
+        ):
+            out = asyncio.run(cf_solver.solve_page_cf_clearance(page, "https://example.test/wallet"))
+        self.assertEqual(out.status, "failed")
+        self.assertEqual(cf_solver._RUN.consecutive_station_failures, 1)
 
     def test_breaker_opens_on_http_503_and_backup_timeout_and_skips_socks_clearance(self):
         import asyncio

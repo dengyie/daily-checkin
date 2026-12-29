@@ -30,6 +30,7 @@ from checkin_runner.models import (
     SiteAdapter,
     fail_result,
     ok_result,
+    result_from_page_block,
 )
 from checkin_runner.confirm import (
     _neutralize_weak_checkin_noise,
@@ -1482,10 +1483,11 @@ async def ultrarouter_checkin(page, adapter: SiteAdapter, browser=None) -> Check
     )
     authed = ld_page or page
     if g2 != "OK":
-        await _ultrarouter_goto_profile(authed, adapter)
-        if await _ultrarouter_session_ready(authed):
-            print(f"  ultrarouter: login {g2} but session ready, sign in", flush=True)
-            return await _ultrarouter_signin_current(authed, adapter)
+        if not g2.startswith("WRONG_ACCOUNT("):
+            await _ultrarouter_goto_profile(authed, adapter)
+            if await _ultrarouter_session_ready(authed):
+                print(f"  ultrarouter: login {g2} but session ready, sign in", flush=True)
+                return await _ultrarouter_signin_current(authed, adapter)
         return fail_result(
             g2,
             detail=f"ultrarouter github login {g2}",
@@ -1500,6 +1502,9 @@ ULTRAROUTER_SITE_URL = "https://ultrarouter.org/"
 
 
 ULTRAROUTER_SIGNIN_URL = "https://ultrarouter.org/sign-in"
+
+
+ULTRAROUTER_PROFILE_URL = "https://ultrarouter.org/profile"
 
 
 # 2026-11-22 改版:签到从 /profile「立即签到」迁移到 /slot 幸运老虎机
@@ -1676,42 +1681,64 @@ async def _ultrarouter_oauth_login(
         return None, status
 
     # 等 OAuth 回跳落稳:OAuth 常开新 tab 回跳,gate page(在 /sign-in)不知情。
+    # 账号标识(@dengyie / GitHub 已绑定)在 /profile 渲染,不在 /slot;
+    # 仅在 browser 可用时扫描新 tab，避免无 browser 或 /slot 无账号文案时空转 18s。
     await asyncio.sleep(ULTRAROUTER_OAUTH_RETURN_S)
     tgt = None
-    deadline = time.monotonic() + 18.0
-    while time.monotonic() < deadline:
-        tgt = await _ultrarouter_find_authed_tab(page, browser, expect=expect)
-        if tgt is not None:
-            break
-        await asyncio.sleep(1.0)
+    verified_cur = ""
+    if browser is not None:
+        deadline = time.monotonic() + 18.0
+        empty_ready_passes = 0
+        while time.monotonic() < deadline:
+            tgt, cur_found, has_empty_ready = await _ultrarouter_find_authed_tab(
+                page, browser, expect=expect, adapter=adapter
+            )
+            if tgt is not None:
+                verified_cur = expect
+                break
+            if cur_found and cur_found != expect:
+                return None, f"WRONG_ACCOUNT({cur_found})"
+            if has_empty_ready:
+                empty_ready_passes += 1
+                if empty_ready_passes >= 2:
+                    break
+            await asyncio.sleep(1.0)
 
     if tgt is None:
         cb = await _ultrarouter_find_callback_tab(page, browser)
         tgt = cb or page
-        await _ultrarouter_goto_profile(tgt, adapter)
-        cur = await _ultrarouter_profile_account(tgt)
+        cur = await _ultrarouter_check_profile_account(tgt, adapter)
         if not cur:
             await asyncio.sleep(1.5)
-            await _ultrarouter_goto_profile(tgt, adapter)
-            cur = await _ultrarouter_profile_account(tgt)
-        if cur == expect or (not cur and await _ultrarouter_session_ready(tgt)):
-            return tgt, "OK"
-        return None, f"WRONG_ACCOUNT({cur or 'none'})"
-
+            cur = await _ultrarouter_check_profile_account(tgt, adapter)
+        verified_cur = cur
+    # _ultrarouter_signin_current expects the active tab to be on /slot.
     await _ultrarouter_goto_profile(tgt, adapter)
-    cur = await _ultrarouter_profile_account(tgt)
-    if not cur:
-        await asyncio.sleep(1.5)
-        await _ultrarouter_goto_profile(tgt, adapter)
-        cur = await _ultrarouter_profile_account(tgt)
-    if cur == expect or (not cur and await _ultrarouter_session_ready(tgt)):
+    if verified_cur == expect or (not verified_cur and await _ultrarouter_session_ready(tgt)):
         return tgt, "OK"
-    return None, f"WRONG_ACCOUNT({cur or 'none'})"
+    return None, f"WRONG_ACCOUNT({verified_cur or 'none'})"
 
 
-async def _ultrarouter_find_authed_tab(page, browser, *, expect: str):
+async def _ultrarouter_check_profile_account(tp, adapter=None) -> str:
+    """导航到 /profile 检测账号绑定标识（/slot 不展示 @handle）。"""
+    try:
+        await tp.goto(ULTRAROUTER_PROFILE_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
+    except Exception:
+        pass
+    try:
+        rnd = max(adapter.ready_rounds, 10) if adapter else 10
+    except Exception:
+        rnd = 10
+    await wait_text_ready(tp, 30, rnd)
+    return await _ultrarouter_profile_account(tp)
+
+
+async def _ultrarouter_find_authed_tab(page, browser, *, expect: str, adapter=None):
+    """Return (matched_tab, mismatched_account, saw_empty_ready_tab)."""
     if browser is None:
-        return None
+        return None, "", False
+    mismatched = ""
+    saw_empty_ready = False
     for ctx in browser.contexts:
         for tp in list(ctx.pages):
             try:
@@ -1723,14 +1750,22 @@ async def _ultrarouter_find_authed_tab(page, browser, *, expect: str):
             if ("/sign-in" in tu or "/signin" in tu or "/login" in tu or "/oauth/" in tu):
                 continue
             try:
-                await _ultrarouter_goto_profile(tp, None)
-                cur = await _ultrarouter_profile_account(tp)
+                cur = await _ultrarouter_check_profile_account(tp, adapter)
             except Exception:
                 cur = ""
             if cur == expect:
-                return tp
+                return tp, cur, saw_empty_ready
+            if cur:
+                mismatched = cur
+            else:
+                try:
+                    await _ultrarouter_goto_profile(tp, adapter)
+                    if await _ultrarouter_session_ready(tp):
+                        saw_empty_ready = True
+                except Exception:
+                    pass
         await asyncio.sleep(0.05)
-    return None
+    return None, mismatched, saw_empty_ready
 
 
 async def _ultrarouter_find_callback_tab(page, browser=None):
@@ -1965,7 +2000,7 @@ async def _abnt_sign_current(page, adapter) -> CheckinResult:
     block0 = classify_page_block(text0, page.url or "")
     if block0:
         reason, detail = block0
-        return fail_result(reason, detail=detail, adapter=kind)
+        return result_from_page_block(reason, detail, adapter=kind)
     has_done = _abnt_done_text_matched(text0)
     if has_done:
         return confirmed_done_result("abnt already checked in on /profile", adapter="abnt")
@@ -2205,7 +2240,7 @@ async def abnt_checkin(page, adapter, browser=None) -> CheckinResult:
     block0 = classify_page_block(txt0, page.url or "")
     if block0:
         reason, detail = block0
-        return fail_result(reason, detail=detail, adapter=kind)
+        return result_from_page_block(reason, detail, adapter=kind)
     u0 = (page.url or "").lower()
     is_authed = not looks_logged_out(txt0) and not any(s in u0 for s in ("/sign-in", "/signin", "/login"))
 

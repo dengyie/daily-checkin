@@ -28,6 +28,19 @@ def pending_result(reason: str, detail: str = "", **kw) -> CheckinResult:
     return CheckinResult(status="FAIL", reason=reason, detail=detail, keep_pending=True, **kw)
 
 
+def result_from_page_block(
+    reason: str,
+    detail: str,
+    *,
+    adapter: str,
+    action=None,
+) -> CheckinResult:
+    """window_not_open keeps daily_tasks pending for the post-open cron; other blocks fail."""
+    if reason == "window_not_open":
+        return pending_result(reason, detail=detail, adapter=adapter, action=action)
+    return fail_result(reason, detail=detail, adapter=adapter, action=action)
+
+
 def result_from_legacy(s: str, **kw) -> CheckinResult:
     """Bridge old string returns → CheckinResult (SSO path still uses strings)."""
     if s in ("OK", "ALREADY"):

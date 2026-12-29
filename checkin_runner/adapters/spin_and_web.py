@@ -18,6 +18,7 @@ from checkin_runner.models import (
     fail_result,
     ok_result,
     pending_result,
+    result_from_page_block,
 )
 from checkin_runner.predicates import (
     is_lucky_flip_site,
@@ -158,6 +159,19 @@ _MENGMA_DRAW_SELECTORS = [
 _MENGMA_ALREADY_MARKERS = ("今日盲盒已开启", "已签到")
 
 
+def _mengmaai_manual_verify_result(text: str, kind: str) -> CheckinResult | None:
+    if "使用前随机验证" in text and any(
+        k in text for k in ("继续验证", "群聊发一句口令", "发一句口令")
+    ):
+        return fail_result(
+            "interactive",
+            detail="mengmaai 需要人工群聊口令验证（使用前随机验证），请在 Chrome 9222 手动完成后签到",
+            adapter=kind,
+            stage="auth",
+        )
+    return None
+
+
 async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResult:
     """MengMa AI 二步签到（2026-12-06 用户指正：签到只发开盒机会，必须再点
     「开启幸运盲盒」消耗机会才算拿完当日奖励）。
@@ -195,7 +209,7 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     cur_url = await page_url(page)
     block = classify_page_block(cur_text, cur_url)
     if block:
-        return fail_result(block[0], detail=block[1], adapter=kind)
+        return result_from_page_block(block[0], block[1], adapter=kind)
     # 站点重启/会话失效会跳 /login?redirect=/checkin；SPA 可能在 sleep(2.0) 甚至
     # wait_for_any_visible 期间才完成跳转。
     sso_attempted = False
@@ -221,7 +235,7 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                 return True, fail_result("cloudflare", adapter=kind)
             post_block = classify_page_block(await page_text(page, 900), await page_url(page))
             if post_block:
-                return True, fail_result(post_block[0], detail=post_block[1], adapter=kind)
+                return True, result_from_page_block(post_block[0], post_block[1], adapter=kind)
             return True, None
         if is_terminal_sso_failure(sso_status):
             return True, result_from_sso_failure(sso_status, kind)
@@ -251,17 +265,11 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     _, sso_res = await _try_sso_if_login()
     if sso_res is not None:
         return sso_res
-    text = await page_text(page, 900)
     verify_probe = await page_text(page, 2500)
-    if "使用前随机验证" in verify_probe and any(
-        k in verify_probe for k in ("继续验证", "群聊发一句口令", "发一句口令")
-    ):
-        return fail_result(
-            "interactive",
-            detail="mengmaai 需要人工群聊口令验证（使用前随机验证），请在 Chrome 9222 手动完成后签到",
-            adapter=kind,
-            stage="auth",
-        )
+    text = verify_probe[:900]
+    vres = _mengmaai_manual_verify_result(verify_probe, kind)
+    if vres is not None:
+        return vres
     action: ActionEvidence | None = None
     if not _sign_done(text):
         btn, used = await wait_for_any_visible(
@@ -278,7 +286,11 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
             if did_sso:
                 await asyncio.sleep(2.0)
                 await dismiss_obstructing_dialogs(page, stage="mengmaai_post_late_sso")
-                text = await page_text(page, 900)
+                verify_probe = await page_text(page, 2500)
+                text = verify_probe[:900]
+                vres = _mengmaai_manual_verify_result(verify_probe, kind)
+                if vres is not None:
+                    return vres
                 if not _sign_done(text):
                     btn, used = await wait_for_any_visible(
                         page, adapter.sign_selectors, 12.0,
@@ -602,7 +614,7 @@ async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> Checki
     block = classify_page_block(initial_text, page.url or "")
     if block:
         reason, detail = block
-        return fail_result(reason, detail=detail, adapter=kind)
+        return result_from_page_block(reason, detail, adapter=kind)
 
     # 1. 检查是否未登录
     login_btn = page.locator('button:has-text("使用 Linux.do 登录"), a:has-text("使用 Linux.do 登录"), button:has-text("使用 Linux.do 开始")').first
@@ -2202,7 +2214,7 @@ async def tianji_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
     body = await page_text(page, 1200)
     block = classify_page_block(body, cur_url)
     if block:
-        return fail_result(block[0], detail=block[1], adapter=kind)
+        return result_from_page_block(block[0], block[1], adapter=kind)
 
     st = await _tianji_probe_state(page)
     if st.get("loggedOut") or looks_logged_out(body):
@@ -2352,7 +2364,7 @@ async def novalyte_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     cur_url = await page_url(page)
     block = classify_page_block(body, cur_url)
     if block:
-        return fail_result(block[0], detail=block[1], adapter=kind)
+        return result_from_page_block(block[0], block[1], adapter=kind)
 
     ui_action: ActionEvidence | None = None
     if body.strip():
@@ -2412,8 +2424,13 @@ async def novalyte_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
             pass
         await wait_text_ready(page, 40, min(adapter.ready_rounds, 4))
         await asyncio.sleep(2.5)
+        if await wait_out_cloudflare(page, CF_WAIT_S):
+            return fail_result("cloudflare", adapter=kind)
         body = await page_text(page, 900)
         cur_url = await page_url(page)
+        block = classify_page_block(body, cur_url)
+        if block:
+            return result_from_page_block(block[0], block[1], adapter=kind)
         st = await _novalyte_api(page, "GET", "/api/checkin/status")
     if not st.get("hasToken") or st.get("status") in (401, 403):
         if body.strip() and (looks_logged_out(body) or "login" in cur_url.lower()):
