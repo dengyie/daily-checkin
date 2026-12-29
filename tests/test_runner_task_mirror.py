@@ -169,6 +169,22 @@ class TestEnsureDailyTask(unittest.TestCase):
         self.assertEqual(capture("/x/2026-11-14 每日任务.md", "2026-11-14", 0, True), "")
         # file existed (read-only path) -> silent regardless of DB rows
         self.assertEqual(capture("/x/2026-11-13 每日任务.md", "2026-11-13", 121, False), "")
+        # midnight pre-seed: only untouched pending rows exist -> calm note, no loud alarm
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            self.m.warn_if_task_file_resurrected(
+                "/x/2026-12-30 每日任务.md", "2026-12-30", 116, True, prior_executed_count=0
+            )
+        calm = buf.getvalue()
+        self.assertNotIn("vanished and was re-seeded", calm)
+        self.assertIn("pending DB rows", calm)
+        # executed rows exist -> loud alarm stays active
+        buf2 = io.StringIO()
+        with contextlib.redirect_stdout(buf2):
+            self.m.warn_if_task_file_resurrected(
+                "/x/2026-12-30 每日任务.md", "2026-12-30", 116, True, prior_executed_count=5
+            )
+        self.assertIn("vanished and was re-seeded", buf2.getvalue())
 
 
 class TestResultBridge(unittest.TestCase):

@@ -219,7 +219,7 @@ sites:
     url: https://ai.9q.hk/profile
     kind: newapi_profile
   - name: 'huan'
-    url: https://ai.huan666.de/console/personal
+    url: https://ai.huan666.de/profile
     kind: newapi_profile
   # ciallo —— 2026-08-25 接入;2026-12-14 定案站方下线签到:/api/status 实证
   # checkin_enabled=False(服务端关闭,非前端入口丢失),12-01 起持续
@@ -400,7 +400,7 @@ sites:
     prefer_catalog_url: true
     login_url: https://api.hcnsec.cn/sign-in
   - name: 'DGB公益站'
-    url: https://freeapi.dgbmc.top/console/personal
+    url: https://freeapi.dgbmc.top/profile
     kind: newapi_profile
   - name: 'chengmo'
     url: https://api.chengmo.cc.cd/profile

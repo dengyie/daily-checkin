@@ -55,7 +55,6 @@ class TestSuccessGate(unittest.TestCase):
             ("Bad gateway Error code 502\nVisit cloudflare.com", "upstream_unavailable"),
             ("Connection timed out Error code 522\nVisit cloudflare.com", "upstream_unavailable"),
             ("Error 1033 Ray ID: a41a095e7e5e1d41\nCloudflare Tunnel error", "upstream_unavailable"),
-            ("每日签到可获得固定额度奖励\n08:00 开放签到", "business_ineligible"),
             ("余额大于等于 $20，暂无法签到\n当前额度充足，无需签到", "business_ineligible"),
             (
                 "30 天签到进度 今日永久余额有效消耗: ¥0.00 今日还差 ¥5.00 "
@@ -68,6 +67,18 @@ class TestSuccessGate(unittest.TestCase):
                 result = self.m.classify_page_block(text, "https://example.test/profile")
                 self.assertIsNotNone(result)
                 self.assertEqual(result[0], expected)
+
+    def test_open_time_window_depends_on_beijing_clock(self):
+        """emrank 实证: 每日北京时间 08:00 开放签到在 08:00 前归 window_not_open，
+        08:00 后不再误拦为 business_ineligible。"""
+        from datetime import datetime, timezone
+        text = "每日签到可获得固定额度奖励\n每日北京时间 08:00 开放签到"
+        before = datetime(2026, 12, 29, 16, 30, tzinfo=timezone.utc)  # 00:30 +08
+        after = datetime(2026, 12, 30, 0, 10, tzinfo=timezone.utc)    # 08:10 +08
+        res_before = self.m.classify_page_block(text, "https://emrank.tech/account", now=before)
+        self.assertIsNotNone(res_before)
+        self.assertEqual(res_before[0], "window_not_open")
+        self.assertIsNone(self.m.classify_page_block(text, "https://emrank.tech/account", now=after))
 
     def test_permanent_balance_reward_copy_is_not_an_eligibility_failure(self):
         self.assertIsNone(

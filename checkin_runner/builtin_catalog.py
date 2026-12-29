@@ -180,7 +180,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
     ),
     _N("mistral公益站", "https://translate.gzcrtw.com/console/personal"),
     _N("neb公益站", "https://ai.9q.hk/profile"),
-    _N("huan", "https://ai.huan666.de/console/personal"),
+    _N("huan", "https://ai.huan666.de/profile"),
     _N("ciallo", "https://ioll.pp.ua/profile"),
     _B(
         "咕嘎咕嘎生图站",
@@ -449,7 +449,7 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         prefer_catalog_url=True,
         login_url="https://api.hcnsec.cn/sign-in",
     ),
-    _N("DGB公益站", "https://freeapi.dgbmc.top/console/personal"),
+    _N("DGB公益站", "https://freeapi.dgbmc.top/profile"),
     _N("chengmo", "https://api.chengmo.cc.cd/profile"),
     _N("rugao", "https://new-api.rugao.me/profile"),
     _N("feixingwawa", "https://newapi.feixingwawa.cn/profile"),

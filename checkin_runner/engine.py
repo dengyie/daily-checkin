@@ -513,7 +513,7 @@ async def _click_cta_and_confirm(
     if post_block:
         reason, detail = post_block
         disarm_checkin_response_watcher(page, watcher)
-        return fail_result(reason, detail=detail, adapter=kind, action=action)
+        return _result_from_page_block(reason, detail, adapter=kind, action=action)
 
     async def _reload_and_rescan_confirm() -> CheckinResult | None:
         try:
@@ -804,7 +804,7 @@ async def legacy_checkin_on_page(
         initial_auth_gate = kind == "newapi_profile" and is_auth_gated_empty(initial_text)
         if initial_block and not initial_auth_gate:
             reason, detail = initial_block
-            return fail_result(reason, detail=detail, adapter=kind)
+            return _result_from_page_block(reason, detail, adapter=kind)
         # 皮皮智绘 2026-10-25 改版:未登录时是 SPA 落地页,签到按钮只在登录后的
         # 控制台可见;遮罩层里的登录按钮未展开时不可见,通用 SSO 扫描找不到它,
         # 会话过期就只剩 no_button。必须放在 CF/upstream 分类之后,否则 Chrome
@@ -887,7 +887,7 @@ async def legacy_checkin_on_page(
         )
         if page_block and not auth_gate_pending:
             reason, detail = page_block
-            return fail_result(reason, detail=detail, adapter=kind)
+            return _result_from_page_block(reason, detail, adapter=kind)
         if looks_logged_out(text) and not cta_preferred:
             sso_status = await maybe_sso_if_needed(
                 page, force=True, browser=browser, allow_linuxdo=not sso_disabled
@@ -1151,7 +1151,7 @@ async def legacy_checkin_on_page(
                         )
                         if post_auth_block:
                             reason, detail = post_auth_block
-                            return fail_result(reason, detail=detail, adapter=kind)
+                            return _result_from_page_block(reason, detail, adapter=kind)
                         missing_feature = classify_missing_checkin_feature(
                             post_auth_text, await page_url(page), kind,
                             adapter.feature_unavailable_reason,
@@ -1159,7 +1159,11 @@ async def legacy_checkin_on_page(
                         if missing_feature:
                             reason, detail = missing_feature
                             return fail_result(reason, detail=detail, adapter=kind)
-                        return fail_result("no_button", detail=preview[:80], adapter=kind)
+                        return fail_result(
+                            "no_button",
+                            detail=(preview[:80] or f"empty page @ {await page_url(page)}"),
+                            adapter=kind,
+                        )
                     # sso_retry != "OK": dispatch every real status from
                     # maybe_sso_if_needed/try_linuxdo_sso
                     # ({OK, NO_BUTTON, CLOUDFLARE, TIMEOUT, FAIL:*, None}).
@@ -1189,7 +1193,7 @@ async def legacy_checkin_on_page(
                     )
                     if recovered_block:
                         reason, detail = recovered_block
-                        return fail_result(reason, detail=detail, adapter=kind)
+                        return _result_from_page_block(reason, detail, adapter=kind)
                 # Only classify after the auth-gate recovery above; otherwise
                 # a guest SPA shell could be mistaken for a disabled feature.
                 final_text = await page_text(page, 2000)
@@ -1198,7 +1202,7 @@ async def legacy_checkin_on_page(
                 )
                 if final_block:
                     reason, detail = final_block
-                    return fail_result(reason, detail=detail, adapter=kind)
+                    return _result_from_page_block(reason, detail, adapter=kind)
                 missing_feature = classify_missing_checkin_feature(
                     final_text, await page_url(page), kind,
                     adapter.feature_unavailable_reason,
@@ -1724,19 +1728,43 @@ def print_run_summary(results: list[CheckinResult]) -> None:
         )
 
 
+def _result_from_page_block(
+    reason: str,
+    detail: str,
+    *,
+    adapter: str,
+    action: ActionEvidence | None = None,
+) -> CheckinResult:
+    """window_not_open keeps daily_tasks pending for the post-open cron; other blocks fail."""
+    if reason == "window_not_open":
+        return pending_result(reason, detail=detail, adapter=adapter, action=action)
+    return fail_result(reason, detail=detail, adapter=adapter, action=action)
+
+
 def warn_if_task_file_resurrected(
-    task_file_path: str, today_str: str, prior_task_count: int, created: bool
+    task_file_path: str,
+    today_str: str,
+    prior_task_count: int,
+    created: bool,
+    *,
+    prior_executed_count: int | None = None,
 ) -> None:
     """Loud warning when a vanished daily task file was re-seeded mid-day.
 
-    A fresh seed is normal on first materialize (no DB rows yet). But if the
-    DB already had task rows for today, the file existed earlier and was
-    deleted out-of-band — iCloud sync rollback did exactly that to
-    2026-11-13: the vanished file left dangling obsidian_path links and the
-    re-seed silently restored a stale snapshot. Check-in behavior itself
-    stays seed-driven and safe; this only surfaces the loss to the operator.
+    A fresh seed is normal on first materialize (no DB rows yet, or only
+    untouched ``pending`` rows pre-seeded by midnight panel sync). But if the
+    DB already had executed task rows for today (or caller didn't pass
+    ``prior_executed_count``), the file existed earlier and was deleted
+    out-of-band — iCloud sync rollback did exactly that to 2026-11-13.
     """
     if not created or prior_task_count <= 0:
+        return
+    if prior_executed_count is not None and prior_executed_count <= 0:
+        print(
+            f"  note: task file materialized from seed: {task_file_path}"
+            f" ({prior_task_count} pending DB rows for {today_str} already existed).",
+            flush=True,
+        )
         return
     print(
         f"  !! daily task file vanished and was re-seeded: {task_file_path}"
@@ -1892,10 +1920,19 @@ async def _run_batch_with_store(
         if created:
             print(f"Task file ready: {task_file_path}", flush=True)
         try:
-            prior_task_count = len(store.tasks(today_str))
+            prior_tasks = store.tasks(today_str)
+            prior_task_count = len(prior_tasks)
+            prior_executed_count = sum(
+                1 for t in prior_tasks
+                if (t.get("status") if isinstance(t, dict) else getattr(t, "status", "pending")) != "pending"
+            )
         except Exception:
             prior_task_count = 0
-        warn_if_task_file_resurrected(task_file_path, today_str, prior_task_count, created)
+            prior_executed_count = 0
+        warn_if_task_file_resurrected(
+            task_file_path, today_str, prior_task_count, created,
+            prior_executed_count=prior_executed_count,
+        )
         # The task file is the durable projection sink for every entry point.
         # Web jobs must import it too: import_obsidian_tasks never overwrites
         # authoritative system status (ON CONFLICT keeps current status), so

@@ -4,7 +4,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any
 from urllib.parse import urlparse
 from checkin_core.models import ConfirmationEvidence
@@ -599,7 +599,9 @@ def is_auth_page_url(url: str) -> bool:
     return path in {"/login", "/signin", "/sign-in", "/auth/login"}
 
 
-def classify_page_block(text: str, url: str = "") -> tuple[str, str] | None:
+def classify_page_block(
+    text: str, url: str = "", *, now: datetime | None = None,
+) -> tuple[str, str] | None:
     """Classify deterministic external blockers before generic CTA scanning."""
     page_text = (text or "").strip().lower()
     try:
@@ -657,11 +659,21 @@ def classify_page_block(text: str, url: str = "") -> tuple[str, str] | None:
         r"(?:永久余额.{0,40}(?:实际消耗|需消耗|消耗满)|"
         r"当天.{0,40}(?:实际消耗|需消耗|消耗满)|"
         r"余额不满足领取条件|"
-        r"签到.*阈值|余额.*(?:超过|高于|达到|大于|上限).*阈值|资格不足|无法签到|"
-        r"\d{1,2}:\d{2}\s*(?:开放|开始)签到)",
+        r"签到.*阈值|余额.*(?:超过|高于|达到|大于|上限).*阈值|资格不足|无法签到)",
         eligibility_blob,
     ):
         return "business_ineligible", (text or "business eligibility unmet")[:160]
+    m_open = re.search(r"(\d{1,2}):(\d{2})\s*(?:开放|开始)签到", eligibility_blob)
+    if m_open:
+        hh, mm = int(m_open.group(1)), int(m_open.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            now_bj = (now if now is not None else datetime.now(timezone.utc)).astimezone(
+                timezone(timedelta(hours=8))
+            )
+            if (now_bj.hour, now_bj.minute) < (hh, mm):
+                return "window_not_open", (
+                    f"今日签到窗口未开（北京时间 {hh:02d}:{mm:02d} 开放）"
+                )
     if re.search(
         r"今日(?:的)?(?:签到)?奖励已领取?完|今日已发放（?已领完）?|"
         r"today'?s\s+(?:check-?in\s+)?rewards\s+have\s+all\s+been\s+claimed",

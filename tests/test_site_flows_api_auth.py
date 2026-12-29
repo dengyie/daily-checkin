@@ -1593,6 +1593,38 @@ class TestIsAbntSite(unittest.TestCase):
         from checkin_core.dispatch import convention_node_for_site
         self.assertEqual(convention_node_for_site("mengmaai_win"), "win")
 
+    def test_mengmaai_detects_manual_group_chat_verification_as_interactive(self):
+        """2026-12-30 实证: mengmaai 弹出「使用前随机验证」(群聊发口令) 时应直接
+        报 interactive 提醒人工处理，不再盲点签到按钮并误报 no_confirm。"""
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+        from checkin_runner.adapters import spin_and_web as _sw
+        from checkin_runner.models import SiteAdapter
+
+        page = MagicMock()
+        page.goto = AsyncMock()
+        wait_vis = AsyncMock()
+        adapter = SiteAdapter(name="mengmaai", url="https://mengmaai.pro/checkin", kind="mengmaai")
+        verify_text = (
+            "MengMa AI 生图 每日签到 立即签到抽奖 "
+            "使用前随机验证 确认昵称 → 到本站群聊发一句口令即可。 继续验证"
+        )
+        with (
+            patch.object(_sw, "wait_text_ready", new=AsyncMock()),
+            patch.object(_sw, "wait_out_cloudflare", new=AsyncMock(return_value=False)),
+            patch.object(_sw, "page_text", new=AsyncMock(return_value=verify_text)),
+            patch.object(_sw, "page_url", new=AsyncMock(return_value="https://mengmaai.pro/checkin")),
+            patch.object(_sw, "classify_page_block", return_value=None),
+            patch.object(_sw, "dismiss_obstructing_dialogs", new=AsyncMock()),
+            patch.object(_sw, "wait_for_any_visible", new=wait_vis),
+            patch.object(_sw.asyncio, "sleep", new=AsyncMock()),
+        ):
+            res = asyncio.run(_sw.mengmaai_checkin(page, adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "interactive")
+        self.assertIn("使用前随机验证", res.detail)
+        self.assertEqual(wait_vis.await_count, 0)
+
     def test_mengmaai_late_login_redirect_triggers_sso_and_retries_button(self):
         """2026-12-23 win 实证: 慢网下 SPA 在 12s wait_for_any_visible 期间才跳
         /login?redirect=/checkin。按钮超时后必须补判 SSO，成功后重新找签到按钮。"""

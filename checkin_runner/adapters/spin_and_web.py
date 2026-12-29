@@ -252,6 +252,16 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     if sso_res is not None:
         return sso_res
     text = await page_text(page, 900)
+    verify_probe = await page_text(page, 2500)
+    if "使用前随机验证" in verify_probe and any(
+        k in verify_probe for k in ("继续验证", "群聊发一句口令", "发一句口令")
+    ):
+        return fail_result(
+            "interactive",
+            detail="mengmaai 需要人工群聊口令验证（使用前随机验证），请在 Chrome 9222 手动完成后签到",
+            adapter=kind,
+            stage="auth",
+        )
     action: ActionEvidence | None = None
     if not _sign_done(text):
         btn, used = await wait_for_any_visible(
@@ -302,6 +312,17 @@ async def mengmaai_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
                     sign_ok = True
                     break
             if not sign_ok:
+                verify_probe = await page_text(page, 2500)
+                if "使用前随机验证" in verify_probe and any(
+                    k in verify_probe for k in ("继续验证", "群聊发一句口令", "发一句口令")
+                ):
+                    return fail_result(
+                        "interactive",
+                        detail="mengmaai 需要人工群聊口令验证（使用前随机验证），请在 Chrome 9222 手动完成后签到",
+                        adapter=kind,
+                        stage="auth",
+                        action=action,
+                    )
                 return fail_result("no_confirm", detail=text[:100], adapter=kind, action=action)
             print("  mengmaai 签到确认: 今日盲盒已开启", flush=True)
     else:
