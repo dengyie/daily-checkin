@@ -92,6 +92,19 @@ class TestSuccessGate(unittest.TestCase):
         self.assertIsNone(
             self.m.classify_page_block("今日已签到，08:00 开放签到", "https://emrank.tech/account", now=before)
         )
+        # 全站统计文案（0 人 / 人数：128）不得误压 window_not_open
+        for counter_text in (
+            "今日已签到 0 人\n每日北京时间 08:00 开放签到",
+            "今日已签到人数：128\n每日北京时间 08:00 开放签到",
+            "UTC 00:00 开放签到\n北京时间 08:00 开放签到",
+            "UTC+8 08:00 开放签到",
+        ):
+            r = self.m.classify_page_block(counter_text, "https://emrank.tech/account", now=before)
+            self.assertIsNotNone(r, counter_text)
+            self.assertEqual(r[0], "window_not_open", counter_text)
+        self.assertIsNone(
+            self.m.classify_page_block("GMT+0 08:00 开放签到", "https://emrank.tech/account", now=before)
+        )
 
     def test_result_from_page_block_keeps_pending_only_for_window_not_open(self):
         from checkin_runner.models import result_from_page_block

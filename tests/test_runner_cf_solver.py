@@ -2321,7 +2321,7 @@ class TestCheckinResponseWatcher(unittest.TestCase):
         self.assertIsNone(w_daily.business_ineligible_verdict())
 
         # 5xx / 401 等非业务状态码不能被吞为 pending 业务拒绝
-        for bad_status in (500, 502, 503, 401):
+        for bad_status in (500, 502, 503, 401, True):
             w_err = confirm.CheckinResponseWatcher()
             w_err.records = [{**w.records[0], "status": bad_status}]
             self.assertIsNone(w_err.business_ineligible_verdict(), bad_status)
@@ -2358,7 +2358,8 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         ):
             out = asyncio.run(cf_solver.solve_page_cf_clearance(page, "https://example.test/wallet"))
         self.assertEqual(out.status, "failed")
-        self.assertEqual(cf_solver._RUN.consecutive_station_failures, 1)
+        self.assertEqual(cf_solver._RUN.consecutive_station_failures, 2)
+        self.assertIn("breaker open", cf_solver._admit("cf_clearance"))
 
     def test_breaker_opens_on_http_503_and_backup_timeout_and_skips_socks_clearance(self):
         import asyncio

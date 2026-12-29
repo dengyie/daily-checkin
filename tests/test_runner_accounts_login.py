@@ -657,6 +657,107 @@ class TestLoginPrepAndTermsCheckbox(unittest.TestCase):
         self.assertEqual(res, "NO_BUTTON")
         self.assertEqual(sleep_mock.await_count, 0)
 
+    def test_check_terms_does_not_uncheck_when_click_raises_after_toggling(self):
+        events = []
+
+        class InnerBox:
+            checked = False
+
+            async def count(self):
+                return 1
+
+            @property
+            def first(self):
+                return self
+
+            async def is_checked(self):
+                return self.checked
+
+            async def evaluate(self, _js):
+                return '<input type="checkbox" id="agree">'
+
+            async def click(self, timeout=None, force=False):
+                self.checked = True
+                events.append("inner_toggle_then_raise")
+                raise RuntimeError("timeout after toggle")
+
+        class LabelItem:
+            def __init__(self):
+                self._inner = InnerBox()
+
+            async def is_visible(self, timeout=None):
+                return True
+
+            async def get_attribute(self, _name):
+                return None
+
+            async def evaluate(self, _js):
+                return "wrap"
+
+            def locator(self, sel):
+                return self._inner
+
+            async def click(self, timeout=None, force=False, position=None):
+                events.append(("label_click", position))
+
+        class TermLoc:
+            def __init__(self):
+                self._item = LabelItem()
+
+            async def count(self):
+                return 1
+
+            def nth(self, _i):
+                return self._item
+
+        class Page:
+            def locator(self, sel):
+                return TermLoc()
+
+        hits = self.m.asyncio.run(self.m.check_terms(Page()))
+        self.assertGreaterEqual(hits, 1)
+        self.assertEqual(events, ["inner_toggle_then_raise"])
+
+    def test_prep_selector_keeps_polling_on_unlisted_auth_route(self):
+        from unittest import mock
+
+        class HiddenLoc:
+            @property
+            def first(self):
+                return self
+
+            async def is_visible(self, timeout=None):
+                return False
+
+        class Page:
+            def locator(self, _sel):
+                return HiddenLoc()
+
+        adapter = type("_A", (), {"name": "customauth", "login_prep_selectors": ['button:has-text("密码登录")']})()
+        ticks = [0.0]
+
+        async def fake_sleep(_s):
+            ticks[0] += 5.0
+
+        # 不 patch 全局 time.monotonic（asyncio 事件循环依赖它），改用 sleep 回调推动时钟或直接让循环自然结束于第 1 次 sleep 后。
+        with mock.patch.object(self.m, "page_url", mock.AsyncMock(return_value="https://example.test/user/login")), \
+             mock.patch.object(self.m, "page_text", mock.AsyncMock(return_value="欢迎使用 Example")), \
+             mock.patch.object(self.m.asyncio, "sleep", fake_sleep):
+            # 将 try_account_login_if_needed 里的 time.monotonic 替换为可控函数，避免污染 asyncio.time()
+            orig_time = self.m.time
+            fake_time = type("_T", (), {"monotonic": staticmethod(lambda: ticks[0])})()
+            with mock.patch.object(self.m, "time", fake_time):
+                res = self.m.asyncio.run(
+                    self.m.try_account_login_if_needed(
+                        Page(),
+                        adapter,
+                        _get_credential=lambda _n: ("user", "pw"),
+                    )
+                )
+            _ = orig_time
+        self.assertEqual(res, "NO_BUTTON")
+        self.assertEqual(ticks[0], 5.0)
+
 
 if __name__ == "__main__":
     unittest.main()

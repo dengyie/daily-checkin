@@ -3003,6 +3003,19 @@ class TestNovalyteCheckinFlow(unittest.TestCase):
         self.assertEqual(res_win.reason, "window_not_open")
         self.assertTrue(res_win.keep_pending)
 
+        # SSO 登录后二次重载遇到 Cloudflare -> 返回 cloudflare
+        with mock.patch.object(m, "_novalyte_api", mock.AsyncMock(return_value={"hasToken": False, "status": 0, "data": None})), \
+             mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "bypass_chrome_interstitial_if_needed", mock.AsyncMock()), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(side_effect=[None, "cf_timeout"])), \
+             mock.patch.object(m, "maybe_sso_if_needed", mock.AsyncMock(return_value="OK")), \
+             mock.patch.object(m, "looks_logged_out", return_value=True), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://api.novalyte.cn/login")), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value="请登录")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res_sso_cf = self.asyncio.run(m.novalyte_checkin(FakePage(), adapter))
+        self.assertEqual(res_sso_cf.reason, "cloudflare")
+
     def test_mengmaai_window_not_open_keeps_pending_and_late_sso_detects_manual_verify(self):
         m = self.m
         adapter = m.resolve_site("mengmaai", "https://mengmaai.pro/checkin")

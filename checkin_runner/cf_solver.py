@@ -411,6 +411,7 @@ _STATION_BREAKER_KINDS = frozenset(
         "network",
         "timeout",
         "station_unreachable",
+        "empty_payload",
     }
 )
 _STATION_HTTP_BREAKER_KINDS = frozenset(
@@ -865,6 +866,8 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
     token = str(data.get("token") or "")
     if token:
         _RUN.consecutive_station_failures = 0
+    elif not data:
+        _record_station_failure("empty_payload", "turnstile returned empty payload")
     # 只喂求解时选定的那个 widget（sitekey 是它的）；非挂钩来源没有 seq，走页面级回填。
     wanted = widget.get("seq") if isinstance(widget.get("seq"), int) else 0
     delivery = await _eval(page, TURNSTILE_DELIVER_JS, [token, wanted]) if token else None
@@ -997,6 +1000,8 @@ async def solve_page_cf_clearance(page, url: str, *, stage: str = "interstitial"
     value = str(data.get("cf_clearance") or cookies.get("cf_clearance") or "")
     user_agent = str(data.get("userAgent") or "")
     if not value:
+        if not data:
+            _record_station_failure("empty_payload", "cf_clearance returned empty payload")
         detail = f"cf_clearance[{stage}] station returned no cookie"
         _note(page, detail)
         return SolverOutcome("failed", kind, detail, retryable=True)

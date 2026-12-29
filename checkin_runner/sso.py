@@ -237,7 +237,11 @@ async def check_terms(page) -> int:
                             await asyncio.sleep(0.1)
                             checked = await boxloc.first.is_checked()
                         except Exception:
-                            checked = False
+                            # 点击可能已在 DOM 生效后才超时抛错，先复查状态防回退点击把框反勾掉。
+                            try:
+                                checked = await boxloc.first.is_checked()
+                            except Exception:
+                                checked = False
                         if not checked:
                             await item.click(timeout=1200, force=True, position={"x": 8, "y": 8})
                     else:
@@ -1301,9 +1305,19 @@ async def try_account_login_if_needed(
                 break
             try:
                 cur_u = await page_url(page)
-                cur_t = await page_text(page, 400) if cur_u and not is_auth_page_url(cur_u) else ""
-                if cur_u and not is_auth_page_url(cur_u) and cur_t.strip() and not looks_logged_out(cur_t):
-                    break
+                cur_path = (urlparse(cur_u).path or "").lower() if cur_u else ""
+                _authed_prefixes = (
+                    "/dashboard", "/console", "/profile", "/panel",
+                    "/keys", "/slot", "/wallet", "/account/profile",
+                )
+                on_authed_route = any(
+                    cur_path == p or cur_path.startswith(p + "/")
+                    for p in _authed_prefixes
+                )
+                if on_authed_route:
+                    cur_t = await page_text(page, 400)
+                    if cur_t.strip() and not looks_logged_out(cur_t):
+                        break
             except Exception:
                 pass
             await asyncio.sleep(0.4)

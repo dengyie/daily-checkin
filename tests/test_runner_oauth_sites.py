@@ -1604,6 +1604,55 @@ class TestUltrarouterDualOAuth(unittest.TestCase):
         self.assertIn(m.ULTRAROUTER_PROFILE_URL, visited)
         self.assertEqual(signed_in, [])
 
+    def test_ultrarouter_waits_for_inflight_oauth_tab_despite_stale_wrong_account_tab(self):
+        """残留 linuxdo 旧 tab + 新 tab 尚在 /oauth/ 回调中，不得提前判错号也不得强跳回调 tab。"""
+        m = self.m
+        b_gotos = []
+        calls = {"pass": 0}
+
+        class Tab:
+            def __init__(self, name, url):
+                self.name = name
+                self.url = url
+
+            async def goto(self, url, **kwargs):
+                if self.name == "B":
+                    b_gotos.append(url)
+                self.url = url
+
+        tab_a = Tab("A", "https://ultrarouter.org/dashboard")
+        tab_b = Tab("B", "https://ultrarouter.org/oauth/github?code=xyz")
+
+        class FakeCtx:
+            pages = [tab_a, tab_b]
+
+        class FakeBrowser:
+            contexts = [FakeCtx()]
+
+        async def fake_account(tp):
+            return "linuxdo" if tp is tab_a else "github"
+
+        async def fake_sleep(_s):
+            calls["pass"] += 1
+            if calls["pass"] == 2:
+                # 回调 tab B 完成兑换并落到 /slot
+                tab_b.url = "https://ultrarouter.org/slot"
+
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "dismiss_obstructing_dialogs", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(m, "_ultrarouter_session_ready", mock.AsyncMock(return_value=False)), \
+             mock.patch.object(m, "click_first_visible", mock.AsyncMock(return_value="button:GitHub")), \
+             mock.patch.object(m, "check_terms", mock.AsyncMock(return_value=0)), \
+             mock.patch.object(m, "try_github_oauth", mock.AsyncMock(return_value="OK")), \
+             mock.patch.object(m, "_ultrarouter_profile_account", fake_account), \
+             mock.patch.object(m, "_ultrarouter_signin_current", mock.AsyncMock(return_value=m.ok_result("OK", adapter="ultrarouter"))), \
+             mock.patch.object(m.asyncio, "sleep", fake_sleep):
+            res = self.asyncio.run(m.ultrarouter_checkin(tab_a, self._ultrarouter_adapter(), browser=FakeBrowser()))
+
+        self.assertEqual(res.status, "OK")
+        self.assertEqual(b_gotos, [m.ULTRAROUTER_PROFILE_URL, m.ULTRAROUTER_SLOT_URL])
+
     def test_ultrarouter_checkin_github_login_fail(self):
         """GitHub OAuth 登录失败 → 直接 FAIL,不再尝试 LinuxDO(理由透传 OAuth 状态)."""
         m = self.m

@@ -1686,23 +1686,30 @@ async def _ultrarouter_oauth_login(
     await asyncio.sleep(ULTRAROUTER_OAUTH_RETURN_S)
     tgt = None
     verified_cur = ""
+    last_mismatched = ""
     if browser is not None:
         deadline = time.monotonic() + 18.0
-        empty_ready_passes = 0
+        empty_passes = 0
         while time.monotonic() < deadline:
-            tgt, cur_found, has_empty_ready = await _ultrarouter_find_authed_tab(
+            tgt, cur_found, has_inflight_oauth, saw_empty = await _ultrarouter_find_authed_tab(
                 page, browser, expect=expect, adapter=adapter
             )
             if tgt is not None:
                 verified_cur = expect
                 break
             if cur_found and cur_found != expect:
-                return None, f"WRONG_ACCOUNT({cur_found})"
-            if has_empty_ready:
-                empty_ready_passes += 1
-                if empty_ready_passes >= 2:
+                last_mismatched = cur_found
+                # 仅在没有任何进行中的 OAuth 回调 tab 时才立刻判错号，
+                # 避免残留旧 tab 抢跑打断新开的 GitHub OAuth 回调 tab。
+                if not has_inflight_oauth:
+                    return None, f"WRONG_ACCOUNT({cur_found})"
+            elif saw_empty and not has_inflight_oauth:
+                empty_passes += 1
+                if empty_passes >= 2:
                     break
             await asyncio.sleep(1.0)
+        if tgt is None and last_mismatched:
+            return None, f"WRONG_ACCOUNT({last_mismatched})"
 
     if tgt is None:
         cb = await _ultrarouter_find_callback_tab(page, browser)
@@ -1719,8 +1726,12 @@ async def _ultrarouter_oauth_login(
     return None, f"WRONG_ACCOUNT({verified_cur or 'none'})"
 
 
-async def _ultrarouter_check_profile_account(tp, adapter=None) -> str:
-    """导航到 /profile 检测账号绑定标识（/slot 不展示 @handle）。"""
+def _ultrarouter_is_inflight_oauth_url(tu: str) -> bool:
+    return "/oauth/" in tu or "/callback" in tu or "code=" in tu
+
+
+async def _ultrarouter_check_profile_account(tp, adapter=None, *, wait_s: float = 4.0) -> str:
+    """导航到 /profile 并短等 SPA 水合后检测账号绑定标识（/slot 不展示 @handle）。"""
     try:
         await tp.goto(ULTRAROUTER_PROFILE_URL, wait_until="commit", timeout=GOTO_TIMEOUT_MS)
     except Exception:
@@ -1730,15 +1741,30 @@ async def _ultrarouter_check_profile_account(tp, adapter=None) -> str:
     except Exception:
         rnd = 10
     await wait_text_ready(tp, 30, rnd)
-    return await _ultrarouter_profile_account(tp)
+    deadline = time.monotonic() + float(wait_s)
+    while True:
+        cur = await _ultrarouter_profile_account(tp)
+        if cur:
+            return cur
+        try:
+            u = (await page_url(tp) or "").lower()
+            t = await page_text(tp, 800)
+        except Exception:
+            u, t = "", ""
+        if any(p in u for p in ("/sign-in", "/signin", "/login")) or looks_logged_out(t):
+            return ""
+        if time.monotonic() >= deadline:
+            return ""
+        await asyncio.sleep(0.5)
 
 
 async def _ultrarouter_find_authed_tab(page, browser, *, expect: str, adapter=None):
-    """Return (matched_tab, mismatched_account, saw_empty_ready_tab)."""
+    """Return (matched_tab, mismatched_account, has_inflight_oauth, saw_empty_tab)."""
     if browser is None:
-        return None, "", False
+        return None, "", False, False
     mismatched = ""
-    saw_empty_ready = False
+    has_inflight_oauth = False
+    saw_empty = False
     for ctx in browser.contexts:
         for tp in list(ctx.pages):
             try:
@@ -1747,25 +1773,23 @@ async def _ultrarouter_find_authed_tab(page, browser, *, expect: str, adapter=No
                 continue
             if "ultrarouter.org" not in tu:
                 continue
-            if ("/sign-in" in tu or "/signin" in tu or "/login" in tu or "/oauth/" in tu):
+            if _ultrarouter_is_inflight_oauth_url(tu):
+                has_inflight_oauth = True
+                continue
+            if "/sign-in" in tu or "/signin" in tu or "/login" in tu:
                 continue
             try:
                 cur = await _ultrarouter_check_profile_account(tp, adapter)
             except Exception:
                 cur = ""
             if cur == expect:
-                return tp, cur, saw_empty_ready
+                return tp, cur, has_inflight_oauth, saw_empty
             if cur:
                 mismatched = cur
             else:
-                try:
-                    await _ultrarouter_goto_profile(tp, adapter)
-                    if await _ultrarouter_session_ready(tp):
-                        saw_empty_ready = True
-                except Exception:
-                    pass
+                saw_empty = True
         await asyncio.sleep(0.05)
-    return None, mismatched, saw_empty_ready
+    return None, mismatched, has_inflight_oauth, saw_empty
 
 
 async def _ultrarouter_find_callback_tab(page, browser=None):
@@ -1780,6 +1804,8 @@ async def _ultrarouter_find_callback_tab(page, browser=None):
             if "ultrarouter.org" not in tu:
                 continue
             if "/sign-in" in tu or "/signin" in tu or "/login" in tu:
+                continue
+            if _ultrarouter_is_inflight_oauth_url(tu):
                 continue
             return tp
     return None
