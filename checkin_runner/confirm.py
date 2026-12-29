@@ -999,9 +999,12 @@ class CheckinResponseWatcher:
         r"余额超过.*(?:不能|无法)签到|签到后余额最多|余额已满.*(?:不能|无法|先用掉)|先用掉一些再来签到",
         re.I,
     )
+    _BUSINESS_INELIGIBLE_RE = re.compile(
+        r"已用完.*免费签到|免费签到机会.*(?:充值|兑换)|充值或兑换.*可继续签到",
+        re.I,
+    )
 
-    def balance_cap_verdict(self) -> dict | None:
-        """识别服务端因账户余额达到上限拒绝签到的业务提示(归 pending/not_due,非故障)。"""
+    def _match_non_error_refusal(self, pattern: re.Pattern[str]) -> dict | None:
         for rec in self.records:
             if not rec["done"] or (rec.get("method") or "").upper() == "GET":
                 continue
@@ -1009,13 +1012,21 @@ class CheckinResponseWatcher:
             if not isinstance(body, dict) or body.get("success") is True:
                 continue
             msg = str(body.get("message") or "").strip()
-            if msg and self._BALANCE_CAP_RE.search(msg):
+            if msg and pattern.search(msg):
                 return {
                     "method": rec["method"],
                     "status": rec["status"],
                     "message": msg[:120],
                 }
         return None
+
+    def balance_cap_verdict(self) -> dict | None:
+        """识别服务端因账户余额达到上限拒绝签到的业务提示(归 pending/not_due,非故障)。"""
+        return self._match_non_error_refusal(self._BALANCE_CAP_RE)
+
+    def business_ineligible_verdict(self) -> dict | None:
+        """识别服务端因免费签到次数耗尽/需充值兑换拒绝签到的业务提示(归 pending/business_ineligible)。"""
+        return self._match_non_error_refusal(self._BUSINESS_INELIGIBLE_RE)
 
 
 async def arm_checkin_response_watcher(page) -> CheckinResponseWatcher:
@@ -1046,6 +1057,14 @@ def checkin_balance_cap_verdict(watcher) -> dict | None:
     """识别账户余额封顶拒签响应(如 bitwiseplus >¥18 上限),归 pending/not_due。"""
     try:
         return watcher.balance_cap_verdict()
+    except Exception:
+        return None
+
+
+def checkin_business_ineligible_verdict(watcher) -> dict | None:
+    """识别免费签到机会耗尽/需充值兑换拒签响应(如 tokenrouter),归 pending/business_ineligible。"""
+    try:
+        return watcher.business_ineligible_verdict()
     except Exception:
         return None
 

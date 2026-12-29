@@ -2287,6 +2287,31 @@ class TestCheckinResponseWatcher(unittest.TestCase):
         w_get.records = [{**w.records[0], "method": "GET"}]
         self.assertIsNone(w_get.balance_cap_verdict())
 
+    def test_business_ineligible_verdict_matches_tokenrouter_message(self):
+        from checkin_runner import confirm
+        w = confirm.CheckinResponseWatcher()
+        w.records = [
+            {
+                "url": "https://www.tokenrouter.tech/api/user/checkin",
+                "method": "POST",
+                "status": 200,
+                "body": {
+                    "success": False,
+                    "message": "已用完累计 3 次免费签到机会，充值或兑换成功后可继续签到",
+                },
+                "done": True,
+            }
+        ]
+        self.assertIsNone(w.verdict())
+        self.assertIsNone(w.balance_cap_verdict())
+        inelig = w.business_ineligible_verdict()
+        self.assertIsNotNone(inelig)
+        self.assertIn("免费签到机会", inelig["message"])
+
+        w_get = confirm.CheckinResponseWatcher()
+        w_get.records = [{**w.records[0], "method": "GET"}]
+        self.assertIsNone(w_get.business_ineligible_verdict())
+
 
 class TestStationTimeoutBreaker(unittest.TestCase):
     """连续 2 次 pigeonw_timeout/network 超时应熔断本轮求解器，避免拖死 17 个 Turnstile 站。"""

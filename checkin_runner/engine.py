@@ -138,6 +138,7 @@ from checkin_runner.confirm import (
     arm_checkin_response_watcher,
     captcha_blocking,
     checkin_balance_cap_verdict,
+    checkin_business_ineligible_verdict,
     checkin_response_verdict,
     classify_missing_checkin_feature,
     classify_navigation_error,
@@ -598,6 +599,7 @@ async def _click_cta_and_confirm(
     # 走标准 ok_result;余额由 _enrich_result_balance 照常补。
     verdict = checkin_response_verdict(watcher)
     cap_verdict = checkin_balance_cap_verdict(watcher)
+    inelig_verdict = checkin_business_ineligible_verdict(watcher)
     disarm_checkin_response_watcher(page, watcher)
     if verdict:
         sig = f"network confirm: {verdict['method']} {verdict['status']} {verdict['message']}".strip()
@@ -620,6 +622,15 @@ async def _click_cta_and_confirm(
         print(f"  pending(balance cap): {sig}", flush=True)
         return pending_result(
             "not_due",
+            detail=f"{sig}{cf_solver.detail_suffix(page)}",
+            adapter=kind,
+            action=action,
+        )
+    if inelig_verdict:
+        sig = f"business ineligible: {inelig_verdict['message']}".strip()
+        print(f"  pending(business ineligible): {sig}", flush=True)
+        return pending_result(
+            "business_ineligible",
             detail=f"{sig}{cf_solver.detail_suffix(page)}",
             adapter=kind,
             action=action,
