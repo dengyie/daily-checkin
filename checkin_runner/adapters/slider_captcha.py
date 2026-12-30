@@ -26,6 +26,7 @@ from checkin_runner.models import (
     fail_result,
     ok_result,
     pending_result,
+    result_from_page_block,
 )
 from checkin_runner.accounts import (
     get_account_credential,
@@ -36,6 +37,7 @@ from checkin_runner.confirm import (
     _enabled_sign_cta_visible,
     _neutralize_weak_checkin_noise,
     already_done,
+    classify_page_block,
     confirm_signal,
     dom_confirmation,
     is_auth_page_url,
@@ -56,6 +58,10 @@ from checkin_runner.dom_helpers import (
 from checkin_runner.sso import (
     bypass_chrome_interstitial_if_needed,
     check_terms,
+    is_terminal_sso_failure,
+    maybe_sso_if_needed,
+    result_from_sso_failure,
+    sso_fail_msg,
     try_linuxdo_sso,
     wait_out_cloudflare,
 )
@@ -1107,6 +1113,11 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
         pass
     await wait_text_ready(page, 40, max(adapter.ready_rounds or 12, 15))
     await asyncio.sleep(3)
+    if await wait_out_cloudflare(page, CF_WAIT_S):
+        return fail_result("cloudflare", adapter=kind)
+    init_block = classify_page_block(await page_text(page, 900), await page_url(page))
+    if init_block:
+        return result_from_page_block(init_block[0], init_block[1], adapter=kind)
 
     async def get_wallet_container():
         # 1. 2026-10-08 新架构: 内嵌模态卡片 (No-IFrame), 直接存在于主页面 page
@@ -1155,7 +1166,51 @@ async def mulink_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinRes
 
     if wf is None:
         text = await page_text(page, 700)
-        return fail_result("no_wallet_frame", detail=text[:120], adapter=kind, stage="action")
+        cur_url = await page_url(page)
+        blk = classify_page_block(text, cur_url)
+        if blk:
+            return result_from_page_block(blk[0], blk[1], adapter=kind)
+        if looks_logged_out(text) or "使用 LinuxDO 继续" in text or is_auth_page_url(cur_url):
+            sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+            if sso_status == "OK":
+                await asyncio.sleep(2.5)
+                try:
+                    await page.goto(shell_url, wait_until="networkidle", timeout=GOTO_TIMEOUT_MS)
+                except Exception:
+                    pass
+                await wait_text_ready(page, 40, max(adapter.ready_rounds or 12, 15))
+                if await wait_out_cloudflare(page, CF_WAIT_S):
+                    return fail_result("cloudflare", adapter=kind)
+                for _ in range(6):
+                    wf = await get_wallet_container()
+                    if wf is not None:
+                        break
+                    await asyncio.sleep(1)
+            elif sso_status == "CAPTCHA":
+                return fail_result(
+                    "interactive",
+                    detail="mulink login page blocked by captcha",
+                    adapter=kind,
+                    stage="protection",
+                )
+            elif is_terminal_sso_failure(sso_status):
+                return result_from_sso_failure(sso_status, kind)
+            else:
+                return fail_result(
+                    "auth_required",
+                    detail=sso_fail_msg(sso_status or "logged out"),
+                    adapter=kind,
+                    stage="auth",
+                )
+        if wf is None:
+            text = await page_text(page, 700)
+            cur_url = await page_url(page)
+            blk = classify_page_block(text, cur_url)
+            if blk:
+                return result_from_page_block(blk[0], blk[1], adapter=kind)
+            if looks_logged_out(text) or "使用 LinuxDO 继续" in text or is_auth_page_url(cur_url):
+                return fail_result("auth_required", detail=text[:120] or "logged out", adapter=kind, stage="auth")
+            return fail_result("no_wallet_frame", detail=text[:120], adapter=kind, stage="action")
 
     # 已领态预判:「今日已领取/今日已领」(旧措辞)、「今日已打卡/今天已打卡」
     # (2026-09-13 措辞)、「今日已签到/今天已签到」(2026-12-12 实测最新措辞:

@@ -106,6 +106,61 @@ class TestMulinkClaimSelector(unittest.TestCase):
         self.assertIn('get_wallet_container', src)
         self.assertIn('"额度池" in ptext', src)
 
+    def test_mulink_login_page_triggers_sso_instead_of_no_wallet_frame(self):
+        """2026-12-30 实证: mulink 掉登录落在 LinuxDO 登录页时必须走 SSO/归 auth_required，不得报 no_wallet_frame。"""
+        import asyncio
+        m = load_mod(force=True)
+        adapter = m.resolve_site("mulink", "https://demo.dev2.mulink.top/next?app=wallet")
+        login_text = (
+            "Muu AstableAPI © 2026 Muu AstableAPI 用户协议 隐私政策 "
+            "登录 使用 LinuxDO 继续 我已阅读并同意 用户协议 和 隐私政策. "
+            "使用账号密码登录 连接安全 开始校验"
+        )
+
+        class EmptyLoc:
+            @property
+            def first(self):
+                return self
+
+            async def count(self):
+                return 0
+
+            async def is_visible(self):
+                return False
+
+        class FakePage:
+            frames = []
+
+            async def goto(self, *a, **k):
+                return None
+
+            async def evaluate(self, *a, **k):
+                return login_text
+
+            def locator(self, _sel):
+                return EmptyLoc()
+
+        sso_mock = mock.AsyncMock(return_value="NO_BUTTON")
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value=login_text)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://demo.dev2.mulink.top/login")), \
+             mock.patch.object(m, "maybe_sso_if_needed", sso_mock), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res = asyncio.run(m.mulink_checkin(FakePage(), adapter))
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "auth_required")
+        self.assertEqual(sso_mock.await_count, 1)
+
+        with mock.patch.object(m, "wait_text_ready", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(m, "wait_out_cloudflare", mock.AsyncMock(return_value=None)), \
+             mock.patch.object(m, "page_text", mock.AsyncMock(return_value=login_text)), \
+             mock.patch.object(m, "page_url", mock.AsyncMock(return_value="https://demo.dev2.mulink.top/login")), \
+             mock.patch.object(m, "maybe_sso_if_needed", mock.AsyncMock(return_value="CAPTCHA")), \
+             mock.patch.object(m.asyncio, "sleep", mock.AsyncMock()):
+            res_cap = asyncio.run(m.mulink_checkin(FakePage(), adapter))
+        self.assertEqual(res_cap.reason, "interactive")
+
 
 class TestDarkforgerCheckin(unittest.TestCase):
     """welfare.darkforger.com(Darkforger 炼金工坊/公益福利站)—— 2026-09-20 接入.

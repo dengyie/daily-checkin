@@ -630,8 +630,12 @@ def classify_page_block(
         r"bad gateway|service unavailable|"
         r"gateway timeout|connection timed out|web server is down|"
         r"err_(?:connection_closed|connection_refused|connection_reset|connection_timed_out|"
-        r"timed_out|address_unreachable|name_not_resolved|empty_response|network_changed)|"
-        r"无法访问此网站|意外终止了连接|响应时间过长|找不到服务器\s*ip\s*地址|this site can(?:'|’)?t be reached",
+        r"timed_out|address_unreachable|name_not_resolved|empty_response|network_changed|"
+        r"ssl_version_or_cipher_mismatch|ssl_protocol_error|cert_[a-z_]+|"
+        r"http2_protocol_error|tunnel_connection_failed)|"
+        r"无法访问此网站|無法連上這個網站|无法提供安全连接|無法提供安全連線|"
+        r"不支援的通訊協定|不支持的协议|意外终止了连接|响应时间过长|找不到服务器\s*ip\s*地址|"
+        r"this site can(?:'|’)?t be reached|this site can(?:'|’)?t provide a secure connection",
         blob,
     ):
         return "upstream_unavailable", (text or "upstream unavailable")[:120]

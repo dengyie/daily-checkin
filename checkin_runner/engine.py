@@ -1211,7 +1211,11 @@ async def legacy_checkin_on_page(
                 if missing_feature:
                     reason, detail = missing_feature
                     return fail_result(reason, detail=detail, adapter=kind)
-                return fail_result("no_button", detail=preview[:80], adapter=kind)
+                return fail_result(
+                    "no_button",
+                    detail=(preview[:80] or f"empty page @ {await page_url(page)}"),
+                    adapter=kind,
+                )
 
         action = ActionEvidence(
             kind="native_click" if adapter.use_native_click else "dom_click",

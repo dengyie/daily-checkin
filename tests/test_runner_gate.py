@@ -106,6 +106,19 @@ class TestSuccessGate(unittest.TestCase):
             self.m.classify_page_block("GMT+0 08:00 开放签到", "https://emrank.tech/account", now=before)
         )
 
+    def test_ssl_and_traditional_chinese_neterror_is_upstream_unavailable(self):
+        """AI 发财网 2026-12-30 实证: 繁体 Chrome SSL 错误页必须归 upstream_unavailable 而非 no_button。"""
+        samples = [
+            "這個網站無法提供安全連線\n\nai.facai.cloudns.org 使用了不支援的通訊協定。\n\nERR_SSL_VERSION_OR_CIPHER_MISMATCH",
+            "無法連上這個網站\n\nERR_SSL_PROTOCOL_ERROR",
+            "This site can't provide a secure connection\n\nERR_CERT_DATE_INVALID",
+        ]
+        for txt in samples:
+            with self.subTest(txt=txt[:24]):
+                res = self.m.classify_page_block(txt, "https://ai.facai.cloudns.org/dashboard")
+                self.assertIsNotNone(res)
+                self.assertEqual(res[0], "upstream_unavailable")
+
     def test_result_from_page_block_keeps_pending_only_for_window_not_open(self):
         from checkin_runner.models import result_from_page_block
         r_wait = result_from_page_block("window_not_open", "未开", adapter="mengmaai")
