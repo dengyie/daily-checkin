@@ -416,6 +416,8 @@ _BUILTIN_SITE_ADAPTERS: list[SiteAdapter] = [
         ready_rounds=20,
         kind="browser",
         login_prep_selectors=['button:text-is("密码登录")'],
+        # 2026-12-29 sites.yaml 补显式 login_url 后同步内置目录（消除 catalog drift）
+        login_url="https://minekuai.cn/login",
     ),
     # gemai(api.gemai.cc, 哈基米API站):New API 系账密登录站,登录卡在 /sign-in
     # (/login 直接 404,2026-08-26 CDP 实测),账号 input[name=username] +

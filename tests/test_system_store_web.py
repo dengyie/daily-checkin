@@ -669,15 +669,18 @@ class StoreTests(unittest.TestCase):
         from unittest.mock import AsyncMock, patch
         from stealth_checkin_runner import dismiss_obstructing_dialogs
 
+        # 2026-12-31 c04a08a 起 dismiss_obstructing_dialogs 循环 evaluate 处理叠层
+        # 弹窗（count==0 即停）；模拟第一遍关 1 个、第二遍归零退出。
         page = AsyncMock()
-        page.evaluate = AsyncMock(return_value=1)
+        page.evaluate = AsyncMock(side_effect=[1, 0])
         with patch("sys.stdout", new_callable=io.StringIO) as fake_out:
             closed = asyncio.run(dismiss_obstructing_dialogs(page, stage="post_load"))
             self.assertEqual(closed, 1)
             self.assertIn("dismissed 1 obstruction dialog(s) [post_load]", fake_out.getvalue())
-        self.assertEqual(page.evaluate.call_count, 1)
+        self.assertEqual(page.evaluate.call_count, 2)
 
         # Default stage and non-callable or empty object returns 0 without raising
+        page.evaluate = AsyncMock(side_effect=[1, 0])
         with patch("sys.stdout", new_callable=io.StringIO) as fake_out2:
             closed_default = asyncio.run(dismiss_obstructing_dialogs(page))
             self.assertEqual(closed_default, 1)

@@ -499,7 +499,9 @@ class ProviderEvidenceTests(unittest.TestCase):
         class Fake404Page:
             def __init__(self):
                 self.url = "https://wb.404-found.uk/hb/me"
-                self.evaluate = AsyncMock(return_value=1)
+                # 2026-12-31 c04a08a 起 dismiss_obstructing_dialogs 会循环 evaluate
+                # 处理叠层弹窗（count==0 即停）；模拟第一遍关 1 个、第二遍归零。
+                self.evaluate = AsyncMock(side_effect=[1, 0])
 
         page = Fake404Page()
         with patch.object(module, "_dismiss_404api_announcements", new_callable=AsyncMock) as mock_404, \
@@ -510,7 +512,7 @@ class ProviderEvidenceTests(unittest.TestCase):
             self.assertEqual(total, 3)
             mock_404.assert_called_once_with(page)
             mock_tab.assert_called_once_with(page)
-            page.evaluate.assert_called_once()
+            self.assertEqual(page.evaluate.call_count, 2)
 
     def test_activate_404api_checkin_tab_clicks_tab_when_cta_hidden(self):
         """_activate_404api_checkin_tab clicks the 签到与账本 tab when no visible
