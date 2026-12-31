@@ -168,6 +168,7 @@ class TestNotifyWithDynamicConfig(unittest.TestCase):
             req = mock_urlopen.call_args[0][0]
             self.assertEqual(req.headers["Authorization"], "Bearer test-alert-token")
             self.assertEqual(req.headers["X-alert-source"], "daily-checkin")
+            self.assertEqual(req.headers["User-agent"], "daily-checkin-notifier/1.0")
             payload = json.loads(req.data.decode("utf-8"))
             self.assertEqual(payload["source"], "daily-checkin")
             self.assertEqual(payload["rule"], "checkin_site_failed")

@@ -2470,6 +2470,80 @@ console.log(JSON.stringify({ closed, clicked }));
         self.assertEqual(out["closed"], 1)
         self.assertEqual(out["clicked"], ["我已阅读"])
 
+    @unittest.skipUnless(shutil.which("node"), "node required to execute _DIALOG_DISMISS_JS")
+    def test_dialog_dismiss_js_closes_xingchi_mark_read_and_keeps_real_captcha(self):
+        """2026-12-31 xingchi 实证: 含「群内不定期发放验证码」+「标记已读」的公告应关闭，
+        但真验证弹窗(请输入验证码 / input[name*=captcha])仍必须保留不关。"""
+        from checkin_runner import dom_helpers
+
+        js_fn = dom_helpers._DIALOG_DISMISS_JS
+        node_script = """
+const fn = __JS_FN__;
+const clicked = [];
+function makeDialog(text, btnLabel, hasCaptchaInput) {
+  const btn = {
+    disabled: false,
+    innerText: btnLabel,
+    textContent: btnLabel,
+    attrs: {},
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    removeAttribute(k) { delete this.attrs[k]; },
+    click() { clicked.push(text.slice(0, 8) + ':' + btnLabel); },
+  };
+  return {
+    attrs: { role: 'dialog' },
+    innerText: text,
+    textContent: text,
+    getAttribute(k) { return this.attrs[k] ?? null; },
+    setAttribute(k, v) { this.attrs[k] = String(v); },
+    getBoundingClientRect() { return { width: 420, height: 320 }; },
+    querySelector(sel) {
+      if (hasCaptchaInput && sel.includes('captcha')) return {};
+      return null;
+    },
+    querySelectorAll(sel) {
+      if (sel.includes('button')) return [btn];
+      return [];
+    },
+  };
+}
+const promo = makeDialog('欢迎来到星驰 群内不定期发放验证码', '标记已读', false);
+const realCap = makeDialog('请输入验证码以继续', '确定', false);
+const widgetCap = makeDialog('请完成验证', '确定', true);
+global.window = {
+  getComputedStyle() { return { display: 'block', visibility: 'visible', opacity: '1', pointerEvents: 'auto' }; },
+};
+global.Event = class { constructor(type) { this.type = type; } };
+global.document = {
+  querySelectorAll(sel) {
+    if (sel.includes('[role="dialog"]')) return [promo, realCap, widgetCap];
+    return [];
+  },
+};
+const closed = fn();
+console.log(JSON.stringify({ closed, clicked }));
+""".replace("__JS_FN__", js_fn)
+        proc = subprocess.run(["node", "-e", node_script], capture_output=True, text=True, check=True)
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["closed"], 1)
+        self.assertEqual(out["clicked"], ["欢迎来到星驰 群:标记已读"])
+
+    def test_dismiss_obstructing_dialogs_loops_for_chained_modals(self):
+        import asyncio
+        from checkin_runner import dom_helpers
+
+        seq = iter([1, 1, 0])
+
+        class FakePage:
+            url = "https://xingchiapi.com/dashboard"
+
+            async def evaluate(self, _js):
+                return next(seq)
+
+        with mock.patch.object(dom_helpers.asyncio, "sleep", mock.AsyncMock()):
+            total = asyncio.run(dom_helpers.dismiss_obstructing_dialogs(FakePage(), stage="chain"))
+        self.assertEqual(total, 2)
+
     def test_yaml_catvideo_matches_builtin(self):
         import yaml
         m = self.m

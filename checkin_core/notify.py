@@ -189,6 +189,7 @@ def delegate_failures_to_agent(
             "Content-Type": "application/json",
             "Authorization": f"Bearer {token}",
             "X-Alert-Source": "daily-checkin",
+            "User-Agent": "daily-checkin-notifier/1.0",
         },
         method="POST",
     )

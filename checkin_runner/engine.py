@@ -1142,7 +1142,8 @@ async def legacy_checkin_on_page(
                         # login surface it's genuinely auth; else the site has
                         # no check-in feature (fall through to no_button).
                         preview = await page_text(page, 240)
-                        if looks_logged_out(preview):
+                        cur_u = await page_url(page)
+                        if looks_logged_out(preview) or is_auth_page_url(cur_u):
                             return fail_result("auth_required",
                                                detail=sso_fail_msg(sso_retry or "unknown"),
                                                adapter=kind)
@@ -1184,7 +1185,7 @@ async def legacy_checkin_on_page(
                     # auth_required only when the page genuinely shows a login
                     # surface; otherwise it's a dead/no-SSO page → keep the
                     # accurate no_button instead of misreporting auth_required.
-                    if looks_logged_out(await page_text(page, 240)):
+                    if looks_logged_out(await page_text(page, 240)) or is_auth_page_url(await page_url(page)):
                         return fail_result("auth_required",
                                            detail=sso_fail_msg(sso_retry or "no sso cta"),
                                            adapter=kind)
@@ -1211,9 +1212,16 @@ async def legacy_checkin_on_page(
                 if missing_feature:
                     reason, detail = missing_feature
                     return fail_result(reason, detail=detail, adapter=kind)
+                if is_auth_page_url(final_url := await page_url(page)):
+                    return fail_result(
+                        "auth_required",
+                        detail=f"redirected to auth page @ {final_url}",
+                        adapter=kind,
+                        stage="auth",
+                    )
                 return fail_result(
                     "no_button",
-                    detail=(preview[:80] or f"empty page @ {await page_url(page)}"),
+                    detail=(preview[:80] or f"empty page @ {final_url}"),
                     adapter=kind,
                 )
 

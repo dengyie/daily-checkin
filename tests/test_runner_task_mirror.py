@@ -377,6 +377,7 @@ class TestCliAndSummary(unittest.TestCase):
             src,
         )
         self.assertIn('or "pending") != "pending"', src)
+        self.assertIn('if is_auth_page_url(final_url := await page_url(page)):', src)
 
 
 if __name__ == "__main__":

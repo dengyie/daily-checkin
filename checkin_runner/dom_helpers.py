@@ -219,7 +219,7 @@ _DIALOG_DISMISS_JS = """() => {
     const hasActiveAction = actionBtns.some(b => {
       const t = (b.innerText || b.textContent || '').trim();
       return /^(立即签到|开始转动|今日签到|去签到|立即打卡|打卡|点击翻牌|开始抽签)$/.test(t) ||
-             (!/全部已读|我知道了|我已阅读|我已知悉|关闭|Close|Got it|确定|OK|我已确认|已确认/i.test(t) && /立即签到|开始转动|去签到/.test(t));
+             (!/全部已读|标记已读|我知道了|我已阅读|我已知悉|关闭|Close|Got it|确定|OK|我已确认|已确认/i.test(t) && /立即签到|开始转动|去签到/.test(t));
     });
     if (hasActiveAction) continue;
 
@@ -236,8 +236,10 @@ _DIALOG_DISMISS_JS = """() => {
     if (/翻牌|开宝箱|翻卡|点击翻牌|幸运大转盘/.test(text) && !looksAnnouncement) continue;
 
     // 4. 严禁关闭安全验证/人机验证/Turnstile/Captcha 验证弹窗
-    if (/安全验证|人机验证|验证码|Turnstile|hCaptcha|reCAPTCHA/i.test(text) ||
-        d.querySelector('[name="cf-turnstile-response"], iframe[src*="challenge"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]')) {
+    // 注意：公告正文可能出现「群内发放验证码/兑换码」等非验证语境（xingchi 2026-12-31 实证），
+    // 不再用裸词「验证码」误挡公告关闭；仅匹配明确的验证弹窗文案或真实验证控件/输入框。
+    if (/安全验证|人机验证|请输入验证码|图形验证码|短信验证码|滑动验证|拖动滑块|Turnstile|hCaptcha|reCAPTCHA/i.test(text) ||
+        d.querySelector('[name="cf-turnstile-response"], input[name*="captcha" i], iframe[src*="challenge"], iframe[src*="turnstile"], iframe[src*="hcaptcha"], iframe[src*="recaptcha"]')) {
       continue;
     }
 
@@ -268,7 +270,7 @@ _DIALOG_DISMISS_JS = """() => {
       btn = d.querySelector('button.absolute.top-2.right-2, button.absolute.top-3.right-3, button.absolute.top-4.right-4, button[class*="close"], button.close');
     }
 
-    const hasExplicitDismiss = /全部已读|我知道了|我已阅读|我已知悉|关闭|Close|我已确认|已确认/i.test(text) || (btn && /关闭|close|dismiss|确认|知道了/i.test((btn.getAttribute('aria-label')||'') + ' ' + (btn.getAttribute('title')||'') + ' ' + (btn.innerText||'')));
+    const hasExplicitDismiss = /全部已读|标记已读|我知道了|我已阅读|我已知悉|关闭|Close|我已确认|已确认/i.test(text) || (btn && /关闭|close|dismiss|确认|知道了|标记已读/i.test((btn.getAttribute('aria-label')||'') + ' ' + (btn.getAttribute('title')||'') + ' ' + (btn.innerText||'')));
 
     // 仅在具备真实关闭控件且符合公告特征或显式弹窗槽位时执行关闭
     if (btn && (looksAnnouncement || hasExplicitDismiss || (d.getAttribute('data-slot') === 'dialog-content') || (btn.getAttribute('data-slot') === 'dialog-close'))) {
@@ -551,16 +553,20 @@ async def dismiss_obstructing_dialogs(page, stage: str = "interaction") -> int:
         pass
 
     try:
-        raw = await page.evaluate(_DIALOG_DISMISS_JS)
-        count = int(raw) if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()) else 0
-        total_closed += count
+        for _ in range(4):
+            raw = await page.evaluate(_DIALOG_DISMISS_JS)
+            count = int(raw) if isinstance(raw, (int, float)) or (isinstance(raw, str) and raw.isdigit()) else 0
+            total_closed += count
+            if not count:
+                break
+            await asyncio.sleep(0.35)
     except Exception as dismiss_err:
         print(f"  ! dialog dismiss skipped: {dismiss_err}", flush=True)
         return total_closed
     if total_closed:
         stage_desc = f" [{stage}]" if stage else ""
         print(f"  dismissed {total_closed} obstruction dialog(s){stage_desc}", flush=True)
-        await asyncio.sleep(0.5)
+        await asyncio.sleep(0.25)
     return total_closed
 
 
