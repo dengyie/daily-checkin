@@ -1764,7 +1764,8 @@ class TestFengwindWindowGuard(unittest.TestCase):
     def test_pending_write_back_uses_only_if_not_done(self):
         """keep_pending 写回必须 only_if_not_done,绝不把已 done 的账本覆盖回 pending。"""
         src = runner_source()
-        line = 'set_task_result(today_str, name, "pending", only_if_not_done=True)'
+        # 2026-12-31 对齐 engine.py 现行 5 参签名（带 result.reason 原因落库）。
+        line = 'set_task_result(today_str, name, "pending", result.reason or "", only_if_not_done=True)'
         self.assertIn(line, src)
         self.assertIn("result.keep_pending", src)
 
