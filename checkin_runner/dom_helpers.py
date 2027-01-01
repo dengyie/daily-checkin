@@ -166,7 +166,13 @@ async def wait_cta_ready_if_disabled(
                     return ""
             except Exception:
                 return ""
-            return "INTERACTIVE" if await captcha_blocking(page) else ""
+            still_blocked = await captcha_blocking(page)
+            if not still_blocked:
+                try:
+                    still_blocked = (await cf_solver.awaiting_token(page)) == "widget"
+                except Exception:
+                    still_blocked = False
+            return "INTERACTIVE" if still_blocked else ""
         if probe == "none" and time.monotonic() >= non_ts_deadline:
             break
         await asyncio.sleep(0.5)

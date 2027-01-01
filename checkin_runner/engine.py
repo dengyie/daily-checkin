@@ -450,7 +450,7 @@ async def _click_cta_and_confirm(
                 disarm_checkin_response_watcher(page, watcher)
                 return fail_result(
                     "interactive",
-                    detail="captcha blocks check-in after click",
+                    detail=f"captcha blocks check-in after click{cf_solver.detail_suffix(page)}",
                     adapter=kind, action=action,
                 )
         text2 = await page_text(page, 900)
@@ -507,7 +507,7 @@ async def _click_cta_and_confirm(
         disarm_checkin_response_watcher(page, watcher)
         return fail_result(
             "interactive",
-            detail="captcha still blocks check-in after recovery",
+            detail=f"captcha still blocks check-in after recovery{cf_solver.detail_suffix(page)}",
             adapter=kind, action=action,
         )
     post_block = classify_page_block(text3, await page_url(page))
@@ -1161,9 +1161,11 @@ async def legacy_checkin_on_page(
                         if missing_feature:
                             reason, detail = missing_feature
                             return fail_result(reason, detail=detail, adapter=kind)
+                        if not preview:
+                            return await _empty_page_no_button_result(page, await page_url(page), kind)
                         return fail_result(
                             "no_button",
-                            detail=(preview[:80] or f"empty page @ {await page_url(page)}"),
+                            detail=preview[:80],
                             adapter=kind,
                         )
                     # sso_retry != "OK": dispatch every real status from
@@ -1219,9 +1221,11 @@ async def legacy_checkin_on_page(
                         adapter=kind,
                         stage="auth",
                     )
+                if not preview:
+                    return await _empty_page_no_button_result(page, final_url, kind)
                 return fail_result(
                     "no_button",
-                    detail=(preview[:80] or f"empty page @ {final_url}"),
+                    detail=preview[:80],
                     adapter=kind,
                 )
 
@@ -1239,6 +1243,48 @@ async def legacy_checkin_on_page(
             action=action,
             stage="execution" if action is None else "confirm",
         )
+
+
+async def _empty_page_no_button_result(page, final_url: str, kind: str) -> CheckinResult:
+    """Empty shell fallback: probe same-origin /api/status once to catch origin 5xx/52x."""
+    try:
+        status_code = await asyncio.wait_for(
+            page.evaluate(
+                """async () => {
+                    const ctrl = new AbortController();
+                    const t = setTimeout(() => ctrl.abort(), 25000);
+                    try {
+                        const r = await fetch('/api/status', {
+                            credentials: 'same-origin',
+                            signal: ctrl.signal,
+                        });
+                        return r.status;
+                    } catch (_) {
+                        return 0;
+                    } finally {
+                        clearTimeout(t);
+                    }
+                }"""
+            ),
+            timeout=26.0,
+        )
+    except Exception:
+        status_code = 0
+    if isinstance(status_code, (int, float)) and int(status_code) in {
+        502, 503, 504, 520, 521, 522, 523, 524, 525, 526, 530,
+    }:
+        code = int(status_code)
+        return fail_result(
+            "upstream_unavailable",
+            detail=f"empty page (api/status HTTP {code}) @ {final_url}",
+            adapter=kind,
+            stage="upstream",
+        )
+    return fail_result(
+        "no_button",
+        detail=f"empty page @ {final_url}",
+        adapter=kind,
+    )
 
 
 def _result_stage(result: CheckinResult) -> str:

@@ -2395,6 +2395,105 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         self.assertIn("http/https", out.detail)
         self.assertEqual(solve_mock.await_count, 0)
 
+    def test_post_click_wait_returns_interactive_when_lazy_modal_times_out(self):
+        """2027-01-01/02 cron 实证: New API 懒加载 Turnstile 弹窗 captcha_blocking=False,
+        超时退出时旧逻辑只看 captcha_blocking → 假报已清除(None + ok=True), 引致
+        engine 重复点击 CTA 撞 120s timeout 或误报 no_confirm。"""
+        import asyncio
+        import time
+        from unittest import mock
+        from checkin_runner import confirm
+
+        page = _HookPage()
+        clock = {"now": 0.0}
+        skipped = cf_solver.SolverOutcome("skipped", "turnstile", "breaker open (pigeonw_http_error)")
+
+        async def _sleep(_s):
+            clock["now"] += 2.0
+
+        with (
+            solver_env(CF_SOLVER_PROXY="http://same-exit:1", CF_SOLVER_PASSIVE_WAIT_S=0.0),
+            _modal_not_blocking(),
+            mock.patch.object(confirm, "page_text", mock.AsyncMock(return_value="")),
+            mock.patch.object(cf_solver, "solve_page_turnstile", mock.AsyncMock(return_value=skipped)),
+            mock.patch.object(cf_solver, "settle_if_pending", mock.AsyncMock()) as settle,
+            mock.patch.object(confirm.time, "monotonic", side_effect=lambda: clock["now"]),
+            mock.patch("asyncio.sleep", _sleep),
+        ):
+            asyncio.run(cf_solver.note_cta_click(page))
+            page.state["widgets"].append(_widget(seq=1))
+            result = asyncio.run(confirm.wait_out_captcha(page, max_s=3.0, after_click=True))
+        self.assertEqual(result, "INTERACTIVE")
+        settle.assert_any_await(page, ok=False)
+
+    def test_wait_cta_ready_returns_interactive_when_awaiting_token_remains(self):
+        """dom_helpers.wait_cta_ready_if_disabled 在 wait_out_captcha 返回后仍 awaiting_token
+        时必须返回 INTERACTIVE, 不能只看 captcha_blocking 放行点击。"""
+        import asyncio
+        from unittest import mock
+        from checkin_runner import dom_helpers
+
+        class _Btn:
+            async def is_disabled(self):
+                return True
+
+        page = _HookPage(widgets=[_widget(seq=1)])
+        with (
+            solver_env(CF_SOLVER_PROXY="http://same-exit:1"),
+            mock.patch.object(dom_helpers, "already_done", mock.AsyncMock(return_value="")),
+            mock.patch.object(dom_helpers, "captcha_blocking", mock.AsyncMock(return_value=False)),
+            mock.patch.object(dom_helpers, "wait_out_captcha", mock.AsyncMock(return_value=None)),
+            mock.patch.object(dom_helpers.cf_solver, "awaiting_token", mock.AsyncMock(return_value="widget")),
+            mock.patch.object(page, "evaluate", mock.AsyncMock(return_value="none")),
+        ):
+            res = asyncio.run(dom_helpers.wait_cta_ready_if_disabled(page, _Btn(), []))
+        self.assertEqual(res, "INTERACTIVE")
+
+    def test_postclick_recovery_returns_interactive_when_lazy_modal_still_awaiting(self):
+        """engine._click_cta_and_confirm 在 wait_out_captcha 返回 INTERACTIVE 后
+        应立即返回 FAIL:interactive(带 cf-solver 备注), 不应重载或重试 CTA 拖满 120s。"""
+        import asyncio
+        from unittest import mock
+        from checkin_core.models import ActionEvidence
+
+        page = _HookPage()
+        adapter = engine.SiteAdapter(
+            "guxiaomo", "https://api.guxiaomo.site/wallet", kind="browser",
+            sign_selectors=['button:has-text("立即签到")'], already_selectors=[],
+        )
+
+        class _Btn:
+            async def click(self, **_k):
+                return None
+
+        async def _sleep(_s):
+            return None
+
+        with (
+            solver_env(CF_SOLVER_PROXY="http://same-exit:1"),
+            mock.patch.object(engine, "wait_turnstile_token", mock.AsyncMock(return_value=True)),
+            mock.patch.object(engine, "dismiss_obstructing_dialogs", mock.AsyncMock()),
+            mock.patch.object(engine, "arm_checkin_response_watcher", mock.AsyncMock(return_value=None)),
+            mock.patch.object(engine, "disarm_checkin_response_watcher"),
+            mock.patch.object(engine, "page_text", mock.AsyncMock(return_value="每日签到")),
+            mock.patch.object(engine, "already_done", mock.AsyncMock(return_value="")),
+            mock.patch.object(engine, "_postclick_blocked", mock.AsyncMock(return_value=True)),
+            mock.patch.object(engine, "wait_out_captcha", mock.AsyncMock(return_value="INTERACTIVE")),
+            mock.patch.object(engine, "wait_for_any_visible", mock.AsyncMock(return_value=(None, ""))) as rescan,
+            mock.patch("asyncio.sleep", _sleep),
+        ):
+            cf_solver._note(page, "skipped: breaker open (pigeonw_http_error)")
+            res = asyncio.run(
+                engine._click_cta_and_confirm(
+                    page, _Btn(), 'button:has-text("立即签到")', adapter,
+                    ActionEvidence(kind="dom_click", target="btn"),
+                )
+            )
+        self.assertFalse(res.ok)
+        self.assertEqual(res.reason, "interactive")
+        self.assertIn("breaker open", res.detail)
+        rescan.assert_not_awaited()
+
 
 if __name__ == "__main__":
     unittest.main()

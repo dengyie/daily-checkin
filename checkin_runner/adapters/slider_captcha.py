@@ -588,6 +588,13 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
         puzzle = ch_body.get("puzzle") if isinstance(ch_body.get("puzzle"), dict) else None
         nonce = ch_body.get("nonce") or ""
         if not ch_body.get("required") or not nonce or not puzzle:
+            provider = str(ch_body.get("provider") or "").strip().lower()
+            if provider == "turnstile":
+                return fail_result(
+                    "interactive",
+                    detail=f"challenge HTTP {ch.get('_http_status')} provider=turnstile (requires interactive verification)",
+                    adapter=kind, stage="protection",
+                )
             return fail_result(
                 "captcha_unavailable",
                 detail=f"challenge HTTP {ch.get('_http_status')} provider={ch_body.get('provider')}",
@@ -875,11 +882,37 @@ async def _91token_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
     if opened == "already":
         return confirmed_done_result("91token 今日已签到", adapter=kind)
     if opened != "ok":
-        return fail_result(
-            "no_confirm",
-            detail="91token 未铺出安全验证弹窗(会话失效或签到入口变更)",
-            adapter=kind, stage="ui",
-        )
+        cur_url = await page_url(page)
+        txt = await page_text(page, 600)
+        if is_auth_page_url(cur_url) or looks_logged_out(txt):
+            sso_status = await maybe_sso_if_needed(page, force=True, browser=browser)
+            if sso_status == "OK":
+                await asyncio.sleep(2.0)
+                if not await _91token_ensure_ui(page, site_url, adapter):
+                    return fail_result("cloudflare", adapter=kind)
+                opened = await _91token_open_slider(page)
+                if opened == "already":
+                    return confirmed_done_result("91token 今日已签到", adapter=kind)
+            elif sso_status == "CAPTCHA":
+                return fail_result(
+                    "interactive",
+                    detail="91token login page blocked by captcha",
+                    adapter=kind, stage="protection",
+                )
+            elif is_terminal_sso_failure(sso_status):
+                return result_from_sso_failure(sso_status, kind)
+            else:
+                return fail_result(
+                    "auth_required",
+                    detail=sso_fail_msg(sso_status or "redirected to auth page"),
+                    adapter=kind, stage="auth",
+                )
+        if opened != "ok":
+            return fail_result(
+                "no_confirm",
+                detail="91token 未铺出安全验证弹窗(会话失效或签到入口变更)",
+                adapter=kind, stage="ui",
+            )
 
     last_err = ""
     for attempt in range(1, _91TOKEN_SLIDE_MAX_TRIES + 1):

@@ -543,7 +543,13 @@ async def wait_out_captcha(
             await asyncio.sleep(1.2)
     finally:
         _set_render_wait(False)
-    if await captcha_blocking(page):
+    still_awaiting = awaiting
+    if after_click and cf_solver.lazy_modal_enabled():
+        try:
+            still_awaiting = await cf_solver.awaiting_token(page, after_click=True)
+        except Exception:
+            pass
+    if await captcha_blocking(page) or still_awaiting == "widget":
         await cf_solver.settle_if_pending(page, ok=False)
         return "INTERACTIVE"
     if solved_seq is None:

@@ -3299,6 +3299,84 @@ class TestTianjiPacingAndPipiOpener(unittest.TestCase):
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.reason, "auth_required")
 
+    def test_91token_logged_out_attempts_sso_and_returns_auth_required(self):
+        """2027-01-02 live 实证: 91token /profile 跳 /sign-in?redirect=%2Fprofile,
+        旧逻辑不检查登录态/不触发 SSO, 直接误报 FAIL:no_confirm(未铺出安全验证弹窗)。"""
+        from checkin_runner.adapters import slider_captcha
+
+        adapter = self.m.resolve_site("91token", "https://91token.com/profile")
+
+        class FakePage:
+            pass
+
+        sso_mock = mock.AsyncMock(return_value="NO_BUTTON")
+        with mock.patch.object(slider_captcha, "_91token_ensure_ui", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(slider_captcha, "_91token_open_slider", mock.AsyncMock(return_value="error")), \
+             mock.patch.object(slider_captcha, "page_url", mock.AsyncMock(return_value="https://91token.com/sign-in?redirect=%2Fprofile")), \
+             mock.patch.object(slider_captcha, "page_text", mock.AsyncMock(return_value="91Token 欢迎回来 使用 LinuxDO 继续")), \
+             mock.patch.object(slider_captcha, "maybe_sso_if_needed", sso_mock):
+            res = self.asyncio.run(slider_captcha._91token_checkin(FakePage(), adapter))
+
+        sso_mock.assert_awaited_once()
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "auth_required")
+
+    def test_liuguang_turnstile_provider_classified_as_interactive(self):
+        """2027-01-02 cron 实证: llmlux /api/security/captcha 改回 provider=turnstile,
+        旧逻辑误报 captcha_unavailable, 应如实归类为 interactive。"""
+        from checkin_runner.adapters import slider_captcha
+
+        adapter = self.m.resolve_site("liuguang", "https://llmlux.com/chat?view=assets")
+
+        async def fake_api(_page, path, method="GET", body=None):
+            if path == "/api/account/checkin":
+                return {"_http_status": 200, "body": {"checkedIn": False, "available": True, "balance": 3.5}}
+            if path == "/api/security/captcha":
+                return {"_http_status": 200, "body": {"required": True, "provider": "turnstile", "siteKey": "0x4AAA"}}
+            return {"_http_status": 500}
+
+        class FakePage:
+            pass
+
+        with mock.patch.object(slider_captcha, "_liuguang_ensure_page", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(slider_captcha, "_liuguang_api", fake_api):
+            res = self.asyncio.run(slider_captcha.liuguang_checkin(FakePage(), adapter))
+
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "interactive")
+        self.assertIn("provider=turnstile", res.detail)
+
+    def test_empty_page_with_upstream_522_is_classified_upstream_unavailable(self):
+        """2027-01-02 live 实证: AI 发财网 /dashboard 空壳(text_len=0) 而 /api/status=522,
+        旧逻辑误报 FAIL:no_button(empty page)。"""
+        from checkin_runner import engine
+
+        class FakePage:
+            async def evaluate(self, expr, *a, **k):
+                if "/api/status" in expr:
+                    return 522
+                return None
+
+        res = self.asyncio.run(
+            engine._empty_page_no_button_result(
+                FakePage(), "https://ai.facai.cloudns.org/dashboard", "newapi_profile"
+            )
+        )
+        self.assertEqual(res.status, "FAIL")
+        self.assertEqual(res.reason, "upstream_unavailable")
+        self.assertIn("HTTP 522", res.detail)
+
+        class OkPage:
+            async def evaluate(self, expr, *a, **k):
+                return 200
+
+        res_ok = self.asyncio.run(
+            engine._empty_page_no_button_result(
+                OkPage(), "https://example.com/dashboard", "newapi_profile"
+            )
+        )
+        self.assertEqual(res_ok.reason, "no_button")
+
 
 if __name__ == "__main__":
     unittest.main()
