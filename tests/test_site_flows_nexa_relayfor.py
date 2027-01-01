@@ -967,6 +967,16 @@ class TestRelayForLoanCycle(unittest.TestCase):
         # 唯一结清态: 可见 + 明确「已还清」
         self.assertTrue(f({"present": True, "hidden": False, "remaining": "已还清"}))
 
+    def test_token_loan_card_unavailable_rule_matrix(self):
+        """2027-01-01 实证: 余额 >$10 时词元贷卡片显示「暂不可借」且签到还款按钮 hidden/disabled → not_due。"""
+        f = self.m._relayfor_card_unavailable
+        self.assertFalse(f(None))
+        self.assertFalse(f({"present": False, "hidden": False, "hint": "暂不可借", "checkinHiddenOrDisabled": True}))
+        self.assertFalse(f({"present": True, "hidden": True, "hint": "暂不可借", "checkinHiddenOrDisabled": True}))
+        self.assertFalse(f({"present": True, "hidden": False, "hint": "暂不可借", "checkinHiddenOrDisabled": False}))
+        self.assertFalse(f({"present": True, "hidden": False, "hint": "", "checkinHiddenOrDisabled": True}))
+        self.assertTrue(f({"present": True, "hidden": False, "hint": "暂不可借", "checkinHiddenOrDisabled": True}))
+
     def test_token_loan_hidden_card_end_to_end_not_already(self):
         """端到端: 词元贷卡片隐藏(功能下线)且无借/还/活动按钮 → FAIL(no_button),绝不假 ALREADY.
 

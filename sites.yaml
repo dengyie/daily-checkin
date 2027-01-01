@@ -2446,3 +2446,19 @@ sites:
     already:
       - 'text=已到账'
       - 'text=余额已满'
+  # capgate(CapGate / solver.404xyz.xyz)—— 2027-01-01 接入,mac 节点
+  # (9222 已登录 mango · Asia/Shanghai)。标准 LinuxDo 授权登录(/login)。
+  # 签到入口 /dashboard 按钮「签到领取 1–10 点」→ POST /dashboard/checkin (303)
+  # → 按钮变 disabled「今日已签到 · +N 点」+ toast「签到成功，获得 N 点。」。
+  # 2027-01-01 实测首签成功 +10 点(余额 0 → 10 点)。走通用 browser 通道。
+  - name: 'capgate'
+    url: https://solver.404xyz.xyz/dashboard
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - 'button:has-text("签到领取 1–10 点")'
+      - 'button:has-text("签到领取")'
+    already:
+      - 'button[disabled]:has-text("今日已签到")'
+      - 'text=今日已签到'
+      - 'text=签到成功'

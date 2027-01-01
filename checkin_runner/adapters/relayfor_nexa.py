@@ -24,6 +24,7 @@ from checkin_runner.models import (
     SiteAdapter,
     fail_result,
     ok_result,
+    pending_result,
 )
 from checkin_runner.accounts import (
     get_account_credential,
@@ -238,6 +239,32 @@ def _relayfor_card_settled(card_payload) -> bool:
     if card_payload.get("hidden"):
         return False
     return "已还清" in (card_payload.get("remaining") or "")
+
+
+def _relayfor_card_unavailable(card_payload) -> bool:
+    """词元贷卡片可见且明确提示「暂不可借」（如余额超 $10 新借上限、无待还），
+    归 pending/not_due 而非 no_button。"""
+    if not card_payload or not isinstance(card_payload, dict):
+        return False
+    if not card_payload.get("present") or card_payload.get("hidden"):
+        return False
+    hint = (card_payload.get("hint") or "").strip()
+    return "暂不可借" in hint and bool(card_payload.get("checkinHiddenOrDisabled", True))
+
+
+_RELAYFOR_CARD_PROBE_JS = """() => {
+    const card = document.querySelector("[data-token-loan-card]");
+    const remaining = document.querySelector("[data-token-loan-remaining]");
+    const hint = card ? card.querySelector("[data-loan-hint]") : null;
+    const checkin = card ? card.querySelector("[data-token-loan-checkin]") : null;
+    return {
+        present: Boolean(card),
+        hidden: card ? card.classList.contains("hidden") : false,
+        remaining: (remaining && remaining.textContent) || "",
+        hint: (hint && hint.textContent) || "",
+        checkinHiddenOrDisabled: !checkin || checkin.classList.contains("hidden") || Boolean(checkin.disabled),
+    };
+}"""
 
 
 async def _relayfor_pick_visible(page, sel: str):
@@ -899,16 +926,9 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
 
     # 9. 检查词元贷卡片是否已结清 (需卡片可见且有明确结清证据，hidden 说明功能下线而非当日已结清)
     card_settled = False
+    card_payload = None
     try:
-        card_payload = await page.evaluate("""() => {
-            const card = document.querySelector("[data-token-loan-card]");
-            const remaining = document.querySelector("[data-token-loan-remaining]");
-            return {
-                present: Boolean(card),
-                hidden: card ? card.classList.contains("hidden") : false,
-                remaining: (remaining && remaining.textContent) || "",
-            };
-        }""")
+        card_payload = await page.evaluate(_RELAYFOR_CARD_PROBE_JS)
         card_settled = _relayfor_card_settled(card_payload)
     except Exception:
         card_settled = False
@@ -923,6 +943,12 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
             post_state="DONE",
             transition="NONE",
             attribution="precheck",
+        )
+    if _relayfor_card_unavailable(card_payload):
+        return pending_result(
+            "not_due",
+            detail="relayfor 词元贷暂不可借（余额超上限或暂不符合新借条件）",
+            adapter=kind,
         )
 
     # 9.5 会话过期守门:2026-11-28 实证,LinuxDO SSO 会话逸出时站点落在
@@ -1004,15 +1030,7 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
                     attribution="runner",
                 )
             try:
-                card_payload = await page.evaluate("""() => {
-                    const card = document.querySelector("[data-token-loan-card]");
-                    const remaining = document.querySelector("[data-token-loan-remaining]");
-                    return {
-                        present: Boolean(card),
-                        hidden: card ? card.classList.contains("hidden") : false,
-                        remaining: (remaining && remaining.textContent) || "",
-                    };
-                }""")
+                card_payload = await page.evaluate(_RELAYFOR_CARD_PROBE_JS)
             except Exception:
                 card_payload = None
             if _relayfor_card_settled(card_payload):
@@ -1025,6 +1043,12 @@ async def relayfor_checkin(page, adapter, browser=None) -> CheckinResult:
                     post_state="DONE",
                     transition="NONE",
                     attribution="runner",
+                )
+            if _relayfor_card_unavailable(card_payload):
+                return pending_result(
+                    "not_due",
+                    detail="relayfor SSO 后词元贷暂不可借（余额超上限或暂不符合新借条件）",
+                    adapter=kind,
                 )
             return fail_result(
                 "auth_required",
