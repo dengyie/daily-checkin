@@ -1922,13 +1922,14 @@ sites:
       - 'text=已签到'
     prefer_catalog_url: true
 
-  # runtoken(www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入。New API 二开
+  # runtoken(runtk.pro, 原 www.runtoken.ai / RunToken 焕新版)—— 2026-11-29 接入,
+  # 2027-01-02 实证迁域名至 runtk.pro(旧站跳 /sign-in,新站已登录)。New API 二开
   # fork(checkin_enabled=true, linuxdo_oauth=true, turnstile_check=true 仅登录侧,
   # quota_per_unit=500000),9222 已登录 mango(uid=4816),不登记账密。签到入口
   # /wallet#daily-checkin「立即签到」→ POST /api/user/checkin(Bearer);已签文案
   # 「已签到今天 +$X」+ 按钮 disabled。通用 browser 通道。
   - name: 'runtoken'
-    url: https://www.runtoken.ai/wallet#daily-checkin
+    url: https://runtk.pro/wallet#daily-checkin
     kind: browser
     signs:
       # :not([disabled]) 与 apikey.casa/qulink 先例对齐（2026-11-30 review F7）：
