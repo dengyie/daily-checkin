@@ -1225,6 +1225,173 @@ async def _self_mint(
         await _close_mint_tab(tab_id)
 
 
+async def solve_turnstile_sitekey(
+    page,
+    url: str,
+    sitekey: str,
+    *,
+    action: str = "",
+    cdata: str = "",
+    stage: str = "api",
+) -> tuple[str, str]:
+    """为 API 型站点（无页面 widget，如 liuguang）求一枚 Turnstile token。
+
+    顺序与 solve_page_turnstile 一致：自铸（免费、同浏览器）→ 付费站兜底。
+    不经过 DOM 挂钩回填，直接返回 ``(token, note)``。
+    """
+    kind = "turnstile"
+    if not active():
+        return "", "disabled"
+    state = _page_state(page)
+    if state.attempts >= MAX_ATTEMPTS_PER_PAGE:
+        return "", "already attempted on this page"
+    clean_url = _clean_url(url)
+    if not clean_url.startswith(("http://", "https://")):
+        return "", f"url not http(s): {clean_url[:60]}"
+    if not sitekey:
+        return "", "missing sitekey"
+
+    station_block = _admit(kind) if enabled() else "station disabled"
+    if not self_mint_enabled():
+        self_block = "self-mint disabled"
+    elif not self_mint_available():
+        self_block = "self-mint unavailable (patchright not installed)"
+    else:
+        self_block = _admit_self_mint()
+    if station_block and self_block:
+        skip = station_block if enabled() else self_block
+        _note(page, f"skipped: {skip}")
+        return "", f"skipped: {skip}"
+
+    state.attempts += 1
+    started = time.monotonic()
+    token, data, source_note, err_detail, _retryable = await _acquire_turnstile_token(
+        page,
+        clean_url,
+        sitekey,
+        action=action,
+        cdata=cdata,
+        stage=stage,
+        source_label="api",
+        self_block=self_block,
+    )
+    if not token:
+        return "", err_detail or source_note or "empty token"
+    _RUN.solved += 1
+    state.pending_verdict = True
+    elapsed = time.monotonic() - started
+    proxy = _cfg.CF_SOLVER_PROXY
+    if data:
+        detail = (
+            f"turnstile[{stage}] solved in {elapsed:.1f}s via api "
+            f"({data.get('_base', 'station')}, proxy={'yes' if proxy else 'node-default'})"
+            + (f"; {source_note}" if source_note else "")
+        )
+    else:
+        detail = f"turnstile[{stage}] solved in {elapsed:.1f}s via api ({source_note})"
+    _note(page, detail)
+    return token, detail
+
+
+async def _acquire_turnstile_token(
+    page,
+    url: str,
+    sitekey: str,
+    *,
+    action: str = "",
+    cdata: str = "",
+    stage: str = "post_click",
+    source_label: str = "hook",
+    self_block: str = "",
+) -> tuple[str, dict[str, Any], str, str, bool]:
+    """共享取 token 链：自铸（免费、同浏览器）→ 付费站兜底。
+
+    返回 ``(token, station_data, source_note, err_detail, retryable)``。
+    """
+    kind = "turnstile"
+    token = ""
+    source_note = ""
+
+    # ① 自铸：免费、同出口，排在付费站之前。
+    if self_mint_enabled():
+        if self_block:
+            source_note = f"self-mint skipped: {self_block}"
+            _note(page, f"turnstile[{stage}] {source_note}")
+        else:
+            _RUN.self_calls += 1
+            print(
+                f"  cf-solver: turnstile[{stage}] → self-mint (sitekey={sitekey[:8]}…, "
+                f"host={urlsplit(url).netloc})",
+                flush=True,
+            )
+            _charge_begin(page)
+            try:
+                async with _self_mint_lock():
+                    token, mint_note = await _self_mint(page, url, sitekey, action=action, cdata=cdata)
+                try:
+                    await asyncio.wait_for(page.bring_to_front(), timeout=3.0)
+                except Exception:
+                    pass
+            finally:
+                _charge_end(page)
+            if token:
+                _RUN.self_ok += 1
+                _RUN.consecutive_self_failures = 0
+                source_note = f"self-mint, {mint_note}"
+            else:
+                source_note = f"self-mint failed: {mint_note}"
+                if mint_note not in (_SELF_MINT_NO_CONTEXT, _SELF_MINT_NO_DRIVER):
+                    _RUN.consecutive_self_failures += 1
+                    if (_RUN.consecutive_self_failures >= _cfg.CF_SELF_MINT_BREAKER
+                            and not _RUN.self_breaker_reason):
+                        _RUN.self_breaker_reason = (
+                            f"{_RUN.consecutive_self_failures} consecutive self-mint failures"
+                        )
+                        print(
+                            f"  cf-solver: self-mint breaker open — {_RUN.self_breaker_reason}",
+                            flush=True,
+                        )
+                _note(page, f"turnstile[{stage}] {source_note}")
+
+    # ② 付费站（自铸没出 token 才走）。
+    data: dict[str, Any] = {}
+    proxy = _cfg.CF_SOLVER_PROXY
+    if not token:
+        if not enabled():
+            return "", data, source_note, f"{source_note}; station disabled", True
+        skip = _admit(kind)
+        if skip:
+            _note(page, f"skipped: {skip}")
+            return "", data, source_note, f"{source_note}; skipped: {skip}", True
+        _RUN.calls += 1
+        print(
+            f"  cf-solver: turnstile[{stage}] → station (sitekey={sitekey[:8]}…, "
+            f"source={source_label}, proxy={'yes' if proxy else 'node-default'})",
+            flush=True,
+        )
+        try:
+            _charge_begin(page)
+            try:
+                data = await solve(
+                    kind, url, sitekey=sitekey, action=action, cdata=cdata, proxy=proxy,
+                )
+            finally:
+                _charge_end(page)
+        except (CFSolverError, asyncio.TimeoutError) as exc:
+            exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
+            detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
+            _note(page, detail)
+            _record_station_failure(exc_kind, detail)
+            return "", data, source_note, detail, bool(getattr(exc, "retryable", True))
+
+        token = str(data.get("token") or "")
+        if token:
+            _RUN.consecutive_station_failures = 0
+        elif not data:
+            _record_station_failure("empty_payload", "turnstile returned empty payload")
+    return token, data, source_note, "", True
+
+
 async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
     """给当前页面上最新的 Turnstile widget 求一个 token 并回调喂入应用。
 
@@ -1267,92 +1434,27 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
     action = str(widget.get("action") or "")
     cdata = str(widget.get("cdata") or "")
     started = time.monotonic()
-    token = ""
-    source_note = ""
-
-    # ① 自铸：免费、同出口，排在付费站之前。
-    if self_mint_enabled():
-        skip = self_block
-        if skip:
-            source_note = f"self-mint skipped: {skip}"
-            _note(page, f"turnstile[{stage}] {source_note}")
-        else:
-            _RUN.self_calls += 1
-            print(
-                f"  cf-solver: turnstile[{stage}] → self-mint (sitekey={sitekey[:8]}…, "
-                f"host={urlsplit(url).netloc})",
-                flush=True,
-            )
-            _charge_begin(page)
-            try:
-                async with _self_mint_lock():
-                    token, mint_note = await _self_mint(page, url, sitekey, action=action, cdata=cdata)
-                # 铸币页抢过前台；把站点页拉回来，别让它在后台被节流（rAF 暂停、定时器 1s）
-                try:
-                    await asyncio.wait_for(page.bring_to_front(), timeout=3.0)
-                except Exception:
-                    pass
-            finally:
-                _charge_end(page)
-            if token:
-                _RUN.self_ok += 1
-                _RUN.consecutive_self_failures = 0
-                source_note = f"self-mint, {mint_note}"  # 并入下面的 solved 备注，不单独记
-            else:
-                source_note = f"self-mint failed: {mint_note}"
-                if mint_note not in (_SELF_MINT_NO_CONTEXT, _SELF_MINT_NO_DRIVER):
-                    _RUN.consecutive_self_failures += 1
-                    if (_RUN.consecutive_self_failures >= _cfg.CF_SELF_MINT_BREAKER
-                            and not _RUN.self_breaker_reason):
-                        _RUN.self_breaker_reason = (
-                            f"{_RUN.consecutive_self_failures} consecutive self-mint failures"
-                        )
-                        print(
-                            f"  cf-solver: self-mint breaker open — {_RUN.self_breaker_reason}",
-                            flush=True,
-                        )
-                _note(page, f"turnstile[{stage}] {source_note}")
-
-    # ② 付费站（自铸没出 token 才走）。
-    data: dict[str, Any] = {}
+    token, data, source_note, err_detail, retryable = await _acquire_turnstile_token(
+        page,
+        url,
+        sitekey,
+        action=action,
+        cdata=cdata,
+        stage=stage,
+        source_label=str(widget.get("source") or "hook"),
+        self_block=self_block,
+    )
     proxy = _cfg.CF_SOLVER_PROXY
     if not token:
-        if not enabled():
+        if "skipped:" in err_detail and "station disabled" not in err_detail:
+            return SolverOutcome("skipped", kind, f"turnstile[{stage}] {err_detail}")
+        if "station disabled" in err_detail:
             return SolverOutcome(
-                "failed", kind, f"turnstile[{stage}] {source_note}; station disabled",
+                "failed", kind, f"turnstile[{stage}] {err_detail}",
                 elapsed_s=time.monotonic() - started, retryable=True,
             )
-        skip = _admit(kind)
-        if skip:
-            # 熔断 / 配额用尽要留痕：否则面板上只看到「白鸽没帮忙」，看不出是被闸挡了。
-            _note(page, f"skipped: {skip}")
-            return SolverOutcome("skipped", kind, f"turnstile[{stage}] {source_note}; skipped: {skip}")
-        _RUN.calls += 1
-        print(
-            f"  cf-solver: turnstile[{stage}] → station (sitekey={sitekey[:8]}…, "
-            f"source={widget.get('source')}, proxy={'yes' if proxy else 'node-default'})",
-            flush=True,
-        )
-        try:
-            _charge_begin(page)
-            try:
-                data = await solve(
-                    kind, url, sitekey=sitekey, action=action, cdata=cdata, proxy=proxy,
-                )
-            finally:
-                _charge_end(page)
-        except (CFSolverError, asyncio.TimeoutError) as exc:
-            exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
-            detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
-            _note(page, detail)
-            _record_station_failure(exc_kind, detail)
-            return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
-
-        token = str(data.get("token") or "")
-        if token:
-            _RUN.consecutive_station_failures = 0
-        elif not data:
-            _record_station_failure("empty_payload", "turnstile returned empty payload")
+        if err_detail:
+            return SolverOutcome("failed", kind, err_detail, retryable=retryable)
 
     # 只喂求解时选定的那个 widget（sitekey 是它的）；非挂钩来源没有 seq，走页面级回填。
     wanted = widget.get("seq") if isinstance(widget.get("seq"), int) else 0

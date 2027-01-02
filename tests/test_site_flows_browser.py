@@ -3323,7 +3323,7 @@ class TestTianjiPacingAndPipiOpener(unittest.TestCase):
 
     def test_liuguang_turnstile_provider_classified_as_interactive(self):
         """2027-01-02 cron 实证: llmlux /api/security/captcha 改回 provider=turnstile,
-        旧逻辑误报 captcha_unavailable, 应如实归类为 interactive。"""
+        solver 不可用时应如实归类为 interactive (而非 captcha_unavailable)。"""
         from checkin_runner.adapters import slider_captcha
 
         adapter = self.m.resolve_site("liuguang", "https://llmlux.com/chat?view=assets")
@@ -3339,12 +3339,50 @@ class TestTianjiPacingAndPipiOpener(unittest.TestCase):
             pass
 
         with mock.patch.object(slider_captcha, "_liuguang_ensure_page", mock.AsyncMock(return_value=True)), \
-             mock.patch.object(slider_captcha, "_liuguang_api", fake_api):
+             mock.patch.object(slider_captcha, "_liuguang_api", fake_api), \
+             mock.patch("checkin_runner.cf_solver.active", return_value=False):
             res = self.asyncio.run(slider_captcha.liuguang_checkin(FakePage(), adapter))
 
         self.assertEqual(res.status, "FAIL")
         self.assertEqual(res.reason, "interactive")
         self.assertIn("provider=turnstile", res.detail)
+
+    def test_liuguang_turnstile_solves_via_cf_solver_and_posts_checkin(self):
+        """liuguang 切至 provider=turnstile 且给出 siteKey 时, 应复用 cf_solver.solve_turnstile_sitekey
+        (自铸 → 付费站兜底) 取 token 后按前端契约 {nonce:'turnstile', ticket, randstr:'turnstile'} 提交。"""
+        from checkin_runner import cf_solver
+        from checkin_runner.adapters import slider_captcha
+
+        adapter = self.m.resolve_site("liuguang", "https://llmlux.com/chat?view=assets")
+        posted = []
+
+        async def fake_api(_page, path, method="GET", body=None):
+            if path == "/api/account/checkin" and method == "GET":
+                return {"_http_status": 200, "body": {"checkedIn": False, "available": True, "balance": 3.5}}
+            if path == "/api/security/captcha":
+                return {"_http_status": 200, "body": {"required": True, "provider": "turnstile", "siteKey": "0x4AAALIU"}}
+            if path == "/api/account/checkin" and method == "POST":
+                posted.append(body)
+                return {"_http_status": 200, "body": {"reward": 0.1, "balance": 3.6}}
+            return {"_http_status": 500}
+
+        class FakePage:
+            pass
+
+        solve_mock = mock.AsyncMock(return_value=("tok-liu-123", "self-mint, 1 click"))
+        settle_mock = mock.AsyncMock()
+        with mock.patch.object(slider_captcha, "_liuguang_ensure_page", mock.AsyncMock(return_value=True)), \
+             mock.patch.object(slider_captcha, "_liuguang_api", fake_api), \
+             mock.patch.object(cf_solver, "active", return_value=True), \
+             mock.patch.object(cf_solver, "solve_turnstile_sitekey", solve_mock), \
+             mock.patch.object(cf_solver, "settle_if_pending", settle_mock):
+            res = self.asyncio.run(slider_captcha.liuguang_checkin(FakePage(), adapter))
+
+        solve_mock.assert_awaited_once()
+        self.assertEqual(solve_mock.await_args.kwargs.get("action"), "checkin")
+        self.assertEqual(posted, [{"captcha": {"nonce": "turnstile", "ticket": "tok-liu-123", "randstr": "turnstile"}}])
+        self.assertEqual(res.status, "OK")
+        settle_mock.assert_awaited_once()
 
     def test_empty_page_with_upstream_522_is_classified_upstream_unavailable(self):
         """2027-01-02 live 实证: AI 发财网 /dashboard 空壳(text_len=0) 而 /api/status=522,

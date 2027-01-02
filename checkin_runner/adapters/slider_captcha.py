@@ -15,6 +15,7 @@ from datetime import datetime
 from urllib.parse import urlparse
 from checkin_core.models import ActionEvidence
 
+from checkin_runner import cf_solver
 from checkin_runner.config import (
     CDP_HTTP,
     CF_WAIT_S,
@@ -590,6 +591,32 @@ async def liuguang_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinR
         if not ch_body.get("required") or not nonce or not puzzle:
             provider = str(ch_body.get("provider") or "").strip().lower()
             if provider == "turnstile":
+                sitekey = str(ch_body.get("siteKey") or ch_body.get("sitekey") or "").strip()
+                if sitekey and cf_solver.active():
+                    tok, tok_note = await cf_solver.solve_turnstile_sitekey(
+                        page, site_url, sitekey, action="checkin", stage="api",
+                    )
+                    if tok:
+                        resp = await _liuguang_api(
+                            page,
+                            "/api/account/checkin",
+                            "POST",
+                            {
+                                "captcha": {
+                                    "nonce": "turnstile",
+                                    "ticket": tok,
+                                    "randstr": "turnstile",
+                                }
+                            },
+                        )
+                        res = _liuguang_slide_result(resp)
+                        await cf_solver.settle_if_pending(page, ok=res.ok)
+                        return res
+                    return fail_result(
+                        "interactive",
+                        detail=f"challenge HTTP {ch.get('_http_status')} provider=turnstile ({tok_note})",
+                        adapter=kind, stage="protection",
+                    )
                 return fail_result(
                     "interactive",
                     detail=f"challenge HTTP {ch.get('_http_status')} provider=turnstile (requires interactive verification)",
