@@ -3489,7 +3489,7 @@ class TestSitesYaml(unittest.TestCase):
 
     def test_liuguang_slidex_fallback_gating(self):
         """liuguang slidex 远端兜底三重门控(2026-11-25):CAPTCHA_RUN_KEY 未配
-        → 直接 False 落回本地;主备端点缺省 huawei .9 + mango2 .88;转发端口
+        → 直接 False 落回本地;主备端点缺省 huawei .9 + tencent-lh .1;转发端口
         19224(避开 z.ai 链路 19223)。远端失败绝不抛异常打断签到链路。
         语义契约(2026-11-25 review):code!=0 是业务失败 → 不试备端点;
         传输异常 → 试备端点;ws 获取先于转发端口绑定(失败不留端口残留)。"""
@@ -3501,7 +3501,7 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(r._LIUGUANG_SLIDEX_RELAY_PORT, 19224)
         self.assertEqual(
             r._liuguang_slidex_bases(),
-            ["http://10.144.144.9:8077", "http://10.144.144.88:8077"],
+            ["http://10.144.144.9:8077", "http://10.144.144.1:8077"],
         )
         old = {k: os.environ.get(k) for k in ("CAPTCHA_RUN_KEY", "CAPTCHA_RUN_BASE", "CAPTCHA_RUN_BACKUP")}
         try:

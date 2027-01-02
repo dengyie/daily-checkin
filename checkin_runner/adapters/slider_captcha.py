@@ -209,7 +209,7 @@ def _liuguang_slidex_key() -> str:
 
 def _liuguang_slidex_bases() -> list:
     base = os.environ.get("CAPTCHA_RUN_BASE", "").strip() or "http://10.144.144.9:8077"
-    backup = os.environ.get("CAPTCHA_RUN_BACKUP", "").strip() or "http://10.144.144.88:8077"
+    backup = os.environ.get("CAPTCHA_RUN_BACKUP", "").strip() or "http://10.144.144.1:8077"
     return [base, backup]
 
 
