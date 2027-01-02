@@ -1,0 +1,199 @@
+{
+  "schema_version": 1,
+  "base_plan": {
+    "version": 1,
+    "kind": "turnstile",
+    "enabled": true,
+    "mint_url": "https://site.example/",
+    "template": "implicit",
+    "widget": {
+      "sitekey": "1x00000000000000000000AA",
+      "action": "",
+      "cData": "",
+      "pageData": "",
+      "size": "normal",
+      "theme": "auto",
+      "language": "auto",
+      "appearance": "always",
+      "execution": "render",
+      "retry": "auto",
+      "retryInterval": 8000
+    },
+    "exec": {
+      "budget_s": 60.0,
+      "settle_s": 6.0,
+      "click_interval_s": 6.0,
+      "max_clicks": 5,
+      "render_wait_frac": 0.7
+    },
+    "order": ["self_mint", "station"],
+    "ttl_s": 3600,
+    "source": "observed"
+  },
+  "cases": [
+    {
+      "id": "turnstile-default",
+      "station": {
+        "url": "https://site.example/login?next=home#form",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "table": {}
+      },
+      "expected_plan_patch": {},
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "clearance-preserves-path-not-query",
+      "station": {
+        "url": "https://site.example/auth/linuxdo?state=example#continue",
+        "sitekey": "",
+        "action": "",
+        "cdata": "",
+        "kind": "cf_clearance",
+        "raw_html": true,
+        "table": {"site.example": {"mint_url_path": "/wrong", "html": "<html>fixture</html>"}}
+      },
+      "allow_raw_html": true,
+      "expected_plan_patch": {
+        "kind": "cf_clearance",
+        "mint_url": "https://site.example/auth/linuxdo",
+        "widget": {"sitekey": ""},
+        "source": "default"
+      },
+      "expected_clean_patch": {"mint_url": "https://site.example/auth/linuxdo?state=example#continue"}
+    },
+    {
+      "id": "numeric-clamping",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "table": {"*": {
+          "exec": {"budget_s": 999, "settle_s": -1, "click_interval_s": 0.1, "max_clicks": 99, "render_wait_frac": 1.5},
+          "widget": {"retryInterval": 5},
+          "ttl_s": 1
+        }}
+      },
+      "expected_plan_patch": {
+        "exec": {"budget_s": 120.0, "settle_s": 0.0, "click_interval_s": 2.0, "max_clicks": 8, "render_wait_frac": 0.9},
+        "widget": {"retryInterval": 1000},
+        "ttl_s": 60
+      },
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "observed-and-nested-policy-precedence",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "checkin",
+        "cdata": "observed-data",
+        "kind": "turnstile",
+        "table": {
+          "*": {"widget": {"theme": "dark", "size": "compact"}, "exec": {"budget_s": 90}, "sitekey": "3x00000000000000000000FF"},
+          "site.example": {"widget": {"size": "flexible", "language": "zh-CN"}, "action": "policy", "cdata": "policy-data", "template": "explicit", "mint_url_path": "/mint", "order": ["station", "self_mint"]}
+        }
+      },
+      "expected_plan_patch": {
+        "mint_url": "https://site.example/mint",
+        "template": "explicit",
+        "widget": {"action": "checkin", "cData": "observed-data", "theme": "dark", "size": "flexible", "language": "zh-CN"},
+        "exec": {"budget_s": 90.0},
+        "order": ["station", "self_mint"]
+      },
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "malformed-policy-widget-falls-back",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "bad action!",
+        "cdata": "tab\there",
+        "kind": "turnstile",
+        "table": {"site.example": {"widget": "not-an-object", "template": "unknown", "mint_url_path": "//evil.example/"}}
+      },
+      "expected_plan_patch": {},
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "http-custom-port",
+      "station": {
+        "url": "http://site.example:8080/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "table": {}
+      },
+      "expected_plan_patch": {"mint_url": "http://site.example:8080/"},
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "raw-html-station-gate-closed",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "raw_html": false,
+        "table": {"site.example": {"html": "<html>fixture</html>"}}
+      },
+      "allow_raw_html": true,
+      "expected_plan_patch": {},
+      "expected_clean_patch": {}
+    },
+    {
+      "id": "raw-html-runner-gate-closed",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "raw_html": true,
+        "table": {"site.example": {"html": "<html>fixture</html>"}}
+      },
+      "allow_raw_html": false,
+      "expected_plan_patch": {"html": "<html>fixture</html>"},
+      "expected_clean_patch": {},
+      "expected_clean_absent": ["html"]
+    },
+    {
+      "id": "raw-html-both-gates-open",
+      "station": {
+        "url": "https://site.example/login",
+        "sitekey": "1x00000000000000000000AA",
+        "action": "",
+        "cdata": "",
+        "kind": "turnstile",
+        "raw_html": true,
+        "table": {"site.example": {"html": "<html>fixture</html>"}}
+      },
+      "allow_raw_html": true,
+      "expected_plan_patch": {"html": "<html>fixture</html>"},
+      "expected_clean_patch": {}
+    }
+  ],
+  "runner_mutations": [
+    {"id": "reject-scheme-mismatch", "case": "turnstile-default", "patch": {"mint_url": "http://site.example/"}, "accepted": false},
+    {"id": "reject-port-mismatch", "case": "turnstile-default", "patch": {"mint_url": "https://site.example:8443/"}, "accepted": false},
+    {"id": "reject-host-mismatch", "case": "turnstile-default", "patch": {"mint_url": "https://evil.example/"}, "accepted": false},
+    {"id": "reject-custom-port-missing", "case": "http-custom-port", "patch": {"mint_url": "http://site.example/"}, "accepted": false},
+    {"id": "reject-userinfo", "case": "turnstile-default", "patch": {"mint_url": "https://user@site.example/"}, "accepted": false},
+    {"id": "reject-widget-shape", "case": "turnstile-default", "patch": {"widget": []}, "accepted": false},
+    {"id": "reject-sitekey", "case": "turnstile-default", "patch": {"widget": {"sitekey": "short"}}, "accepted": false},
+    {"id": "reject-action", "case": "turnstile-default", "patch": {"widget": {"action": "bad action!"}}, "accepted": false},
+    {"id": "reject-cdata", "case": "turnstile-default", "patch": {"widget": {"cData": "tab\there"}}, "accepted": false},
+    {"id": "reject-widget-enum", "case": "turnstile-default", "patch": {"widget": {"size": "huge"}}, "accepted": false},
+    {"id": "reject-exec-string", "case": "turnstile-default", "patch": {"exec": {"budget_s": "60"}}, "accepted": false},
+    {"id": "reject-unknown-version", "case": "turnstile-default", "patch": {"version": 2}, "accepted": false},
+    {"id": "accept-explicit-default-port", "case": "turnstile-default", "patch": {"mint_url": "https://site.example:443/"}, "accepted": true, "expected_clean_patch": {"mint_url": "https://site.example:443/"}},
+    {"id": "accept-clamped-exec", "case": "turnstile-default", "patch": {"exec": {"budget_s": 999, "settle_s": -1, "click_interval_s": 0, "max_clicks": 99, "render_wait_frac": 2}, "widget": {"retryInterval": 999999}, "template": "unknown"}, "accepted": true, "expected_clean_patch": {"exec": {"budget_s": 120.0, "settle_s": 0.0, "click_interval_s": 2.0, "max_clicks": 8, "render_wait_frac": 0.9}, "widget": {"retryInterval": 60000}, "template": "implicit"}}
+  ]
+}

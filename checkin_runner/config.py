@@ -135,7 +135,40 @@ def _cf_solver_knobs() -> dict[str, object]:
         "CF_SELF_MINT_BREAKER": int(os.environ.get("CF_SELF_MINT_BREAKER", "3")),
         # 每轮自铸次数上限（兜底：成败交替时熔断器不会触发，用总量封顶批次的额外耗时）。
         "CF_SELF_MINT_MAX_CALLS": int(os.environ.get("CF_SELF_MINT_MAX_CALLS", "12")),
+        # 自铸计划线上下发（2027-01-02）：合成页「画什么 / 在哪画 / 怎么点 / 某站要不要自铸 /
+        # 自铸与付费站谁先」由打码站 GET /v1/turnstile/mint-plan 下发（打码站 0.16.24），
+        # 改一处只发站端、两台 runner 不动；上面的 BUDGET / SETTLE 退为「站不可达时的内置默认」。
+        # remote = 先取线上 plan（站不可达 / 401 / 5xx / 坏 JSON / 校验失败一律回落内置默认），
+        # local = 强制不走线上（排查用）。取 plan 需要打码站 key；没 key 时自铸照常、只用本地默认。
+        "CF_SELF_MINT_PLAN": (os.environ.get("CF_SELF_MINT_PLAN", "remote").strip().lower() or "remote"),
+        # 单站取 plan 的超时（秒）：主备都慢时最多拖这么久（各自计）。
+        "CF_SELF_MINT_PLAN_TIMEOUT_S": float(os.environ.get("CF_SELF_MINT_PLAN_TIMEOUT_S", "3")),
+        # 自铸结果回报站端（POST /v1/turnstile/mint-report，fire-and-forget，不含 token / cookie /
+        # 账号，sitekey 只传前 8 位）：站端按 host 聚合并自动熔断常败的站。需要打码站 key。
+        "CF_SELF_MINT_REPORT": _flag("CF_SELF_MINT_REPORT", True),
+        # 是否接受站端下发的原始 HTML（默认 0：HTML 一律由本地模板 + 白名单生成）。只有站端
+        # SLIDEX_TURNSTILE_MINT_RAW_HTML=1 且这里也为 1 时 plan 里的 html 才会被 fulfill 到站点
+        # origin 下——开着等于「站被攻破 = 以任意签到站身份在本机真实 Chrome 执行 JS」。
+        "CF_SELF_MINT_ALLOW_RAW_HTML": _flag("CF_SELF_MINT_ALLOW_RAW_HTML", False),
+        # 上报里的 runner 标识（仅记录用，站端不读）：默认 daily-checkin/<短 sha>，
+        # DAILY_CHECKIN_RUNNER 覆盖（多机部署区分用）。
+        "RUNNER_TAG": _runner_tag(),
     }
+
+
+def _runner_tag() -> str:
+    """``daily-checkin/<短 sha>``；读不到 .git（打包部署 / 非 repo）就只报名字。"""
+    name = os.environ.get("DAILY_CHECKIN_RUNNER", "").strip()
+    if name:
+        return name[:64]
+    try:
+        git_dir = Path(__file__).resolve().parent.parent / ".git"
+        head = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if head.startswith("ref: "):
+            head = (git_dir / head[5:].strip()).read_text(encoding="utf-8").strip()
+        return f"daily-checkin/{head[:7]}" if head else "daily-checkin"
+    except Exception:
+        return "daily-checkin"
 
 
 globals().update(_cf_solver_knobs())

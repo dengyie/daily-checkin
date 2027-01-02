@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import time
 import unittest
+import urllib.parse
 import urllib.request
 from unittest import mock
 
@@ -57,10 +58,22 @@ def solver_env(**knobs):
         "CF_SELF_MINT_SETTLE_S": 0.0,
         "CF_SELF_MINT_BREAKER": 3,
         "CF_SELF_MINT_MAX_CALLS": 12,
+        # 自铸计划默认走内置默认、不回报：既有用例不能碰真打码站；线上 plan / 上报用例显式打开
+        # （TestSelfMintPlan）并打桩 _http_get_json / _http_post_json。
+        "CF_SELF_MINT_PLAN": "local",
+        "CF_SELF_MINT_PLAN_TIMEOUT_S": 3.0,
+        "CF_SELF_MINT_REPORT": False,
+        "CF_SELF_MINT_ALLOW_RAW_HTML": False,
         **knobs,
     }
     _MINT_BROWSER.opened_reset()
     _CLOSED_TABS.clear()
+    global _CLEARANCE_COOKIES
+
+    def _no_clearance(urls):
+        return []  # 每个用例的 profile 里默认没有 cf_clearance
+
+    _CLEARANCE_COOKIES = _no_clearance
     with mock.patch.dict(os.environ, _KEY), mock.patch.multiple(cfg, **attrs), \
             mock.patch.object(cf_solver, "_mint_browser", _fake_mint_browser), \
             mock.patch.object(cf_solver, "_patchright_factory", lambda: _fake_mint_browser), \
@@ -250,7 +263,6 @@ class TestStationClient(unittest.TestCase):
         self.assertEqual(calls[0][1]["proxy"], proxy)
 
     def test_transport_error_fails_over_to_standby(self):
-        page = _HookPage(widgets=[_widget()])
         down = cf_solver.CFSolverError("station unreachable", kind="network")
         with solver_env(), station([down, ok_body(token="t")]) as calls:
             data = asyncio.run(cf_solver.solve("turnstile", _URL, sitekey=_SITEKEY))
@@ -382,6 +394,42 @@ class TestStationClient(unittest.TestCase):
             self.assertEqual(cfg._cf_solver_knobs()["CF_SOLVER_BASES"], ("http://10.144.144.9:8077",))
 
 
+class TestStationRedirectBoundary(unittest.TestCase):
+    """重定向信任边界：打码站 key 只跟同 origin（scheme+主机+端口）的 3xx 走，其余拒绝跟随。"""
+
+    def _followed(self, old, new):
+        request = urllib.request.Request(old)
+        handler = cf_solver._SameHostRedirect()
+        return handler.redirect_request(request, None, 302, "Found", {}, new) is not None
+
+    def test_same_origin_redirect_is_followed(self):
+        self.assertTrue(self._followed("http://10.144.144.9:8077/v1/solve", "http://10.144.144.9:8077/v1/solve2"))
+        self.assertTrue(self._followed("https://a.example/x", "https://a.example:443/x"))  # 显式 443 = 默认端口
+        self.assertTrue(self._followed("https://A.example/x", "https://a.example/x"))  # 主机大小写不敏感
+
+    def test_cross_host_redirect_is_rejected(self):
+        self.assertFalse(self._followed("https://a.example/x", "https://b.example/x"))
+        self.assertFalse(self._followed("https://a.example/x", "https://a.example.evil/x"))
+        self.assertFalse(self._followed("http://10.144.144.9:8077/v1/solve", "http://10.144.144.1:8077/v1/solve"))
+
+    def test_https_downgrade_redirect_is_rejected(self):
+        # https→http：Authorization 会进明文，拒绝跟随（key 不落地）
+        self.assertFalse(self._followed("https://a.example/x", "http://a.example/x"))
+
+    def test_same_scheme_port_change_redirect_is_rejected(self):
+        # 同 scheme 换端口：key 会进同一台主机上的另一个服务，拒绝跟随
+        self.assertFalse(self._followed("http://a.example:8077/x", "http://a.example:9999/x"))
+        self.assertFalse(self._followed("https://a.example/x", "https://a.example:8443/x"))
+        self.assertFalse(self._followed("http://a.example/x", "http://a.example:8080/x"))
+
+    def test_http_to_https_upgrade_is_rejected(self):
+        # 升级也跨 origin：base 应直接配置最终 TLS 地址，不携 key 跟随到另一个服务
+        self.assertFalse(self._followed("http://a.example:8077/x", "https://a.example/x"))
+
+    def test_unparseable_port_redirect_is_rejected(self):
+        self.assertFalse(self._followed("https://a.example/x", "https://a.example:notaport/x"))
+
+
 class TestQuotaGuards(unittest.TestCase):
     def test_per_page_attempt_cap(self):
         page = _HookPage(widgets=[_widget()])
@@ -472,7 +520,8 @@ class TestQuotaGuards(unittest.TestCase):
         cf_solver.reset_run_state()
         self.assertEqual(cf_solver.run_stats(),
                          {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": "",
-                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": ""})
+                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": "",
+                          "plan_remote": 0, "plan_local": 0})
         self.assertEqual(cf_solver.notes_for(page), [])
 
 
@@ -572,6 +621,13 @@ class _MintContext:
         self.opened += 1
         return _LATEST_MINT
 
+    async def cookies(self, urls=None):
+        # 整页质询自铸靠它读 profile 里的 cf_clearance；由 _CLEARANCE_COOKIES 按用例脚本化
+        return list(_CLEARANCE_COOKIES(urls))
+
+
+_CLEARANCE_COOKIES = lambda urls: []  # noqa: E731 - solver_env 每次重置
+
 
 class _MintBrowser:
     """自铸专用 patchright 连接的 browser double（cf_solver._mint_browser 的桩返回它）。"""
@@ -645,8 +701,10 @@ class TestSelfMint(unittest.TestCase):
         self.assertTrue(mint.closed)  # 标签页必关
         self.assertEqual(_CLOSED_TABS, ["tab-1"])  # 且按 target id 兜底关闭
         self.assertTrue(page.front)  # 铸完把站点页拉回前台
-        self.assertIn("via callback (self-mint, 2 clicks)", outcome.detail)
+        self.assertIn("via callback (self-mint, 2 clicks [plan local])", outcome.detail)
         self.assertEqual(len(cf_solver.notes_for(page)), 1)  # 成功只记一条，不重复
+        # 没打码站 key 也有 plan 来源计数：内置默认
+        self.assertEqual((cf_solver.run_stats()["plan_remote"], cf_solver.run_stats()["plan_local"]), (0, 1))
 
     def test_synthetic_html_carries_escaped_sitekey_action_cdata(self):
         mint = _MintPage(token_now="t")
@@ -673,7 +731,7 @@ class TestSelfMint(unittest.TestCase):
             outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="pre_click"))
         self.assertTrue(outcome.ok, outcome.detail)
         self.assertEqual(mint.mouse.clicks, [])
-        self.assertIn("(self-mint, invisible)", outcome.detail)
+        self.assertIn("(self-mint, invisible [plan local])", outcome.detail)
         self.assertEqual(calls, [])
 
     def test_failure_falls_back_to_station_and_counts_charged_time(self):
@@ -893,7 +951,7 @@ class TestSelfMint(unittest.TestCase):
         self.assertTrue(outcome.ok, outcome.detail)
         self.assertEqual(mint.mouse.clicks, [])
         self.assertEqual(calls, [])
-        self.assertIn("(self-mint, invisible)", outcome.detail)
+        self.assertIn("(self-mint, invisible [plan local])", outcome.detail)
 
     def test_connect_failure_resets_driver_so_next_attempt_rebuilds_it(self):
         import types
@@ -961,6 +1019,624 @@ class TestSelfMint(unittest.TestCase):
         call.reset_mock()
         asyncio.run(cf_solver._close_mint_tab(""))  # 无 tab id 直接返回，不碰 CDP
         call.assert_not_called()
+
+    def test_open_mint_page_cancellation_closes_the_tab(self):
+        # 外层 wait_for 掐掉 _open_mint_page（取消也是退出路径之一）时，刚开出的铸币标签页
+        # 必须按 target id 收掉——tab_id 没交到调用方手里也不能丢。
+        # solver_env 会把 _open_mint_page 换成桩：进 with 前抓真实现来测。
+        real_open_mint_page = cf_solver._open_mint_page
+
+        async def slow_find(browser, tab_id):
+            await asyncio.sleep(30)
+
+        async def go():
+            task = asyncio.create_task(real_open_mint_page(_MINT_BROWSER))
+            await asyncio.sleep(0.05)  # 让它先拿到 tab id、挂进 find_temp_page
+            task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        with solver_env(), mock.patch.object(cdp, "silent_open_tab", mock.AsyncMock(return_value="tab-cancel-1")), \
+                mock.patch.object(cdp, "find_temp_page", slow_find):
+            asyncio.run(go())
+        self.assertEqual(_CLOSED_TABS, ["tab-cancel-1"])
+
+    def test_open_mint_page_missing_attach_closes_the_tab_and_raises(self):
+        # find_temp_page 返回 None（附着不上）：RuntimeError 之余标签页也要收掉
+        real_open_mint_page = cf_solver._open_mint_page
+
+        async def no_page(browser, tab_id):
+            return None
+
+        with solver_env(), mock.patch.object(cdp, "silent_open_tab", mock.AsyncMock(return_value="tab-gone")), \
+                mock.patch.object(cdp, "find_temp_page", no_page):
+            with self.assertRaises(RuntimeError):
+                asyncio.run(real_open_mint_page(_MINT_BROWSER))
+        self.assertEqual(_CLOSED_TABS, ["tab-gone"])
+
+
+# ── 自铸计划线上下发：runner 侧薄执行器 ──────────────────────────────────────
+
+
+@contextlib.contextmanager
+def plan_station(responses):
+    """桩掉 GET /v1/turnstile/mint-plan：``responses`` 按调用顺序消费（最后一个重复用）。"""
+    calls: list[str] = []
+
+    def fake_get(url, timeout):
+        calls.append(url)
+        item = responses[min(len(calls) - 1, len(responses) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with mock.patch.object(cf_solver, "_http_get_json", fake_get):
+        yield calls
+
+
+@contextlib.contextmanager
+def report_station(responses=None):
+    """桩掉 POST /v1/turnstile/mint-report，记录上报 body。"""
+    posts: list[dict] = []
+    responses = list(responses or [(202, {})])
+
+    def fake_post(url, payload, timeout):
+        posts.append({"url": url, **payload})
+        item = responses[min(len(posts) - 1, len(responses) - 1)]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    with mock.patch.object(cf_solver, "_http_post_json", fake_post):
+        yield posts
+
+
+def remote_plan_data(**patch):
+    """站端 mint-plan 的 ``data``（校验前原样）。嵌套 dict 按字段覆盖。"""
+    data = {
+        "version": 1, "enabled": True, "mint_url": "https://site.example/", "template": "implicit",
+        "widget": {"sitekey": _SITEKEY, "action": "checkin", "cData": "", "pageData": "",
+                   **cf_solver._PLAN_WIDGET_DEFAULTS},
+        "exec": {"budget_s": 5.0, "settle_s": 0.0, "click_interval_s": 2.0, "max_clicks": 5,
+                 "render_wait_frac": 0.7},
+        "order": ["self_mint", "station"], "ttl_s": 3600, "source": "observed",
+    }
+    for key, value in patch.items():
+        if isinstance(value, dict) and isinstance(data.get(key), dict):
+            data[key] = {**data[key], **value}
+        else:
+            data[key] = value
+    return data
+
+
+def cf_plan_data(**patch):
+    """站端 mint-plan 对整页质询的 ``data``：同 origin（mailhub），其余按 patch 覆盖。"""
+    return remote_plan_data(mint_url="https://mailhub.pigeonw.com/", **patch)
+
+
+def plan_response(data):
+    return 200, {"code": 0, "msg": "ok", "data": data}
+
+
+def _run_with_reports(page, stage="post_click"):
+    """跑一次求解并在同一事件循环里把在途上报送完（asyncio.run 退出会取消未完成任务）。"""
+    async def go():
+        outcome = await cf_solver.solve_page_turnstile(page, stage=stage)
+        await cf_solver._drain_mint_reports(5.0)
+        return outcome
+    return asyncio.run(go())
+
+
+_MAILHUB_OAUTH = "https://mailhub.pigeonw.com/auth/linuxdo"
+_SOCKS_RELAY = "socks5h://u:p@huawei-sg.example:20840"  # 12-14 给 turnstile 配的 SOCKS5 中继
+
+def _clearance_with_reports(page, url=_MAILHUB_OAUTH):
+    """跑一次整页质询求解并在同一事件循环里把在途上报送完。"""
+    async def go():
+        outcome = await cf_solver.solve_page_cf_clearance(page, url)
+        await cf_solver._drain_mint_reports(5.0)
+        return outcome
+    return asyncio.run(go())
+
+
+class TestSelfMintPlan(unittest.TestCase):
+    """自铸计划：线上大脑（打码站）+ 本地薄执行器；任何回落都等于线上化之前的行为。"""
+
+    def test_remote_plan_drives_the_mint_and_is_tagged_in_note(self):
+        mint = _MintPage(token_after_clicks=1)
+        page = _mint_page(mint)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(mint_url="https://site.example/login"))]) as gets, \
+                station([ok_body(token="paid")]) as calls:
+            outcome = _run_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(gets), 1)
+        self.assertTrue(gets[0].startswith("http://10.144.144.9:8077/v1/turnstile/mint-plan?"))
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(gets[0]).query))
+        self.assertEqual(query["url"], _URL)  # 观测值原样上报给站端
+        self.assertEqual(query["sitekey"], _SITEKEY)
+        self.assertEqual(query["action"], "checkin")
+        self.assertNotIn("runner", query)  # 站端 plan() 不读；部署信息不进 URL / 访问日志
+        self.assertEqual(mint.gotos, ["https://site.example/login"])  # 画在哪由 plan 决定
+        self.assertIn("(self-mint, 1 click [plan remote v1])", outcome.detail)
+        self.assertEqual(calls, [])
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["plan_remote"], stats["plan_local"], stats["self_ok"]), (1, 0, 1))
+        self.assertTrue(mint.closed)
+
+    def test_plan_fetch_fails_over_to_standby_station(self):
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([cf_solver.CFSolverError("down", kind="network"), plan_response(remote_plan_data())]) as gets:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(gets), 2)
+        self.assertIn("10.144.144.1", gets[1])
+        self.assertIn("[plan remote v1]", outcome.detail)
+        self.assertEqual(cf_solver.run_stats()["plan_remote"], 1)
+
+    def test_all_stations_down_falls_back_to_local_plan_and_still_mints(self):
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([cf_solver.CFSolverError("down", kind="network")]) as gets, station([ok_body(token="paid")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(gets), 2)
+        self.assertIn("(self-mint, invisible [plan local])", outcome.detail)
+        self.assertEqual(mint.gotos, ["https://site.example/"])  # 内置默认：origin 根路径
+        self.assertEqual(calls, [])
+        self.assertEqual(cf_solver.run_stats()["plan_local"], 1)
+
+    def test_unrecognized_plan_shapes_fall_back_to_local(self):
+        bad_shapes = [
+            (401, {"code": 401}),                                   # key 不对：换站不会更好，不试备站
+            (404, {}),                                               # 旧站没这接口
+            (422, {"code": 422}),                                    # 站端表缺 sitekey
+            (200, {"code": 0, "data": "not-a-dict"}),                # 坏信封
+            plan_response({**remote_plan_data(), "version": 2}),     # 版本不认识
+            plan_response({**remote_plan_data(), "mint_url": "https://evil.example/"}),  # 跨 origin
+            plan_response({**remote_plan_data(), "widget": {"sitekey": "bad key"}}),
+            plan_response({**remote_plan_data(), "enabled": "yes"}),
+        ]
+        for response in bad_shapes:
+            with self.subTest(response[0]), solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                    plan_station([response]) as gets:
+                mint = _MintPage(token_now="t")
+                outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+                self.assertTrue(outcome.ok, outcome.detail)
+                self.assertIn("[plan local]", outcome.detail)
+                self.assertEqual(len(gets), 1)  # 4xx / 坏形状不在两站之间来回试
+                self.assertEqual(cf_solver.run_stats()["plan_local"], 1)
+
+    def test_server_error_on_primary_tries_standby(self):
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([(503, {}), plan_response(remote_plan_data())]) as gets:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(gets), 2)
+        self.assertIn("[plan remote v1]", outcome.detail)
+
+    def test_validate_plan_matrix(self):
+        url = _URL
+        valid = cf_solver._validate_plan(remote_plan_data(), url)
+        self.assertIsNotNone(valid)
+        self.assertEqual(valid["source"], "remote")
+        self.assertEqual(valid["mint_url"], "https://site.example/")
+        invalid = [
+            {"widget": {"sitekey": "short"}},
+            {"widget": {"sitekey": "x" * 65}},
+            {"widget": {"sitekey": "0x4AAAAAAA<b>"}},
+            {"widget": {"action": "bad action!"}},
+            {"widget": {"cData": "tab\there"}},
+            {"widget": {"cData": "x" * 242}},
+            {"widget": {"pageData": "\u00e9"}},
+            {"widget": {"size": "huge"}},
+            {"widget": {"theme": "blue"}},
+            {"widget": {"language": "not a lang!!"}},
+            {"widget": {"retryInterval": "fast"}},
+            {"mint_url": "http://site.example/"},         # scheme 不同
+            {"mint_url": "https://site.example:8443/"},   # 端口不同
+            {"mint_url": "https://site.example.evil/"},
+            {"mint_url": "https://user@site.example/"},   # 与站点 URL 同 origin 但带凭据
+            {"order": ["station"]},
+            {"order": ["self_mint", "self_mint"]},
+            {"order": "self_mint,station"},
+            {"order": ["self_mint", "station", "extra"]},
+            {"enabled": 1},
+            {"exec": {"budget_s": "sixty"}},
+            {"exec": {"settle_s": None}},
+            {"exec": {"render_wait_frac": float("nan")}},
+        ]
+        for patch in invalid:
+            with self.subTest(patch):
+                self.assertIsNone(cf_solver._validate_plan(remote_plan_data(**patch), url), patch)
+        # 结构性坏形状
+        for raw in (None, [], "plan", {"version": 1}, {"version": 1, "widget": {}, "exec": "x"},
+                    {"version": 1, "widget": "x", "exec": {}}):
+            with self.subTest(raw):
+                self.assertIsNone(cf_solver._validate_plan(raw, url))
+        # 未知 template 落 implicit；exec 越界钳位；retryInterval 钳位
+        clean = cf_solver._validate_plan(remote_plan_data(template="mystery", **{"exec": {"budget_s": 999, "settle_s": -1,
+                                                                                    "click_interval_s": 0.1, "max_clicks": 99,
+                                                                                    "render_wait_frac": 1.5}},
+                                                          widget={"retryInterval": 5}), url)
+        self.assertEqual(clean["template"], "implicit")
+        self.assertEqual(clean["exec"], {"budget_s": 120.0, "settle_s": 0.0, "click_interval_s": 2.0,
+                                         "max_clicks": 8, "render_wait_frac": 0.9})
+        self.assertEqual(clean["widget"]["retryInterval"], 1000)
+
+    def test_validate_plan_accepts_port_and_scheme_matched_origins(self):
+        plan = cf_solver._validate_plan(remote_plan_data(mint_url="http://127.0.0.1:3000/"), "http://127.0.0.1:3000/x")
+        self.assertEqual(plan["mint_url"], "http://127.0.0.1:3000/")
+        self.assertIsNone(cf_solver._validate_plan(remote_plan_data(mint_url="http://127.0.0.1:3000/"), "http://127.0.0.1/"))
+
+    def test_explicit_template_is_rendered_with_escaped_options(self):
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(template="explicit", widget={
+                    "sitekey": '0x4AAAAAAA_ex-ample', "cData": 'c"d</script><b>', "theme": "dark",
+                    "retryInterval": 3000, "action": "checkin"}))]):
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        captured = {}
+
+        class _R:
+            async def fulfill(self, **kw):
+                captured.update(kw)
+        asyncio.run(mint.routes[0][1](_R()))
+        html = captured["body"]
+        self.assertIn("api.js?render=explicit", html)
+        self.assertIn("window.turnstile.render(document.getElementById('mint'), {", html)
+        self.assertIn('"sitekey": "0x4AAAAAAA_ex-ample"', html)
+        self.assertIn('"theme": "dark"', html)
+        self.assertIn('"retryInterval": 3000', html)
+        # 注入的 "</script>" 变成 \u003c/script>（字面反斜杠序列），无法提前闭合脚本块
+        self.assertIn('"cData": "c\\"d\\u003c/script>\\u003cb>"', html)
+        self.assertNotIn("</script><b>", html)
+        self.assertNotIn("data-size", html)  # 默认值不进 options
+        self.assertIn("__mintToken", html)
+
+    def test_implicit_template_adds_data_attrs_only_for_non_defaults_and_escapes(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True):
+            plan = cf_solver._local_plan(_URL, '0x4"A<&', 'ch"eck', "c<d")
+            html = cf_solver._render_mint_html(plan, _URL)
+            # 内置默认 = 线上化之前的合成页，逐字节相同
+            self.assertEqual(html, cf_solver._SELF_MINT_HTML.replace("__TITLE__", "site.example")
+                             .replace("__SITEKEY__", "0x4&quot;A&lt;&amp;").replace("__EXTRA__", ' data-action="ch&quot;eck" data-cdata="c&lt;d"'))
+            remote = cf_solver._validate_plan(remote_plan_data(widget={
+                "size": "compact", "theme": "dark", "language": "zh-CN", "appearance": "execute",
+                "execution": "execute", "retry": "never", "retryInterval": 3000, "pageData": 'p"d&',
+                "action": "a-b_C9", "cData": "c<d>&q"}), _URL)
+            html = cf_solver._render_mint_html(remote, _URL)
+            for attr in ('data-sitekey="0x4AAAAAAAexample"', 'data-action="a-b_C9"', 'data-cdata="c&lt;d&gt;&amp;q"',
+                         'data-pagedata="p&quot;d&amp;"', 'data-size="compact"', 'data-theme="dark"', 'data-language="zh-CN"',
+                         'data-appearance="execute"', 'data-execution="execute"', 'data-retry="never"',
+                         'data-retry-interval="3000"'):
+                self.assertIn(attr, html)
+            self.assertNotIn("__", html)  # 占位符全部替换
+
+    def test_exec_knobs_from_plan_drive_the_click_loop(self):
+        # max_clicks=0：控件在也不点（本地默认会点 5 次）；budget_s=5（钳位下限）
+        mint = _MintPage(token_after_clicks=1)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(**{"exec": {"max_clicks": 0, "budget_s": 5}}))]), \
+                station([ok_body(token="paid")]) as calls:
+            started = time.monotonic()
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+            elapsed = time.monotonic() - started
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(mint.mouse.clicks, [])
+        self.assertIn("self-mint failed: no token in 5s (0 clicks) [plan remote v1]", outcome.detail)
+        self.assertGreaterEqual(elapsed, 4.5)
+        self.assertEqual(len(calls), 1)
+
+    def test_plan_cache_is_per_host_sitekey_within_a_run(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(ttl_s=60))]) as gets:
+            for _ in range(2):
+                asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            self.assertEqual(len(gets), 1)
+            self.assertEqual(len(cf_solver._PLAN_CACHE), 1)
+            other = _HookPage(widgets=[_widget(sitekey="0x4AAAAAAAother1")])
+            asyncio.run(cf_solver.solve_page_turnstile(other, stage="post_click"))
+            self.assertEqual(len(gets), 2)  # 不同 sitekey 另取
+            # cData 由站点后端按会话下发：观测到不同 cData 也要另取，不能复用上一次会话的合成页参数
+            session2 = _HookPage(widgets=[_widget(cdata="session-2")])
+            asyncio.run(cf_solver.solve_page_turnstile(session2, stage="post_click"))
+            self.assertEqual(len(gets), 3)
+            self.assertIn("cdata=session-2", gets[2])
+            asyncio.run(cf_solver.solve_page_turnstile(_HookPage(widgets=[_widget(cdata="session-2")]), stage="post_click"))
+            self.assertEqual(len(gets), 3)  # 同参数命中缓存
+            cf_solver.reset_run_state()
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            self.assertEqual(len(gets), 4)  # 新一轮重取
+            self.assertEqual(cf_solver.run_stats()["plan_remote"], 1)  # 计数随 reset 清零
+
+    def test_expired_cache_entry_is_refetched(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(ttl_s=60))]) as gets:
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            key = next(iter(cf_solver._PLAN_CACHE))
+            cf_solver._PLAN_CACHE[key] = (0.0, cf_solver._PLAN_CACHE[key][1])  # 过期
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            self.assertEqual(len(gets), 2)
+
+    def test_plan_cache_is_origin_separated_not_host_only(self):
+        # 同 host 的 http/https 或不同端口是不同站点：plan 缓存按 origin（scheme+host+port）分隔。
+        # 站端按请求回同 origin 的 mint_url（跨 origin 的 plan 会被校验整体拒绝）。
+        calls: list[str] = []
+
+        def fake_get(url, timeout):
+            calls.append(url)
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+            return plan_response(remote_plan_data(mint_url=cf_solver._origin_root(query["url"]), ttl_s=60))
+
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                mock.patch.object(cf_solver, "_http_get_json", fake_get), \
+                station([ok_body(token="paid")]):
+            asyncio.run(cf_solver.solve_page_turnstile(_HookPage(widgets=[_widget()]), stage="post_click"))
+            self.assertEqual(len(calls), 1)
+            asyncio.run(cf_solver.solve_page_turnstile(
+                _HookPage(widgets=[_widget()], url="http://site.example/profile"), stage="post_click"))
+            self.assertEqual(len(calls), 2)  # http 同 host：不同 origin，另取
+            asyncio.run(cf_solver.solve_page_turnstile(
+                _HookPage(widgets=[_widget()], url="https://site.example:8443/profile"), stage="post_click"))
+            self.assertEqual(len(calls), 3)  # 不同端口：另取
+            asyncio.run(cf_solver.solve_page_turnstile(
+                _HookPage(widgets=[_widget()], url="http://site.example/x?y=1#z"), stage="post_click"))
+            self.assertEqual(len(calls), 3)  # 同 origin 命中缓存（路径 / 查询 / hash 不进键）
+            self.assertEqual({key[0] for key in cf_solver._PLAN_CACHE},
+                             {"https://site.example", "http://site.example", "https://site.example:8443"})
+
+    def test_plan_fetch_failure_backs_off_within_a_run(self):
+        # 打码站挂掉：一次取计划把主备各打一遍，之后 60s 失败缓存内不再反复打站（自铸不等站）
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([cf_solver.CFSolverError("down", kind="network")]) as gets, \
+                station([ok_body(token="paid")]):
+            for _ in range(3):
+                outcome = asyncio.run(cf_solver.solve_page_turnstile(
+                    _mint_page(_MintPage(token_now="t")), stage="post_click"))
+                self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(gets), 2)  # 只有第一次：primary + standby
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["plan_local"], stats["plan_remote"]), (3, 0))
+
+    def test_cached_plan_beats_global_failure_backoff(self):
+        # 打码站对本站的最后决定（这里给 host A 下发 enabled:false 并缓存）不被别的 host
+        # 取计划失败进入的 backoff 覆盖成内置默认：命中缓存先于失败缓存
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(enabled=False)),
+                              cf_solver.CFSolverError("down", kind="network")]) as gets, \
+                station([ok_body(token="paid")]):
+            outcome = _run_with_reports(_HookPage(widgets=[_widget()]))  # host A：缓存 disabled plan
+            self.assertIn("self-mint skipped: plan disabled", outcome.detail)
+            self.assertEqual(len(gets), 1)
+            # host B：主备全试、失败 → 进入 60s backoff，这次用内置默认
+            other = _mint_page(_MintPage(token_now="t"))
+            other.url = "https://other.example/profile"
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(other, stage="post_click"))
+            self.assertEqual(len(gets), 3)
+            self.assertIn("[plan local]", outcome.detail)
+            # host A 再来：命中缓存不打站，站端 disabled 决定仍生效（付费站接手）
+            outcome = _run_with_reports(_HookPage(widgets=[_widget()]))
+            self.assertIn("self-mint skipped: plan disabled", outcome.detail)
+            self.assertEqual(len(gets), 3)
+            self.assertEqual(len(cf_solver._PLAN_CACHE), 1)
+            stats = cf_solver.run_stats()
+            self.assertEqual((stats["plan_remote"], stats["plan_local"]), (2, 1))
+
+    def test_plan_local_or_missing_key_never_calls_the_station_for_plan(self):
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="local"), plan_station([plan_response(remote_plan_data())]) as gets:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(gets, [])
+        self.assertIn("[plan local]", outcome.detail)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), plan_station([plan_response(remote_plan_data())]) as gets, \
+                mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            self.assertTrue(outcome.ok, outcome.detail)  # 没 key 自铸照常
+            self.assertTrue(cf_solver.self_mint_enabled())
+        self.assertEqual(gets, [])
+
+    def test_plan_disabled_skips_mint_entirely_and_goes_to_station(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(enabled=False))]), station([ok_body(token="paid")]), \
+                report_station() as posts:
+            page = _HookPage(widgets=[_widget()])
+            outcome = _run_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, 0)  # 不开标签页
+        self.assertEqual(page.delivered, ["paid"])
+        self.assertIn("self-mint skipped: plan disabled", outcome.detail)
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["self_calls"], stats["calls"], stats["plan_remote"]), (0, 1, 1))
+        self.assertEqual(cf_solver._RUN.consecutive_self_failures, 0)  # 不计熔断
+        self.assertEqual(posts, [])  # 没尝试就没上报
+
+    def test_order_station_first_skips_mint_when_station_succeeds(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(order=["station", "self_mint"]))]), \
+                station([ok_body(token="paid")]) as calls:
+            page = _HookPage(widgets=[_widget()])
+            outcome = _run_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, 0)
+        self.assertEqual(page.delivered, ["paid"])
+        self.assertEqual(cf_solver.run_stats()["self_calls"], 0)
+
+    def test_order_station_first_falls_back_to_mint_when_station_fails(self):
+        mint = _MintPage(token_now="self-made")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(order=["station", "self_mint"]))]), \
+                station([fail_body("pigeonw_timeout")]) as calls:
+            page = _mint_page(mint)
+            outcome = _run_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(page.delivered, ["self-made"])
+        self.assertIn("(self-mint, invisible [plan remote v1])", outcome.detail)
+        self.assertTrue(any("pigeonw_timeout" in n for n in cf_solver.notes_for(page)))  # 站失败也留痕
+
+    def test_order_station_first_both_fail_is_failed_with_mint_note(self):
+        mint = _MintPage()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(order=["station", "self_mint"]))]), \
+                station([fail_body("pigeonw_timeout")]):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertEqual(outcome.status, "failed")
+        self.assertIn("self-mint failed:", outcome.detail)
+
+    def test_report_is_sent_after_mint_without_token_or_cookies(self):
+        mint = _MintPage(token_after_clicks=2)
+        _MINT_BROWSER.version = "158.0.7204.100"
+        try:
+            with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote", CF_SELF_MINT_REPORT=True), \
+                    plan_station([plan_response(remote_plan_data())]), report_station() as posts:
+                page = _mint_page(mint)
+                outcome = _run_with_reports(page)
+        finally:
+            del _MINT_BROWSER.version
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(posts), 1)
+        post = posts[0]
+        self.assertTrue(post["url"].startswith("http://10.144.144.9:8077/v1/turnstile/mint-report"))
+        self.assertEqual(post["host"], "site.example")
+        self.assertEqual(post["sitekey_prefix"], _SITEKEY[:8])
+        self.assertEqual(post["outcome"], "ok")
+        self.assertEqual(post["note"], "2 clicks")
+        self.assertEqual(post["clicks"], 2)
+        self.assertGreaterEqual(post["elapsed_s"], 0.0)
+        self.assertEqual((post["template"], post["plan_version"], post["plan_source"]), ("implicit", 1, "remote"))
+        self.assertEqual(post["chrome_major"], 158)
+        self.assertEqual(post["runner"], cf_solver._RUNNER_TAG)
+        self.assertEqual(post["kind"], "turnstile")
+        self.assertEqual(set(post), {"url", "host", "sitekey_prefix", "outcome", "note", "clicks", "elapsed_s",
+                                     "template", "plan_version", "plan_source", "chrome_major", "runner", "kind"})
+        self.assertNotIn("minted-token", json.dumps(post))
+
+    def test_failed_mint_is_reported_as_fail_with_local_plan_source(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True), report_station() as posts:
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+        self.assertEqual(len(posts), 1)
+        self.assertEqual((posts[0]["outcome"], posts[0]["plan_source"]), ("fail", "local"))
+        self.assertIn("no token in 1s", posts[0]["note"])
+
+    def test_report_errors_and_timeouts_never_affect_the_mint(self):
+        mint = _MintPage(token_now="t")
+        # 网络错 / 5xx 会换备站再试一次（所以帖子数 ≥ 次数），异常与坏状态码都不影响自铸结果
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True), \
+                report_station([cf_solver.CFSolverError("down", kind="network"), RuntimeError("boom"), (500, {})]) as posts:
+            for _ in range(3):
+                outcome = _run_with_reports(_mint_page(_MintPage(token_now="t")))
+                self.assertTrue(outcome.ok, outcome.detail)
+        self.assertGreaterEqual(len(posts), 3)
+        self.assertEqual(cf_solver._MINT_REPORT_TASKS, set())
+
+        async def hang(body):
+            await asyncio.sleep(30)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True), \
+                mock.patch.object(cf_solver, "_send_mint_report", hang):
+            started = time.monotonic()
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+            self.assertLess(time.monotonic() - started, 2.0)  # 上报不拖慢求解
+            asyncio.run(cf_solver._drain_mint_reports(0.2))
+        self.assertTrue(mint.closed)
+
+    def test_report_off_or_no_key_sends_nothing(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=False), report_station() as posts:
+            _run_with_reports(_mint_page(_MintPage(token_now="t")))
+        self.assertEqual(posts, [])
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True), report_station() as posts, \
+                mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            _run_with_reports(_mint_page(_MintPage(token_now="t")))
+        self.assertEqual(posts, [])
+
+    def test_raw_html_is_ignored_unless_both_sides_opt_in(self):
+        evil = "<html><script>window.__pwned=1</script></html>"
+        mint = _MintPage(token_now="t")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data(html=evil))]):
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        captured = {}
+
+        class _R:
+            async def fulfill(self, **kw):
+                captured.update(kw)
+        asyncio.run(mint.routes[0][1](_R()))
+        self.assertNotIn("__pwned", captured["body"])  # 默认：本地模板渲染
+        self.assertIn('class="cf-turnstile"', captured["body"])
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote", CF_SELF_MINT_ALLOW_RAW_HTML=True), \
+                plan_station([plan_response(remote_plan_data(html=evil))]):
+            mint = _MintPage(token_now="t")
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        asyncio.run(mint.routes[0][1](_R()))
+        self.assertEqual(captured["body"], evil)
+
+    def test_station_request_uses_direct_opener_bearer_and_method(self):
+        captured = {}
+
+        class _Resp:
+            status = 200
+            def read(self): return b'{"code": 0}'
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        class _Opener:
+            def open(self, request, timeout):
+                captured.update(method=request.get_method(), url=request.full_url, timeout=timeout,
+                                auth=request.get_header("Authorization"), ua=request.get_header("User-agent"))
+                return _Resp()
+
+        with mock.patch.dict(os.environ, _KEY), \
+                mock.patch.object(urllib.request, "build_opener", return_value=_Opener()) as build:
+            self.assertEqual(cf_solver._http_get_json("http://10.144.144.9:8077/v1/turnstile/mint-plan?url=x", 3.0),
+                             (200, {"code": 0}))
+            self.assertEqual(cf_solver._http_post_json("http://x/v1/turnstile/mint-report", {"a": 1}, 1.5),
+                             (200, {"code": 0}))
+        self.assertEqual((captured["method"], captured["auth"], captured["ua"], captured["timeout"]),
+                         ("POST", "Bearer sk-test-station", "daily-checkin-cf-solver/0.1", 1.5))
+        # 必须是空 ProxyHandler：mesh 网段直连，不被系统代理 / Clash 吃掉
+        self.assertEqual(build.call_args.args[0].proxies, {})
+
+    def test_runner_summary_counts_plan_sources(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data())]):
+            _run_with_reports(_mint_page(_MintPage(token_now="t")))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            engine.print_run_summary([])
+        self.assertIn("self-mint=1/1 plan=remote:1/local:0", out.getvalue())
+
+    def test_shutdown_drains_pending_reports(self):
+        slow = {"done": False}
+
+        async def slow_report(body):
+            await asyncio.sleep(0.1)
+            slow["done"] = True
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True), \
+                mock.patch.object(cf_solver, "_send_mint_report", slow_report):
+            # 生产里 engine 在同一个事件循环里收尾；asyncio.run 退出会取消未完成任务，所以放一起跑
+            async def go():
+                await cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click")
+                self.assertFalse(slow["done"])
+                await cf_solver.self_mint_shutdown()
+            asyncio.run(go())
+        self.assertTrue(slow["done"])
+        self.assertEqual(cf_solver._MINT_REPORT_TASKS, set())
+
+    def test_plan_fetch_time_is_charged_to_solver_not_site_clock(self):
+        mint = _MintPage(token_now="t")
+        page = _mint_page(mint)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(remote_plan_data())]):
+            asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        state = cf_solver._page_state(page)
+        # 取 plan 的等待也在计费窗口内（站点超时顺延），且无论成败窗口都闭合
+        self.assertEqual(state.solver_depth, 0)
+        self.assertIsNone(state.solver_since)
+        self.assertGreaterEqual(state.solver_s, 0.0)
 
 
 class TestClearance(unittest.TestCase):
@@ -1033,6 +1709,340 @@ class TestClearance(unittest.TestCase):
             outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, page.url))
         self.assertEqual((outcome.status, outcome.retryable), ("failed", True))
         self.assertEqual(page.cookies, [])
+
+
+# ── 整页 Cloudflare 质询自铸（cf_clearance）：真实 Chrome 真加载质询 URL ─────────
+
+
+
+class _ClearanceMintPage(_MintPage):
+    """整页质询自铸的标签页 double：真加载（不该有任何 route 拦截），响应头 / DOM 质询态可控。"""
+
+    def __init__(self, *, challenged=True, mitigated="challenge", page_state=None, **kw):
+        super().__init__(**kw)
+        self.response = mock.Mock(headers={"cf-mitigated": mitigated} if mitigated else {})
+        self.page_state = page_state if page_state is not None else {
+            "challenged": challenged, "title": "Just a moment..." if challenged else "Mailhub"}
+
+    async def goto(self, url, **kwargs):
+        if "goto" in self.raise_on:
+            raise self.raise_on["goto"]
+        self.gotos.append(url)
+        return self.response
+
+    async def route(self, url, handler):
+        raise AssertionError("clearance self-mint must load the real page, never intercept")
+
+    async def evaluate(self, js, arg=None):
+        if js == cf_solver._CF_CHALLENGE_PAGE_JS:
+            return self.page_state
+        if js == cf_solver._SELF_MINT_IFRAME_JS:
+            return self.box
+        raise AssertionError(f"unexpected clearance mint evaluate: {js[:40]!r}")
+
+
+def _clearance_cookies(*, before="", after_clicks=None, after_s=None, state=None):
+    """脚本化 profile 里的 cf_clearance：初始 ``before``；点 N 次后 / 过 s 秒后换成新值（None = 永不）。
+
+    必须在 ``solver_env()`` **里面**调用——solver_env 进入时会把 profile 重置为「没有 cf_clearance」。
+    返回可变的点击计数 state（给 ``_count_click`` 用）。
+    """
+    global _CLEARANCE_COOKIES
+    state = state if state is not None else {"clicks": 0}
+    state["t0"] = time.monotonic()
+
+    def fn(urls):
+        if after_clicks is not None and state["clicks"] >= after_clicks:
+            return [{"name": "cf_clearance", "value": "fresh-clearance"}]
+        if after_s is not None and time.monotonic() - state["t0"] >= after_s:
+            return [{"name": "cf_clearance", "value": "fresh-clearance"}]
+        return [{"name": "cf_clearance", "value": before}] if before else []
+    _CLEARANCE_COOKIES = fn
+    return state
+
+
+class TestSelfMintClearance(unittest.TestCase):
+    """整页质询：自铸专用标签页真加载质询 URL，等 cf_clearance 落到共享 profile；付费站需 HTTP 代理。"""
+
+    def _page(self, url=_MAILHUB_OAUTH):
+        page = _HookPage(url=url)
+        page.deliver = None
+        page.cookies = []
+        page.sessions = []
+
+        class _Ctx:
+            async def add_cookies(self, cookies):
+                page.cookies.extend(cookies)
+
+            async def new_cdp_session(self, target):
+                session = mock.AsyncMock()
+                page.sessions.append(session)
+                return session
+
+        page.context = _Ctx()
+        return page
+
+    def _mint(self, **kw):
+        mint = _ClearanceMintPage(**kw)
+        global _LATEST_MINT
+        _LATEST_MINT = mint
+        return mint
+
+    def test_mailhub_oauth_challenge_is_self_minted_with_socks_relay_and_no_paid_call(self):
+        # 2027-01-02 实证场景：同出口中继是 SOCKS5 → 付费 cf_clearance 不可用；自铸在真实 Chrome 里过
+        mint = self._mint(challenged=True, mitigated="challenge")
+        clicks = {"clicks": 0}
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY, CF_SELF_MINT_REPORT=True), \
+                station([ok_body(cf_clearance="paid")]) as calls, report_station() as posts, \
+                mock.patch.object(cf_solver, "_mint_click", mock.AsyncMock(side_effect=_count_click(clicks, mint))), \
+                mock.patch.object(cf_solver, "_SELF_MINT_CLICK_INTERVAL_S", 0.0):
+            _clearance_cookies(after_clicks=1, state=clicks)
+            outcome = _clearance_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertIn("cf_clearance[interstitial] self-minted", outcome.detail)
+        self.assertIn("1 click [plan local]", outcome.detail)
+        self.assertEqual(mint.gotos, [_MAILHUB_OAUTH])  # 真加载质询 URL，路径保留
+        self.assertTrue(mint.front and mint.closed)
+        self.assertEqual(_CLOSED_TABS, ["tab-1"])
+        self.assertEqual(page.cookies, [{"name": "cf_clearance", "value": "fresh-clearance",
+                                          "url": "https://mailhub.pigeonw.com", "secure": True,
+                                          "httpOnly": True, "sameSite": "None"}])
+        self.assertEqual(page.sessions, [])  # 同一浏览器：不需要对齐 UA
+        self.assertEqual(calls, [])  # 没碰付费站
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["self_calls"], stats["self_ok"], stats["calls"], stats["plan_local"]), (1, 1, 0, 1))
+        # 上报：kind=cf_clearance、sitekey 前缀为空、不带 cookie 值
+        (post,) = posts
+        self.assertEqual((post["kind"], post["sitekey_prefix"], post["outcome"], post["note"]),
+                         ("cf_clearance", "", "ok", "1 click"))
+        self.assertNotIn("fresh-clearance", json.dumps(post))
+
+    def test_managed_challenge_that_passes_by_itself_needs_no_click(self):
+        mint = self._mint(challenged=True)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=""), station([ok_body(cf_clearance="paid")]) as calls:
+            _clearance_cookies(after_s=0.3)
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(self._page(), _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(mint.mouse.clicks, [])
+        self.assertIn("invisible", outcome.detail)
+        self.assertEqual(calls, [])
+
+    def test_stale_cookie_is_not_mistaken_for_clearance(self):
+        # profile 里残留上一轮的 cf_clearance（站点页正是带着它被拦的）：值没变就不算过
+        mint = self._mint(challenged=True)
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY), station([ok_body(cf_clearance="paid")]) as calls:
+            _clearance_cookies(before="stale")
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertEqual(outcome.status, "skipped")  # 自铸没过 + 付费站被 socks 闸挡住
+        self.assertIn("self-mint failed: no clearance in 1s", outcome.detail)
+        self.assertIn("cf_clearance requires http/https proxy (socks unsupported)", outcome.detail)
+        self.assertEqual(page.cookies, [])
+        self.assertEqual(calls, [])
+        self.assertEqual(cf_solver._RUN.consecutive_self_failures, 1)
+        self.assertTrue(mint.closed)
+
+    def test_no_challenge_on_page_means_reload_will_pass(self):
+        # 铸币页加载出来没被质询（质询已过去）：不算成败、不上报、不累计熔断，站点页重载即可
+        mint = self._mint(challenged=False, mitigated="", page_state={"challenged": False, "title": "Mailhub"})
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_REPORT=True, CF_SOLVER_PROXY=_SOCKS_RELAY), \
+                report_station() as posts:
+            _clearance_cookies(before="unchanged")
+            outcome = _clearance_with_reports(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertIn("no challenge on page", outcome.detail)
+        self.assertEqual(posts, [])
+        self.assertEqual((cf_solver._RUN.self_ok, cf_solver._RUN.consecutive_self_failures), (0, 0))
+        self.assertEqual(page.cookies, [])
+        self.assertTrue(mint.closed)
+
+    def test_falls_back_to_paid_station_with_http_proxy_when_mint_fails(self):
+        self._mint(challenged=True)  # cookie 永不出现
+        page = self._page()
+        body = ok_body(cf_clearance="clr-paid", userAgent="Mozilla/5.0 (solver)")
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="http://u:p@relay:20841"), station([body]) as calls:
+            _clearance_cookies()
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertIn("self-mint failed:", outcome.detail)
+        self.assertIn("cf_clearance[interstitial] solved", outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(page.cookies[0]["value"], "clr-paid")
+        self.assertEqual(len(page.sessions), 1)  # 付费站解出的 cookie 要对齐 UA
+
+    def test_without_station_key_failed_mint_is_failed_not_skipped(self):
+        self._mint(challenged=True)
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True), mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            _clearance_cookies()
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+            self.assertTrue(cf_solver.active())
+            self.assertFalse(cf_solver.enabled())
+        self.assertEqual((outcome.status, outcome.retryable), ("failed", True))
+        self.assertIn("station disabled", outcome.detail)
+
+    def test_station_first_order_runs_mint_after_blocked_station(self):
+        mint = self._mint(challenged=True)
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(cf_plan_data(order=["station", "self_mint"]))]) as gets:
+            _clearance_cookies(after_s=0.2)
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(gets[0]).query, keep_blank_values=True))
+        self.assertEqual((query["kind"], query["url"], query["sitekey"]), ("cf_clearance", _MAILHUB_OAUTH, ""))
+        self.assertIn("invisible [plan remote v1]", outcome.detail)  # 付费站被 socks 闸挡住后自铸接手
+        self.assertEqual(len(mint.gotos), 1)
+
+    def test_station_first_order_runs_mint_after_failed_station(self):
+        # order=[station, self_mint]：付费站真的失败（超时类熔断计数 +1）只挡付费站这一步，自铸照走
+        self._mint(challenged=True)
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="http://u:p@relay:20841", CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(cf_plan_data(order=["station", "self_mint"]))]), \
+                station([cf_solver.CFSolverError("down", kind="network")]) as calls:
+            _clearance_cookies(after_s=0.2)
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 2)  # 付费站试过（主备各一遍传输层故障转移）且只试了一轮
+        self.assertIn("self-minted", outcome.detail)
+        self.assertIn("invisible [plan remote v1]", outcome.detail)
+        self.assertEqual(cf_solver._RUN.consecutive_station_failures, 1)  # 失败入账，但没拖死后面的自铸
+        self.assertEqual(cf_solver._RUN.self_breaker_reason, "")
+
+    def test_plan_disabled_skips_mint_and_reports_blocked_station(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(cf_plan_data(enabled=False))]):
+            opened = _MINT_BROWSER.contexts[0].opened  # solver_env 进入时会归零，基线要在里面取
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(self._page(), _MAILHUB_OAUTH))
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("self-mint skipped: plan disabled", outcome.detail)
+        self.assertIn("socks unsupported", outcome.detail)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)  # 没开标签页
+        self.assertEqual(cf_solver._RUN.consecutive_self_failures, 0)
+
+    def test_remote_plan_cannot_redirect_the_mint_tab_elsewhere(self):
+        # 站端哪怕回了别的路径，整页质询也只打调用方卡住的 URL
+        mint = self._mint(challenged=True)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="", CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(cf_plan_data())]) as gets:
+            _clearance_cookies(after_s=0.2)
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(self._page(), _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(mint.gotos, [_MAILHUB_OAUTH])
+        self.assertIn("kind=cf_clearance", gets[0])
+
+    def test_cached_clearance_plan_pins_current_url_on_hit(self):
+        # 缓存键是 origin 级而质询只在卡住的那条路径触发：命中缓存也要把 mint_url 钉回当前 URL，
+        # 不能带着上一个路径的 mint_url 去开铸币标签页
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY, CF_SELF_MINT_PLAN="remote"), \
+                plan_station([plan_response(cf_plan_data())]) as gets:
+            self._mint(challenged=True)
+            _clearance_cookies(after_s=0.2)
+            first = asyncio.run(cf_solver.solve_page_cf_clearance(
+                self._page("https://mailhub.pigeonw.com/auth/linuxdo"), "https://mailhub.pigeonw.com/auth/linuxdo"))
+            self.assertTrue(first.ok, first.detail)
+            self.assertEqual(len(gets), 1)
+            mint = self._mint(challenged=True)
+            _clearance_cookies(after_s=0.2)
+            second = asyncio.run(cf_solver.solve_page_cf_clearance(
+                self._page("https://mailhub.pigeonw.com/auth/github"), "https://mailhub.pigeonw.com/auth/github"))
+            self.assertTrue(second.ok, second.detail)
+        self.assertEqual(len(gets), 1)  # 第二次命中缓存，没打站
+        self.assertEqual(mint.gotos, ["https://mailhub.pigeonw.com/auth/github"])  # 钉在当前 URL，不是缓存的旧路径
+
+    def test_cross_origin_plan_is_rejected_and_html_dropped_for_clearance(self):
+        url = _MAILHUB_OAUTH
+        base = {"version": 1, "kind": "cf_clearance", "enabled": True, "mint_url": url,
+                "widget": {"sitekey": "", **cf_solver._PLAN_WIDGET_DEFAULTS},
+                "exec": dict(cf_solver._local_plan(url, "", "", "")["exec"]),
+                "order": ["self_mint", "station"], "ttl_s": 3600}
+        clean = cf_solver._validate_plan(base, url, "cf_clearance")
+        self.assertEqual((clean["kind"], clean["mint_url"]), ("cf_clearance", url))
+        self.assertIsNone(cf_solver._validate_plan({**base, "mint_url": "https://evil.example/auth/linuxdo"}, url, "cf_clearance"))
+        self.assertIsNone(cf_solver._validate_plan(
+            {**base, "widget": {"sitekey": "bad key", **cf_solver._PLAN_WIDGET_DEFAULTS}}, url, "cf_clearance"))
+        self.assertIsNone(cf_solver._validate_plan(base, url, "turnstile"))  # turnstile 仍必须有 sitekey
+        with solver_env(CF_SELF_MINT_ALLOW_RAW_HTML=True):
+            clean = cf_solver._validate_plan({**base, "html": "<html>x</html>"}, url, "cf_clearance")
+        self.assertNotIn("html", clean)  # 整页质询永远不 fulfill 合成页
+        self.assertEqual(cf_solver._local_plan(url, "", "", "", "cf_clearance")["mint_url"], url)
+
+    def test_mint_error_closes_tab_and_falls_back_to_station(self):
+        mint = self._mint(challenged=True, raise_on={"goto": RuntimeError("target crashed")})
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="http://u:p@relay:20841"), \
+                station([ok_body(cf_clearance="clr", userAgent="UA")]) as calls:
+            _clearance_cookies()
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(mint.closed)
+        self.assertEqual(_CLOSED_TABS, ["tab-1"])
+        self.assertEqual(cf_solver._RUN.consecutive_self_failures, 1)
+
+    def test_missing_patchright_uses_station_only(self):
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="http://u:p@relay:20841"), \
+                mock.patch.object(cf_solver, "_patchright_factory", lambda: None), \
+                station([ok_body(cf_clearance="clr")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("self-mint unavailable", outcome.detail)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, 0)
+
+    def test_self_mint_globally_off_keeps_old_socks_skip(self):
+        page = self._page()
+        with solver_env(CF_SELF_MINT_ENABLED=False, CF_SOLVER_PROXY=_SOCKS_RELAY), station([ok_body(cf_clearance="x")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(page, _MAILHUB_OAUTH))
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("cf_clearance requires http/https proxy (socks unsupported)", outcome.detail)
+        self.assertEqual(calls, [])
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, 0)
+
+    def test_self_mint_breaker_blocks_clearance_mint_too(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY, CF_SELF_MINT_BREAKER=1):
+            self._mint(challenged=True)
+            _clearance_cookies()
+            asyncio.run(cf_solver.solve_page_cf_clearance(self._page(), _MAILHUB_OAUTH))
+            self.assertTrue(cf_solver._RUN.self_breaker_reason)
+            opened = _MINT_BROWSER.contexts[0].opened
+            outcome = asyncio.run(cf_solver.solve_page_cf_clearance(self._page(), _MAILHUB_OAUTH))
+        self.assertEqual(outcome.status, "skipped")
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)  # 熔断后不再开标签页
+
+    def test_sso_clearance_helper_reloads_page_after_self_mint(self):
+        mint = self._mint(challenged=True)
+        page = self._page("https://mailhub.pigeonw.com/auth/linuxdo?next=/wallet")
+        reloaded = []
+        page.reload = mock.AsyncMock(side_effect=lambda **kw: reloaded.append(kw))
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY=_SOCKS_RELAY):
+            _clearance_cookies(after_s=0.2)
+            self.assertTrue(asyncio.run(sso._sso_cf_clearance(page, page.url)))
+        self.assertEqual(len(reloaded), 1)
+        self.assertEqual(mint.gotos, ["https://mailhub.pigeonw.com/auth/linuxdo"])  # clean URL
+
+    def test_chrome_major_and_template_are_reported_for_clearance(self):
+        _MINT_BROWSER.version = "158.0.7204.100"
+        try:
+            self._mint(challenged=True)
+            with solver_env(CF_SELF_MINT_ENABLED=True, CF_SOLVER_PROXY="", CF_SELF_MINT_REPORT=True), report_station() as posts:
+                _clearance_cookies(after_s=0.2)
+                _clearance_with_reports(self._page())
+        finally:
+            del _MINT_BROWSER.version
+        self.assertEqual((posts[0]["chrome_major"], posts[0]["template"], posts[0]["kind"]), (158, "", "cf_clearance"))
+
+
+def _count_click(state, mint):
+    """替换 ``_mint_click``：记一次点击（供 cookie 脚本判定），不真动鼠标（点击手感由 Turnstile 用例覆盖）。"""
+    async def click(page, box):
+        state["clicks"] += 1
+        mint.mouse.ups.append((float(box["x"]) + 22, float(box["y"]) + 32))
+    return click
 
 
 async def _launch_browser(playwright):
@@ -2496,7 +3506,8 @@ class TestRunLifecycle(unittest.TestCase):
         cf_solver.reset_run_state()
         self.assertEqual(cf_solver.run_stats(),
                          {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": "",
-                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": ""})
+                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": "",
+                          "plan_remote": 0, "plan_local": 0})
         self.assertEqual(cf_solver.notes_for(page), [])
 
     def test_site_flow_end_settles_pending_verdict_from_final_result(self):
@@ -2682,8 +3693,8 @@ class TestSsoCloudflareWiring(unittest.TestCase):
     def test_linuxdo_sso_loop_is_wired_to_the_same_helper(self):
         source = inspect.getsource(sso._try_linuxdo_sso_locked)
         self.assertIn("if await _sso_cf_clearance(active, url):", source)
-        self.assertIn("cf_solver.enabled()", source)
-        self.assertLess(source.index("cf_solver.enabled()"),
+        self.assertIn("cf_solver.active()", source)  # 自铸不需要站 key：闸门放宽为 active()
+        self.assertLess(source.index("cf_solver.active()"),
                         source.index('return "CLOUDFLARE"', source.index("CF on OAuth path")))
         # wait_out_cloudflare 与两个 SSO 循环共用同一条换 clearance 的路径
         self.assertIn("await _sso_cf_clearance(page, url)", inspect.getsource(sso.wait_out_cloudflare))
@@ -2895,13 +3906,16 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         cf_solver._record_station_failure("turnstile_backup_timeout", "timeout")
         self.assertIn("breaker open", cf_solver._admit("turnstile"))
 
-        # socks5h 代理在 cf_clearance 通道前直接跳过，不白发 422 请求
+        # socks5h 代理在 cf_clearance 付费通道前直接跳过，不白发 422 请求（自铸关着时整条链只剩
+        # 付费站，所以整体 skipped；自铸开着时会在真实浏览器里铸——那条路由 TestSelfMintClearance
+        # 用桩覆盖，这里必须关掉自铸，否则会去连本机真实的 9222 Chrome）
         cf_solver.reset_run_state()
         solve_mock = AsyncMock()
         page = type("_P", (), {"url": "https://mailhub.pigeonw.com/wallet"})()
         with (
             patch.object(cf_solver, "enabled", return_value=True),
             patch.object(cf_solver._cfg, "CF_SOLVER_PROXY", "socks5h://u:p@1.2.3.4:20840"),
+            patch.object(cf_solver._cfg, "CF_SELF_MINT_ENABLED", False),
             patch.object(cf_solver, "solve", new=solve_mock),
         ):
             out = asyncio.run(cf_solver.solve_page_cf_clearance(page, "https://mailhub.pigeonw.com/wallet"))
@@ -2914,7 +3928,6 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         超时退出时旧逻辑只看 captcha_blocking → 假报已清除(None + ok=True), 引致
         engine 重复点击 CTA 撞 120s timeout 或误报 no_confirm。"""
         import asyncio
-        import time
         from unittest import mock
         from checkin_runner import confirm
 

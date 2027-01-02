@@ -1778,12 +1778,14 @@ def print_run_summary(results: list[CheckinResult]) -> None:
     if already:
         print("  ALREADY: " + ", ".join(r.site for r in already if r.site), flush=True)
     stats = cf_solver.run_stats()
-    if stats["calls"] or stats.get("self_calls"):
+    if stats["calls"] or stats.get("self_calls") or stats.get("plan_remote") or stats.get("plan_local"):
         # 白鸽成功即计费：每轮收尾把「调了多少 / 喂进去多少 / 被站点拒了多少」打出来；
-        # 自铸免费，另记「试了多少 / 铸出多少」。
+        # 自铸免费，另记「试了多少 / 铸出多少」；plan= 看自铸计划有多少来自线上打码站。
+        # plan 取了计划但一次自铸都没跑（全站 plan disabled / 失败缓存）也要显示——否则
+        # 站端一键关自铸时这行整段消失，面板上看不出「计划层活着、只是被关了」。
         self_part = (
             f" self-mint={stats.get('self_ok', 0)}/{stats.get('self_calls', 0)}"
-            if stats.get("self_calls") else ""
+            f" plan=remote:{stats.get('plan_remote', 0)}/local:{stats.get('plan_local', 0)}"
         )
         self_breaker = (
             f"  !! SELF-MINT BREAKER OPEN: {stats['self_breaker_reason']}"
