@@ -59,12 +59,16 @@ $env:DAILY_CHECKIN_SYNC_REMOTE_PATH = "/opt/daily-checkin/data/system-win.db"
 $env:CONNECT_TIMEOUT_S = "45.0"
 $env:CONNECT_RETRIES = "4"
 
-# Load optional v2 sync/concurrency env vars from User scope if unset.
-foreach ($k in @("DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_NODE_NAME", "DAILY_CHECKIN_CONCURRENCY", "DAILY_CHECKIN_PANEL_AUTHORITY")) {
-    if (-not [Environment]::GetEnvironmentVariable($k, "Process")) {
-        $v = [Environment]::GetEnvironmentVariable($k, "User")
-        if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }
-    }
+# Always refresh sync/concurrency/solver env vars from User scope so restarts
+# (even from a stale parent shell) pick up the latest config automatically.
+foreach ($k in @(
+    "DAILY_CHECKIN_SYNC_MODE", "DAILY_CHECKIN_NODE_NAME",
+    "DAILY_CHECKIN_CONCURRENCY", "DAILY_CHECKIN_PANEL_AUTHORITY",
+    "CAPTCHA_RUN_KEY", "CF_SOLVER_BASE", "CF_SOLVER_PROXY",
+    "CF_SELF_MINT_PLAN", "CF_SELF_MINT_REPORT", "CF_SELF_MINT_ALLOW_RAW_HTML"
+)) {
+    $v = [Environment]::GetEnvironmentVariable($k, "User")
+    if ($v) { [Environment]::SetEnvironmentVariable($k, $v, "Process") }
 }
 
 Set-Location "E:\project\daily-checkin"
