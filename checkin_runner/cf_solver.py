@@ -419,6 +419,7 @@ class _PageState:
     attempts: int = 0
     clearance_attempts: int = 0
     pending_verdict: bool = False
+    pending_source: str = ""  # "self_mint" | "station" | "" (legacy)
     last_seq: int | None = None
     # 最近一次点击业务按钮时挂钩已记录的 widget 序号：之后才渲染的是这次点击触发的验证
     click_seq: int = 0
@@ -436,9 +437,11 @@ class _RunState:
     consecutive_rejects: int = 0
     consecutive_station_failures: int = 0
     breaker_reason: str = ""
-    # 熔断是「站点拒收」打开的：这类对自铸同样生效（同一条链喂 token）；付费站超时 /
-    # 不可达打开的熔断只挡付费站，自铸照常——白鸽宕机时自铸正是要顶上。
+    # 熔断是「自铸 token 被站点拒收」打开的：对自铸与付费站同样生效；
+    # 付费站（如 CapGate Proxyless 异 IP）拒收或超时/不可达打开的熔断只挡付费站，
+    # 自铸走真实浏览器同出口，照常顶上。
     reject_breaker: bool = False
+    consecutive_self_rejects: int = 0
     # 自铸（同浏览器合成页）：次数 / 成功 / 连续无 token / 自铸自己的熔断原因。
     self_calls: int = 0
     self_ok: int = 0
@@ -1729,6 +1732,7 @@ async def solve_turnstile_sitekey(
         return "", err_detail or source_note or "empty token"
     _RUN.solved += 1
     state.pending_verdict = True
+    state.pending_source = "station" if data else "self_mint"
     elapsed = time.monotonic() - started
     proxy = _cfg.CF_SOLVER_PROXY
     if data:
@@ -1943,6 +1947,7 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         return SolverOutcome("failed", kind, detail, elapsed_s=elapsed, retryable=True)
     _RUN.solved += 1
     state.pending_verdict = True
+    state.pending_source = "station" if data else "self_mint"
     seq = (delivery or {}).get("seq")
     state.last_seq = seq
     if data:
@@ -1959,22 +1964,46 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
 
 
 def _settle(page, ok: bool) -> None:
-    """回报站点对 token 的裁决：接受清零连败，拒收累计并可能触发熔断。"""
+    """回报站点对 token 的裁决：接受清零连败，拒收累计并可能触发熔断。
+
+    付费站（如 CapGate Proxyless 异 IP）连续拒收只熔断付费站，不连坐同出口的
+    self-mint；只有 self-mint 本身连续被拒收才会同时熔断 self-mint。
+    """
     state = _page_state(page)
     if not state.pending_verdict:
         return
     state.pending_verdict = False
+    src = state.pending_source
+    state.pending_source = ""
     if ok:
-        _RUN.consecutive_rejects = 0
+        if src == "self_mint":
+            _RUN.consecutive_self_rejects = 0
+        else:
+            _RUN.consecutive_rejects = 0
         return
     _RUN.rejects += 1
+    if src == "self_mint":
+        _RUN.consecutive_self_rejects += 1
+        if _RUN.consecutive_self_rejects >= _cfg.CF_SOLVER_REJECT_BREAKER:
+            _RUN.reject_breaker = True
+            if not _RUN.breaker_reason:
+                _RUN.breaker_reason = (
+                    f"{_RUN.consecutive_self_rejects} consecutive solved tokens rejected "
+                    "(or never confirmed) by sites — self-mint blocked"
+                )
+                print(f"  cf-solver: breaker open — {_RUN.breaker_reason}", flush=True)
+            elif not _RUN.self_breaker_reason:
+                _RUN.self_breaker_reason = (
+                    f"{_RUN.consecutive_self_rejects} consecutive self-mint tokens rejected by sites"
+                )
+                print(f"  cf-solver: self-mint breaker open — {_RUN.self_breaker_reason}", flush=True)
+        return
     _RUN.consecutive_rejects += 1
     if _RUN.consecutive_rejects >= _cfg.CF_SOLVER_REJECT_BREAKER and not _RUN.breaker_reason:
         _RUN.breaker_reason = (
             f"{_RUN.consecutive_rejects} consecutive solved tokens rejected (or never confirmed) "
             "by sites — likely exit-IP mismatch: set CF_SOLVER_PROXY"
         )
-        _RUN.reject_breaker = True
         print(f"  cf-solver: breaker open — {_RUN.breaker_reason}", flush=True)
 
 

@@ -837,6 +837,36 @@ class TestSelfMint(unittest.TestCase):
         self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)
         self.assertIn("rejected", outcome.detail)
 
+    def test_station_reject_breaker_does_not_block_self_mint(self):
+        # 2027-01-03 CapGate Proxyless 异 IP 拒收：连续 3 次付费站 token 被拒只熔断付费站，
+        # 不连坐真实浏览器同出口的 self-mint；若后续 self-mint 本身连续 3 次被拒仍会熔断。
+        # CF_SELF_MINT_BREAKER 调高以隔离「无 token 熔断」，专测「付费站拒收熔断」不连坐 self-mint
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_BREAKER=10), station([ok_body(token="paid")]) as calls:
+            for _ in range(3):
+                page = _mint_page(_MintPage())  # self-mint 无 token → 落付费站
+                out = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+                self.assertTrue(out.ok)
+                asyncio.run(cf_solver.settle_if_pending(page, ok=False))
+            self.assertEqual(len(calls), 3)
+            self.assertTrue(cf_solver._RUN.breaker_reason)
+            self.assertFalse(cf_solver._RUN.reject_breaker)
+            self.assertEqual(cf_solver._admit_self_mint(), "")
+            # 付费站已熔断，但 self-mint 照常顶上
+            n_paid = len(calls)
+            for _ in range(3):
+                page = _mint_page(_MintPage(token_now="self-ok"))
+                out = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+                self.assertTrue(out.ok, out.detail)
+                self.assertEqual(len(calls), n_paid)
+                asyncio.run(cf_solver.settle_if_pending(page, ok=False))
+            # self-mint 本身也连败 3 次后才会封掉 self-mint
+            self.assertTrue(cf_solver._RUN.reject_breaker)
+            self.assertTrue(cf_solver._RUN.self_breaker_reason)
+            blocked = asyncio.run(cf_solver.solve_page_turnstile(
+                _mint_page(_MintPage(token_now="self-ok")), stage="post_click"))
+            self.assertEqual(blocked.status, "skipped")
+            self.assertIn("rejected", blocked.detail)
+
     def test_self_mint_respects_run_call_cap(self):
         with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_MAX_CALLS=1), station([ok_body(token="paid")]):
             asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
@@ -3895,6 +3925,7 @@ class TestStationTimeoutBreaker(unittest.TestCase):
         with (
             patch.object(cf_solver, "enabled", return_value=True),
             patch.object(cf_solver._cfg, "CF_SOLVER_PROXY", "http://u:p@1.2.3.4:8080"),
+            patch.object(cf_solver._cfg, "CF_SELF_MINT_ENABLED", False),
             patch.object(cf_solver, "solve", new=AsyncMock(return_value={})),
         ):
             out = asyncio.run(cf_solver.solve_page_cf_clearance(page, "https://example.test/wallet"))
