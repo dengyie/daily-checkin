@@ -1251,6 +1251,10 @@ class TestSelfMintPlan(unittest.TestCase):
         for patch in invalid:
             with self.subTest(patch):
                 self.assertIsNone(cf_solver._validate_plan(remote_plan_data(**patch), url), patch)
+        # version 塞布尔：True == 1，直接 != 比较会放行（P3-7）
+        for bad_version in (True, False):
+            with self.subTest(version=bad_version):
+                self.assertIsNone(cf_solver._validate_plan(remote_plan_data(version=bad_version), url))
         # 结构性坏形状
         for raw in (None, [], "plan", {"version": 1}, {"version": 1, "widget": {}, "exec": "x"},
                     {"version": 1, "widget": "x", "exec": {}}):
@@ -1314,6 +1318,18 @@ class TestSelfMintPlan(unittest.TestCase):
                          'data-retry-interval="3000"'):
                 self.assertIn(attr, html)
             self.assertNotIn("__", html)  # 占位符全部替换
+
+    def test_fill_is_single_pass_interpolation_does_not_re_expand(self):
+        # P3-2：插值文本里带占位符字样（如站名撞成 __EXTRA__），单趟替换不二趟展开
+        plan = cf_solver._local_plan("https://__extra__.example/login", '0x4AAAAAAAexample', "", "")
+        html = cf_solver._render_mint_html(plan, "https://__extra__.example/login")
+        self.assertIn("<title>__extra__.example</title>", html)  # 原样字面输出……
+        self.assertNotIn("<title>", html.replace("<title>__extra__.example</title>", "", 1))  # ……且只有一处
+        # 站点数据把 __TITLE__ 塞进 data-action 也一样：落在属性值里就待在属性值里
+        remote = cf_solver._validate_plan(remote_plan_data(widget={"action": "__TITLE__"}), _URL)
+        html = cf_solver._render_mint_html(remote, _URL)
+        self.assertIn('data-action="__TITLE__"', html)
+        self.assertEqual(html.count("<title>"), 1)
 
     def test_exec_knobs_from_plan_drive_the_click_loop(self):
         # max_clicks=0：控件在也不点（本地默认会点 5 次）；budget_s=5（钳位下限）

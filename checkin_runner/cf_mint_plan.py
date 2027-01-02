@@ -99,6 +99,13 @@ def html_escape(value: Any) -> str:
     )
 
 
+def _fill(template: str, fields: dict[str, str]) -> str:
+    """单趟占位符替换：正则一次扫描，替换文本不再扫描——插值里若混进
+    ``__PLACEHOLDER__`` 字样（比如标题带了站名）也不会被二趟展开。"""
+    pattern = re.compile("|".join(re.escape(k) for k in fields))
+    return pattern.sub(lambda m: fields[m.group(0)], template)
+
+
 def origin_root(url: str) -> str:
     parts = urlsplit(url)
     return urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
@@ -159,7 +166,9 @@ def validate_plan(plan: Any, url: str, kind: str = MINT_KIND_TURNSTILE) -> dict[
     把铸币标签页带到别处。
     """
     is_clearance = kind == MINT_KIND_CF_CLEARANCE
-    if not isinstance(plan, dict) or plan.get("version") != MINT_PLAN_VERSION:
+    # 不用 != 直接比：True == 1，version 塞个布尔就混过来了。白名单字段连 bool 都不收。
+    if (not isinstance(plan, dict) or isinstance(plan.get("version"), bool)
+            or plan.get("version") != MINT_PLAN_VERSION):
         return None
     widget, plan_exec = plan.get("widget"), plan.get("exec")
     if not isinstance(widget, dict) or not isinstance(plan_exec, dict):
@@ -252,7 +261,7 @@ def render_mint_html(plan: dict[str, Any], url: str) -> str:
                 options[key] = value
         # 嵌进 <script>：把 "<" 转成 \u003c，杜绝 "</script>" 逃逸；callback 落到 window.__mintToken。
         options_js = json.dumps(options, ensure_ascii=True).replace("<", "\\u003c")
-        return SELF_MINT_HTML_EXPLICIT.replace("__TITLE__", title).replace("__OPTIONS__", options_js)
+        return _fill(SELF_MINT_HTML_EXPLICIT, {"__TITLE__": title, "__OPTIONS__": options_js})
     # implicit：data-* 只在非默认时出现（默认 plan 与线上化之前的合成页逐字节相同）。
     extra = ""
     if widget.get("action"):
@@ -267,4 +276,6 @@ def render_mint_html(plan: dict[str, Any], url: str) -> str:
         value = widget.get(key, PLAN_WIDGET_DEFAULTS[key])
         if value != PLAN_WIDGET_DEFAULTS[key]:
             extra += f' {attr}="{html_escape(value)}"'
-    return SELF_MINT_HTML.replace("__TITLE__", title).replace("__SITEKEY__", sitekey).replace("__EXTRA__", extra)
+    return _fill(SELF_MINT_HTML, {
+        "__TITLE__": title, "__SITEKEY__": sitekey, "__EXTRA__": extra,
+    })
