@@ -3650,6 +3650,22 @@ class TestSitesYaml(unittest.TestCase):
         self.assertEqual(by_name["sub_iframe_test"].site_timeout_s, 110.0)
         self.assertEqual(by_name["sub_iframe_test"].login_url, "https://sub.example/login")
 
+    def test_yaml_registers_funny_entry(self):
+        """funny(funny公益生图站 / api.0072027.xyz) 2027-01-02 接入:
+        自研 SPA(非 New API),LinuxDO 登录,签到入口在「签到兑换」tab 的 #checkinBtn。"""
+        import yaml
+        yaml_path = ROOT / "sites.yaml"
+        data = yaml.safe_load(yaml_path.read_text(encoding="utf-8"))
+        entry = next((e for e in data.get("sites", []) if e.get("name") == "funny"), None)
+        self.assertIsNotNone(entry, "sites.yaml 应有 funny 条目")
+        a = self.m._adapter_from_yaml_entry(entry)
+        self.assertEqual(a.kind, "browser")
+        self.assertEqual(a.url, "https://api.0072027.xyz/portal")
+        self.assertTrue(a.prefer_catalog_url)
+        self.assertIn("#checkinBtn:not([disabled])", a.sign_selectors)
+        self.assertIn('span.badge.ok:has-text("今日已签到")', a.already_selectors)
+        self.assertIsNone(self.m.get_account_credential("funny"))
+
 
 if __name__ == "__main__":
     unittest.main()

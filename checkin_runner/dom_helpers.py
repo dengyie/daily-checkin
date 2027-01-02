@@ -550,6 +550,9 @@ async def dismiss_obstructing_dialogs(page, stage: str = "interaction") -> int:
         if is_catvideo_site(url_str):
             # 2026-12-16 实证:#signInBtn 在「我的 · Profile」tab 内,默认 tab 不可见。
             await _catvideo_open_profile_tab(page)
+        if "0072027.xyz" in url_str:
+            # 2027-01-02 实证:#checkinBtn 在顶部「签到兑换」tab(button.tnav)内,默认停在看板。
+            await _funny_open_rewards_tab(page)
         if "hiyo.top" in url_str:
             # 公告弹窗(AnnouncementPopup,div.fixed.inset-0.z-[120])有未读 popup
             # 公告时盖住「立即签到」,其「标记已读」按钮不在通用 dismiss 选择器内,
@@ -690,6 +693,38 @@ async def _catvideo_open_profile_tab(page) -> None:
             print("  catvideo: profile tab clicked (#signInBtn not visible)", flush=True)
     except Exception as e:
         print(f"  catvideo profile tab note: {e}", flush=True)
+
+
+async def _funny_open_rewards_tab(page) -> None:
+    """funny (api.0072027.xyz/portal) 2027-01-02 实证: 签到钮 #checkinBtn 在顶部
+    「签到兑换」tab (button.tnav) 内,首屏停在「看板」tab → #checkinBtn 不在 DOM。
+    点「签到兑换」切 tab,之后通用 CTA/already 扫描接管。幂等:已在当前 tab(class 含 on)
+    或找不到按钮时静默返回。
+    """
+    try:
+        nav = page.locator('button.tnav:has-text("签到兑换")').first
+        if not await nav.is_visible(timeout=1500):
+            return
+        cls = await nav.get_attribute("class", timeout=1000) or ""
+        if "on" in cls.split():
+            return
+        await nav.click(timeout=2000)
+        btn = page.locator("#checkinBtn").first
+        opened = False
+        for _ in range(8):
+            try:
+                if await btn.is_visible(timeout=300):
+                    opened = True
+                    break
+            except Exception:
+                pass
+            await asyncio.sleep(0.5)
+        if opened:
+            print("  funny: rewards tab opened", flush=True)
+        else:
+            print("  funny: rewards tab clicked (#checkinBtn not visible)", flush=True)
+    except Exception as e:
+        print(f"  funny rewards tab note: {e}", flush=True)
 
 
 async def _hiyo_dismiss_announcement(page) -> int:

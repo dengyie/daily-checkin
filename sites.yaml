@@ -2463,3 +2463,21 @@ sites:
       - 'button[disabled]:has-text("今日已签到")'
       - 'text=今日已签到'
       - 'text=签到成功'
+  # funny(funny公益生图站 / api.0072027.xyz)—— 2027-01-02 接入,mac 节点
+  # (9222 已登录 mangoqwq)。自研 SPA(/api/status 404 非 New API),
+  # LinuxDO OAuth 登录(/auth/linuxdo),无 Turnstile/滑块。
+  # 签到入口在顶部「签到兑换」tab(button.tnav)内 #checkinBtn
+  # 「立即签到 +100 张」→ POST /portal/api/checkin {} → toast「签到成功，获得 N 张额度」
+  # + span.badge.ok「今日已签到」+ #checkinBtn disabled「今日已签到」。
+  # 走通用 browser 通道 + _funny_open_rewards_tab 切 tab(同 amnew/catvideo 先例)。
+  - name: 'funny'
+    url: https://api.0072027.xyz/portal
+    kind: browser
+    prefer_catalog_url: true
+    signs:
+      - '#checkinBtn:not([disabled])'
+      - 'button:has-text("立即签到")'
+    already:
+      - 'span.badge.ok:has-text("今日已签到")'
+      - '#checkinBtn[disabled]:has-text("今日已签到")'
+      - 'text=今日已签到'
