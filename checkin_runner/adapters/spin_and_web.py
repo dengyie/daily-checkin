@@ -518,7 +518,7 @@ async def cross_checkin(page, adapter: SiteAdapter, browser=None) -> CheckinResu
     # 被动路径失败后才介入——确保 widget 已渲染，求一枚 token 喂进去，再跑一遍脚本：
     # 它的轮询读得到喂进去的 token，PoW 与提交仍走站点自己的代码。
     captcha = info.get("captcha") if isinstance(info.get("captcha"), dict) else {}
-    if (captcha.get("enabled") and res.get("error") and cf_solver.enabled()
+    if (captcha.get("enabled") and res.get("error") and cf_solver.active()
             and await _cross_ensure_captcha_widget(page, str(captcha.get("site_key") or ""))):
         outcome = await cf_solver.solve_page_turnstile(page, stage="cross_precheckin")
         if outcome.ok:
@@ -692,7 +692,7 @@ async def darkforger_checkin(page, adapter: SiteAdapter, browser=None) -> Checki
             break
         # 白鸽通道（Turnstile 卡死时）：先给本机 widget 一个自愈窗口，仍没就绪才求一枚
         # token 喂进应用；PoW 与提交还是走站点自己的前端代码。喂入后再等 15s。
-        if (not solve_tried and cf_solver.enabled()
+        if (not solve_tried and cf_solver.active()
                 and time.monotonic() - started >= _cfg.CF_SOLVER_PASSIVE_WAIT_S):
             solve_tried = True
             outcome = await cf_solver.solve_page_turnstile(page, stage="darkforger_modal")

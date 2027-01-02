@@ -1778,11 +1778,21 @@ def print_run_summary(results: list[CheckinResult]) -> None:
     if already:
         print("  ALREADY: " + ", ".join(r.site for r in already if r.site), flush=True)
     stats = cf_solver.run_stats()
-    if stats["calls"]:
-        # 白鸽成功即计费：每轮收尾把「调了多少 / 喂进去多少 / 被站点拒了多少」打出来
+    if stats["calls"] or stats.get("self_calls"):
+        # 白鸽成功即计费：每轮收尾把「调了多少 / 喂进去多少 / 被站点拒了多少」打出来；
+        # 自铸免费，另记「试了多少 / 铸出多少」。
+        self_part = (
+            f" self-mint={stats.get('self_ok', 0)}/{stats.get('self_calls', 0)}"
+            if stats.get("self_calls") else ""
+        )
+        self_breaker = (
+            f"  !! SELF-MINT BREAKER OPEN: {stats['self_breaker_reason']}"
+            if stats.get("self_breaker_reason") else ""
+        )
         print(
-            f"  cf-solver: calls={stats['calls']} fed={stats['solved']} rejected={stats['rejects']}"
-            + (f"  !! BREAKER OPEN: {stats['breaker_reason']}" if stats["breaker_reason"] else ""),
+            f"  cf-solver: calls={stats['calls']} fed={stats['solved']} rejected={stats['rejects']}{self_part}"
+            + (f"  !! BREAKER OPEN: {stats['breaker_reason']}" if stats["breaker_reason"] else "")
+            + self_breaker,
             flush=True,
         )
 
@@ -2708,6 +2718,11 @@ async def _run_batch_with_store(
                         break
         finally:
             await safe_disconnect(browser)
+            # 自铸专用的 patchright 驱动随批次收尾停掉（只断本进程的 CDP 客户端）
+            try:
+                await cf_solver.self_mint_shutdown()
+            except Exception as exc:
+                print(f"  ! self-mint shutdown note: {exc}", flush=True)
 
     print("Done writing task file", flush=True)
     print_run_summary(results)

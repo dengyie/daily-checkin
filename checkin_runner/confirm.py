@@ -457,7 +457,7 @@ async def wait_out_captcha(
             if elapsed - last_click >= 6.0:
                 # 等 Turnstile token 的弹窗且打码站可用（尚未失败）：不点 iframe 验证控件——被动窗口一到就交给
                 # 打码站，不排在点击尝试后面（挑战 iframe 跳转时那些 locator 调用会拖好几秒）。
-                if awaiting and cf_solver.enabled() and not solver_tried:
+                if awaiting and cf_solver.active() and not solver_tried:
                     last_click = elapsed
                 else:
                     if await try_click_challenge_widgets(page):
@@ -504,7 +504,7 @@ async def wait_out_captcha(
                 deadline = max(deadline, render_deadline)
             if (
                 not solver_tried
-                and cf_solver.enabled()
+                and cf_solver.active()
                 and elapsed >= _cfg.CF_SOLVER_PASSIVE_WAIT_S
             ):
                 solve_started = started + elapsed

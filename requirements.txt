@@ -1,2 +1,7 @@
 playwright>=1.40.0
+# Turnstile self-mint only (checkin_runner/cf_solver.py): a dedicated patchright connection to
+# the same Chrome 9222 renders the widget that never appears under stock playwright's
+# Runtime.enable. connect_over_cdp needs no browser download. Site pages stay on stock
+# playwright (patchright evaluates in an isolated world and would break the hook).
+patchright>=1.50.0
 PyYAML>=6.0

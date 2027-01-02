@@ -21,6 +21,21 @@
 每页每轮最多解 2 次；每轮调用数有上限（``CF_SOLVER_MAX_CALLS``）；连续 N 次 token 被
 站点拒收即熔断本轮（系统性出口不匹配，再解只是白烧额度）。
 
+自铸（2027-01-02，``CF_SELF_MINT_ENABLED``，排在被动之后、付费站之前）：在签到浏览器里
+另开一个标签页，用 ``page.route`` 在站点域名的 URL 上伪造一个只含
+``<div class="cf-turnstile" data-sitekey=…>`` 的合成页（不请求站点），等控件渲染后点
+checkbox、从隐藏 input 读 token，关掉标签页，再经同一套回填脚本喂给应用。同 profile /
+同 Cookie / 同 Clash 规则出口 → 天然满足 siteverify 的 ``remoteip`` 绑定，不花钱、不需要
+打码站 key 与 ``CF_SOLVER_PROXY``。为什么放 runner 而不是打码站：站端拉起的自动化浏览器
+（patchright Chromium 的 headless / 新 headless / 有头）在同一出口下全部在「Verifying…」里
+空转复位，只有用户自己的真实 Chrome 一次点击即过（同出口 A/B 实测）。铸币标签页由一条
+**独立的 patchright 连接**打开（``_mint_browser``）：原生 playwright 会话附着会给每个 page /
+frame 发 ``Runtime.enable``，Turnstile 探测到就不渲染 widget（必过测试 key 下 40s 不渲染 vs
+patchright 15s 出 token）；而 runner 的站点页仍走原生 playwright——patchright 1.66 在 Chrome 158
+上的 evaluate / init script 落在隔离世界，整体切换会让挂钩与依赖页面全局的适配器静默失效。
+自铸有自己的熔断（连续 N 次无 token）与每轮上限；无 token / 没装 patchright / 抛错都只是
+「这一步没成」，接着走付费站，绝不把一次签到变成异常。
+
 页面接线（Turnstile）：New API 系前端用显式渲染——点签到后弹窗里
 ``window.turnstile.render(el, {sitekey, callback})``，token 只经 ``callback`` 进应用
 状态，DOM 上拿不到 sitekey。故把 ``window.turnstile`` 的 render / getResponse /
@@ -60,6 +75,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import time
 import urllib.error
 import urllib.request
@@ -79,6 +95,10 @@ __all__ = [
     "detail_suffix",
     "note_cta_click",
     "enabled",
+    "active",
+    "self_mint_available",
+    "self_mint_enabled",
+    "self_mint_shutdown",
     "has_pending_verdict",
     "lazy_modal_enabled",
     "notes_for",
@@ -399,6 +419,14 @@ class _RunState:
     consecutive_rejects: int = 0
     consecutive_station_failures: int = 0
     breaker_reason: str = ""
+    # 熔断是「站点拒收」打开的：这类对自铸同样生效（同一条链喂 token）；付费站超时 /
+    # 不可达打开的熔断只挡付费站，自铸照常——白鸽宕机时自铸正是要顶上。
+    reject_breaker: bool = False
+    # 自铸（同浏览器合成页）：次数 / 成功 / 连续无 token / 自铸自己的熔断原因。
+    self_calls: int = 0
+    self_ok: int = 0
+    consecutive_self_failures: int = 0
+    self_breaker_reason: str = ""
 
 
 _STATION_FAILURE_BREAKER = 2
@@ -461,12 +489,24 @@ def run_stats() -> dict[str, int | str]:
     return {
         "calls": _RUN.calls, "solved": _RUN.solved, "rejects": _RUN.rejects,
         "breaker_reason": _RUN.breaker_reason,
+        "self_calls": _RUN.self_calls, "self_ok": _RUN.self_ok,
+        "self_breaker_reason": _RUN.self_breaker_reason,
     }
 
 
 def enabled() -> bool:
-    """白鸽通道是否启用：开关打开且配了打码站 key。"""
+    """付费站通道是否启用：开关打开且配了打码站 key。"""
     return bool(_cfg.CF_SOLVER_ENABLED and _api_key())
+
+
+def self_mint_enabled() -> bool:
+    """自铸是否启用：只看开关，不需要打码站 key / 同出口代理（在签到浏览器自己里解）。"""
+    return bool(_cfg.CF_SOLVER_ENABLED and _cfg.CF_SELF_MINT_ENABLED)
+
+
+def active() -> bool:
+    """求解链路是否启用（自铸或付费站任一可用）：挂钩 / 页面在等 token 的识别按它开。"""
+    return enabled() or self_mint_enabled()
 
 
 def _api_key() -> str:
@@ -508,7 +548,7 @@ _HOOK_SEQ_JS = "() => (window.__cfSolverHook && window.__cfSolverHook.seq) || 0"
 
 async def note_cta_click(page) -> None:
     """记下点击业务按钮这一刻的 widget 序号基线（须在点击之前调用）。"""
-    if not enabled():
+    if not active():
         return
     seq = await _eval(page, _HOOK_SEQ_JS)
     try:
@@ -519,12 +559,15 @@ async def note_cta_click(page) -> None:
 
 
 def lazy_modal_enabled() -> bool:
-    """点击后才懒加载的验证弹窗要不要交给打码站。
+    """点击后才懒加载的验证弹窗要不要交给求解链路。
 
     这类弹窗目前只见于 New API 系，而 New API 的 siteverify 带 ``remoteip``——token 绑定
     客户端 IP，从别的出口解出来必被拒（2026-12-14 anytoken 实弹：链路全通、站点拒收）。
-    所以只在配了同出口 ``CF_SOLVER_PROXY`` 时才走这条路；不配就不买，免得每轮白烧额度。
+    付费站只在配了同出口 ``CF_SOLVER_PROXY`` 时才走这条路，免得每轮白烧额度；自铸在签到
+    浏览器自己里解、出口天然一致，不需要代理。
     """
+    if self_mint_enabled():
+        return True
     return enabled() and bool(_cfg.CF_SOLVER_PROXY)
 
 
@@ -535,7 +578,7 @@ async def awaiting_token(page, *, after_click: bool = False) -> str:
     页面自带的常驻 widget 不算在等验证）；``loading``：api.js 已插入但还没加载完，控件
     尚未渲染；空串：不是这两种状态。
     """
-    if not enabled():
+    if not active():
         return ""
     state = await _eval(page, TURNSTILE_STATE_JS)
     if isinstance(state, dict):
@@ -794,7 +837,7 @@ async def arm_turnstile_hook(page) -> bool:
     每站流程开始、首次导航前调用。装得再晚也不会弄坏页面：挂钩只在官方 api.js 建好
     对象之后替换它的 render。
     """
-    if not enabled():
+    if not active():
         return False
     if page in _ARMED:
         return True
@@ -813,16 +856,397 @@ async def arm_turnstile_hook(page) -> bool:
     return False
 
 
+# ── 自铸：在签到浏览器自己里铸 Turnstile token ──────────────────────────────
+
+# 合成页：只挂 widget，不请求站点（page.route 在站点 URL 上直接 fulfill）。Turnstile 校验
+# 的是 hostname（与 sitekey 绑定），路径无所谓，所以用站点 origin 的根路径。
+_SELF_MINT_HTML = """<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>__TITLE__</title>
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async></script>
+</head><body style="margin:40px;font-family:sans-serif">
+<div class="cf-turnstile" data-sitekey="__SITEKEY__"__EXTRA__></div>
+</body></html>"""
+
+# 官方 widget 把 token 回填进隐藏 input；轮询它即可。
+_SELF_MINT_TOKEN_JS = """() => {
+  const el = document.querySelector('[name="cf-turnstile-response"]');
+  return el ? String(el.value || '') : '';
+}"""
+
+# 挑战 iframe 的位置与尺寸：normal 尺寸 300x65，checkbox 中心约在 iframe 左上角 (22, 32)。
+# 新版 Turnstile 把 iframe 挂在 .cf-turnstile 的 shadow root 里：原生 querySelectorAll 查不到，
+# 必须递归进开放的 shadow root（2027-01-02 实弹：原生查法永远 []，合成页明明已加载）。
+_SELF_MINT_IFRAME_JS = """() => {
+  const found = [];
+  const walk = (root) => {
+    for (const f of root.querySelectorAll('iframe')) found.push(f);
+    for (const el of root.querySelectorAll('*')) {
+      if (el.shadowRoot) walk(el.shadowRoot);
+    }
+  };
+  walk(document);
+  for (const f of found) {
+    const src = f.getAttribute('src') || '';
+    if (!src.includes('challenges.cloudflare.com')) continue;
+    const r = f.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) return {x: r.x, y: r.y, w: r.width, h: r.height};
+  }
+  return null;
+}"""
+
+_SELF_MINT_NO_CONTEXT = "no browser context to mint in"
+_SELF_MINT_NO_DRIVER = "patchright not installed"
+_SELF_MINT_NO_TAB = "mint tab not attached"
+_SELF_MINT_MAX_CLICKS = 5
+_SELF_MINT_CLICK_INTERVAL_S = 6.0
+# 多站并发时一次只铸一个：铸币标签页要是活动页（隐藏页的 rAF 会被 Chrome 暂停），
+# 两个标签页互相抢前台只会一起卡住。等待时间同样计入 charged_seconds。
+_SELF_MINT_LOCK: asyncio.Lock | None = None
+# 自铸专用的 patchright 连接（进程级、惰性建立）。与 runner 自己的原生 playwright 会话彼此独立：
+# 原生会话附着会给每个 page / frame 发 Runtime.enable，Turnstile 交互式挑战探测得到就不渲染；
+# 2027-01-02 A/B（同一 9222、必过的强制交互测试 key）：patchright 连接 15s 出 token，原生连接
+# 40s 内 widget 不渲染；同进程双连接、原生会话还开着一个站点页时 patchright 照样 8s 出 token。
+# 不能反过来把 runner 整体切到 patchright：它的 evaluate / init script 在 Chrome 158 上落在
+# 隔离世界，Turnstile 挂钩与依赖页面全局的适配器会静默失效（见 cdp.py 顶部注释）。
+_MINT_PW = None
+_MINT_BROWSER = None
+
+
+def _self_mint_lock() -> asyncio.Lock:
+    global _SELF_MINT_LOCK
+    if _SELF_MINT_LOCK is None:
+        _SELF_MINT_LOCK = asyncio.Lock()
+    return _SELF_MINT_LOCK
+
+
+def _patchright_factory():
+    try:
+        from patchright.async_api import async_playwright as _patchright_pw
+    except Exception:
+        return None
+    return _patchright_pw
+
+
+def self_mint_available() -> bool:
+    """自铸是否真的能跑：patchright 装了才有（自铸专用连接靠它）。"""
+    return _patchright_factory() is not None
+
+
+async def _mint_browser():
+    """取（或建立）自铸专用的 patchright CDP 连接；连到 runner 选中的同一个 CDP 端点。
+
+    Chrome 重启 / 连接断开后 ``is_connected()`` 为 False → 自动重连；连接失败连同驱动一起
+    重置，下一次自铸重建（驱动子进程 IPC 断掉也能自愈，不会白耗熔断计数）。返回 ``None``
+    表示 patchright 没装（调用方按「不可用」处理，不计入熔断）。
+    """
+    global _MINT_PW, _MINT_BROWSER
+    factory = _patchright_factory()
+    if factory is None:
+        return None
+    if _MINT_BROWSER is not None:
+        try:
+            if _MINT_BROWSER.is_connected():
+                return _MINT_BROWSER
+        except Exception:
+            pass
+        _MINT_BROWSER = None
+    from checkin_runner import cdp as _cdp  # 延迟 import：避免模块加载顺序耦合
+    try:
+        if _MINT_PW is None:
+            # async_playwright() 返回上下文管理器，.start() 在它上面（与 PlaywrightHolder 同款用法）
+            _MINT_PW = await asyncio.wait_for(factory().start(), timeout=60.0)
+        # 与 cdp.safe_connect 同款：多冻结标签时 Target.setAutoAttach 握手会很慢，先唤醒
+        try:
+            await asyncio.to_thread(_cdp.wake_suspended_cdp_tabs, _cdp.CDP_HTTP)
+        except Exception:
+            pass
+        _MINT_BROWSER = await asyncio.wait_for(
+            _MINT_PW.chromium.connect_over_cdp(_cdp.CDP_HTTP, timeout=45000), timeout=50.0,
+        )
+    except Exception:
+        pw, _MINT_PW = _MINT_PW, None
+        _MINT_BROWSER = None
+        if pw is not None:
+            try:
+                await asyncio.wait_for(pw.stop(), timeout=10.0)
+            except Exception:
+                pass
+        raise
+    return _MINT_BROWSER
+
+
+async def self_mint_shutdown() -> None:
+    """批次收尾：停掉自铸专用驱动（只断本进程的 CDP 客户端，不碰浏览器）。"""
+    global _MINT_PW, _MINT_BROWSER
+    browser, _MINT_BROWSER = _MINT_BROWSER, None
+    pw, _MINT_PW = _MINT_PW, None
+    if browser is not None:
+        try:
+            # connect_over_cdp 得到的 browser：close() 只断开本客户端的传输，不关用户的 Chrome
+            # （Playwright 契约：attached browser 的 close = disconnect）。
+            await asyncio.wait_for(browser.close(), timeout=10.0)
+        except Exception:
+            pass
+    if pw is not None:
+        try:
+            await asyncio.wait_for(pw.stop(), timeout=10.0)
+        except Exception:
+            pass
+
+
+async def _open_mint_page(browser) -> tuple[Any, str]:
+    """按 CDP 生命周期契约开铸币标签页：HTTP ``/json/new`` 建 target，再按 target id 附着。
+
+    返回 ``(page, target_id)``；``target_id`` 留给收尾按 id 关闭，``page.close()`` 失败也不会
+    在用户 Chrome 里留下挂在站点域名下的孤儿页。
+    """
+    from checkin_runner import cdp as _cdp
+    tab_id = await _cdp.silent_open_tab()
+    page = await _cdp.find_temp_page(browser, tab_id)
+    if page is None:
+        await _close_mint_tab(tab_id)
+        raise RuntimeError(_SELF_MINT_NO_TAB)
+    return page, tab_id
+
+
+async def _close_mint_tab(tab_id: str) -> None:
+    """按 target id 关闭铸币标签页（幂等、静默：已关 / 404 都算成功）。"""
+    if not tab_id:
+        return
+    from checkin_runner import cdp as _cdp
+    try:
+        await asyncio.wait_for(
+            asyncio.to_thread(_cdp.http_call, "GET", f"{_cdp.CDP_HTTP}/json/close/{tab_id}", 8.0),
+            timeout=10.0,
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:  # 404 = page.close() 已关掉，正是常态
+            print(f"  ! self-mint tab {tab_id[:8]}… close via /json/close failed (HTTP {exc.code})", flush=True)
+    except Exception as exc:
+        print(f"  ! self-mint tab {tab_id[:8]}… close via /json/close failed ({type(exc).__name__})", flush=True)
+
+
+def _html_escape(value: str) -> str:
+    return (
+        str(value).replace("&", "&amp;").replace('"', "&quot;")
+        .replace("<", "&lt;").replace(">", "&gt;")
+    )
+
+
+def _admit_self_mint() -> str:
+    """自铸准入：返回跳过原因，空串 = 放行。
+
+    站点拒收熔断对自铸同样生效（同一条链喂 token，被拒说明问题在 token 之外）；付费站
+    超时 / 不可达的熔断只挡付费站，不挡自铸。
+    """
+    if _RUN.self_breaker_reason:
+        return f"self-mint breaker open ({_RUN.self_breaker_reason})"
+    if _RUN.reject_breaker and _RUN.breaker_reason:
+        return f"breaker open ({_RUN.breaker_reason})"
+    if _RUN.self_calls >= _cfg.CF_SELF_MINT_MAX_CALLS:
+        return "self-mint call budget exhausted for this run"
+    return ""
+
+
+async def _mint_eval(mint, js: str, timeout: float = 3.0):
+    try:
+        return await asyncio.wait_for(mint.evaluate(js), timeout=timeout)
+    except Exception:
+        return None
+
+
+async def _mint_token(mint) -> str:
+    """隐藏 input 里的 token（官方 widget 的回填处；DOM 跨世界共享，隔离世界也读得到）。"""
+    try:
+        value = await asyncio.wait_for(
+            mint.input_value("[name=cf-turnstile-response]", timeout=500), timeout=3.0,
+        )
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return str(await _mint_eval(mint, _SELF_MINT_TOKEN_JS) or "")
+
+
+async def _mint_iframe_box(mint) -> dict | None:
+    """挑战 iframe 的元素盒。① Playwright 选择器（穿透开放 shadow DOM，实弹验证过的路径）
+    → ② JS 递归 shadow root → ③ frame 树兜底（闭合 shadow root 也能拿到元素盒）。"""
+    try:
+        for frame_el in await asyncio.wait_for(mint.query_selector_all("iframe"), timeout=3.0):
+            src = (await frame_el.get_attribute("src")) or ""
+            if "challenges.cloudflare.com" not in src:
+                continue
+            rect = await asyncio.wait_for(frame_el.bounding_box(), timeout=3.0)
+            if rect and rect.get("width", 0) > 0:
+                return {"x": rect["x"], "y": rect["y"], "w": rect["width"], "h": rect["height"]}
+    except Exception:
+        pass
+    box = await _mint_eval(mint, _SELF_MINT_IFRAME_JS)
+    if isinstance(box, dict) and box.get("w"):
+        return box
+    try:
+        for frame in mint.frames:
+            if "challenges.cloudflare.com" not in str(getattr(frame, "url", "") or ""):
+                continue
+            element = await asyncio.wait_for(frame.frame_element(), timeout=3.0)
+            rect = await asyncio.wait_for(element.bounding_box(), timeout=3.0)
+            if rect and rect.get("width", 0) > 0:
+                return {"x": rect["x"], "y": rect["y"], "w": rect["width"], "h": rect["height"]}
+    except Exception:
+        pass
+    return None
+
+
+async def _mint_click(mint, box: dict) -> None:
+    """人手味地点 checkbox（与 2027-01-02 实弹验证过的 PoC 完全一致）。
+
+    先在空白处点一下（给页面一次 user activation），再沿 ease-out 弧线分 12 步移过去、每步
+    间隔 8~30ms，停顿后按下并按住 50~120ms 再松开。零间隔的 ``mouse.click(steps=)`` 实测
+    5 次都打不过（同一分钟同一站 PoC 5 次就过）——Turnstile 看的就是指针事件的时序。
+    """
+    x = float(box["x"]) + 22 + random.uniform(-2.0, 2.0)
+    y = float(box["y"]) + 32 + random.uniform(-2.0, 2.0)
+    sx = x + random.uniform(80, 160)
+    sy = y + random.uniform(40, 90)
+    await mint.mouse.move(sx, sy)
+    await mint.mouse.down()
+    await mint.mouse.up()
+    steps = 12
+    for i in range(1, steps + 1):
+        t = i / steps
+        eased = 1 - (1 - t) ** 2
+        cx = sx + (x - sx) * eased + 6 * (1 - abs(2 * t - 1))
+        cy = sy + (y - sy) * eased
+        await mint.mouse.move(cx, cy)
+        await asyncio.sleep(random.uniform(0.008, 0.03))
+    await asyncio.sleep(random.uniform(0.08, 0.2))
+    await mint.mouse.down()
+    await asyncio.sleep(random.uniform(0.05, 0.12))
+    await mint.mouse.up()
+
+
+async def _self_mint(
+    page, url: str, sitekey: str, *, action: str = "", cdata: str = "",
+) -> tuple[str, str]:
+    """在自铸专用 patchright 连接的新标签页里、于站点域名的合成页上铸一枚 Turnstile token。
+
+    与 ``page`` 无关（同一个浏览器、同一个 profile / 出口即可）。返回 ``(token, note)``：
+    ``token`` 为空串表示没铸出来，``note`` 是原因（给面板备注用）。任何异常都吞成
+    ``( "", reason )``——这一步失败只是「接着走付费站」，绝不把一次签到变成异常；标签页在
+    ``finally`` 里按 target id 必关。
+    """
+    try:
+        browser = await _mint_browser()
+    except Exception as exc:
+        return "", f"mint driver error ({type(exc).__name__}: {str(exc)[:80]})"
+    if browser is None:
+        return "", _SELF_MINT_NO_DRIVER
+    contexts = getattr(browser, "contexts", None) or []
+    if not contexts:
+        return "", _SELF_MINT_NO_CONTEXT
+    parts = urlsplit(url)
+    target = urlunsplit((parts.scheme, parts.netloc, "/", "", ""))
+    extra = ""
+    if action:
+        extra += f' data-action="{_html_escape(action)}"'
+    if cdata:
+        extra += f' data-cdata="{_html_escape(cdata)}"'
+    html = (
+        _SELF_MINT_HTML.replace("__TITLE__", _html_escape(parts.netloc))
+        .replace("__SITEKEY__", _html_escape(sitekey)).replace("__EXTRA__", extra)
+    )
+    budget = max(1.0, float(_cfg.CF_SELF_MINT_BUDGET_S))
+    settle_s = max(0.0, float(_cfg.CF_SELF_MINT_SETTLE_S))
+    started = time.monotonic()
+    mint = None
+    tab_id = ""
+    try:
+        mint, tab_id = await asyncio.wait_for(_open_mint_page(browser), timeout=30.0)
+        await asyncio.wait_for(
+            mint.route(target, lambda route: route.fulfill(
+                status=200, content_type="text/html", body=html,
+            )),
+            timeout=10.0,
+        )
+        await asyncio.wait_for(mint.goto(target, wait_until="domcontentloaded"), timeout=45.0)
+        try:
+            # 隐藏标签页的 rAF 会被 Chrome 暂停，挑战流可能不前进。/json/new 开的标签页不一定
+            # 是活动页，这里显式拉到前台；收尾由调用方把站点页拉回来。
+            await asyncio.wait_for(mint.bring_to_front(), timeout=3.0)
+        except Exception:
+            pass
+        # 先等控件 iframe 有尺寸，再 settle 这么久才点（内部挑战脚本要初始化，太早点会被忽略）；
+        # settle 期间轮询 token——隐形 / 非交互 widget 往往在这段里自己出 token，不必等满。
+        box = None
+        while True:
+            token = await _mint_token(mint)
+            if token:
+                return token, "invisible"
+            box = await _mint_iframe_box(mint)
+            if isinstance(box, dict) and box.get("w"):
+                break
+            if time.monotonic() - started >= budget * 0.7:
+                return "", f"widget never rendered ({time.monotonic() - started:.0f}s)"
+            await asyncio.sleep(0.5)
+        settle_until = min(time.monotonic() + settle_s, started + budget)
+        while time.monotonic() < settle_until:
+            token = await _mint_token(mint)
+            if token:
+                return token, "invisible"
+            await asyncio.sleep(0.5)
+        clicks = 0
+        last_click = 0.0
+        while time.monotonic() - started < budget:
+            token = await _mint_token(mint)
+            if token:
+                return token, f"{clicks} click{'s' if clicks != 1 else ''}"
+            now = time.monotonic()
+            if now - last_click >= _SELF_MINT_CLICK_INTERVAL_S and clicks < _SELF_MINT_MAX_CLICKS:
+                box = await _mint_iframe_box(mint) or box
+                if isinstance(box, dict) and box.get("w"):
+                    await _mint_click(mint, box)
+                    clicks += 1
+                    last_click = now
+            await asyncio.sleep(1.0)
+        return "", f"no token in {budget:.0f}s ({clicks} clicks)"
+    except asyncio.TimeoutError:
+        return "", f"timed out after {time.monotonic() - started:.0f}s"
+    except Exception as exc:
+        return "", f"mint error ({type(exc).__name__}: {str(exc)[:80]})"
+    finally:
+        if mint is not None:
+            try:
+                await asyncio.wait_for(mint.close(), timeout=10.0)
+            except Exception:
+                pass
+        # page.close() 之后 target 已不在，这里对 404 静默；page.close() 失败时它才是真正的清理
+        await _close_mint_tab(tab_id)
+
+
 async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
-    """给当前页面上最新的 Turnstile widget 求一个 token 并回调喂入应用。"""
+    """给当前页面上最新的 Turnstile widget 求一个 token 并回调喂入应用。
+
+    顺序：自铸（免费、同浏览器）→ 付费站。两步共用后面的回填与裁决记账。
+    """
     kind = "turnstile"
-    if not enabled():
+    if not active():
         return SolverOutcome("skipped", kind, "disabled")
     state = _page_state(page)
     if state.attempts >= MAX_ATTEMPTS_PER_PAGE:
         return SolverOutcome("skipped", kind, "already attempted on this page")
-    skip = _admit(kind)
-    if skip:
+    # 两条路都被闸挡住时不必探测页面（与只有付费站时的旧行为一致：熔断 / 配额用尽立即
+    # 返回并留痕，别让调用方以为「还没试过」继续等控件渲染）。
+    station_block = _admit(kind) if enabled() else "station disabled"
+    if not self_mint_enabled():
+        self_block = "self-mint disabled"
+    elif not self_mint_available():
+        self_block = "self-mint unavailable (patchright not installed)"
+    else:
+        self_block = _admit_self_mint()
+    if station_block and self_block:
+        skip = station_block if enabled() else self_block
         # 熔断 / 配额用尽要留痕：否则面板上只看到「白鸽没帮忙」，看不出是被闸挡了。
         _note(page, f"skipped: {skip}")
         return SolverOutcome("skipped", kind, skip)
@@ -839,35 +1263,97 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
         return SolverOutcome("skipped", kind, f"page url not http(s): {url[:60]}")
 
     state.attempts += 1
-    _RUN.calls += 1
-    proxy = _cfg.CF_SOLVER_PROXY
+    sitekey = str(widget["sitekey"])
+    action = str(widget.get("action") or "")
+    cdata = str(widget.get("cdata") or "")
     started = time.monotonic()
-    print(
-        f"  cf-solver: turnstile[{stage}] → station (sitekey={str(widget['sitekey'])[:8]}…, "
-        f"source={widget.get('source')}, proxy={'yes' if proxy else 'node-default'})",
-        flush=True,
-    )
-    try:
-        _charge_begin(page)
-        try:
-            data = await solve(
-                kind, url, sitekey=str(widget["sitekey"]), action=str(widget.get("action") or ""),
-                cdata=str(widget.get("cdata") or ""), proxy=proxy,
-            )
-        finally:
-            _charge_end(page)
-    except (CFSolverError, asyncio.TimeoutError) as exc:
-        exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
-        detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
-        _note(page, detail)
-        _record_station_failure(exc_kind, detail)
-        return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
+    token = ""
+    source_note = ""
 
-    token = str(data.get("token") or "")
-    if token:
-        _RUN.consecutive_station_failures = 0
-    elif not data:
-        _record_station_failure("empty_payload", "turnstile returned empty payload")
+    # ① 自铸：免费、同出口，排在付费站之前。
+    if self_mint_enabled():
+        skip = self_block
+        if skip:
+            source_note = f"self-mint skipped: {skip}"
+            _note(page, f"turnstile[{stage}] {source_note}")
+        else:
+            _RUN.self_calls += 1
+            print(
+                f"  cf-solver: turnstile[{stage}] → self-mint (sitekey={sitekey[:8]}…, "
+                f"host={urlsplit(url).netloc})",
+                flush=True,
+            )
+            _charge_begin(page)
+            try:
+                async with _self_mint_lock():
+                    token, mint_note = await _self_mint(page, url, sitekey, action=action, cdata=cdata)
+                # 铸币页抢过前台；把站点页拉回来，别让它在后台被节流（rAF 暂停、定时器 1s）
+                try:
+                    await asyncio.wait_for(page.bring_to_front(), timeout=3.0)
+                except Exception:
+                    pass
+            finally:
+                _charge_end(page)
+            if token:
+                _RUN.self_ok += 1
+                _RUN.consecutive_self_failures = 0
+                source_note = f"self-mint, {mint_note}"  # 并入下面的 solved 备注，不单独记
+            else:
+                source_note = f"self-mint failed: {mint_note}"
+                if mint_note not in (_SELF_MINT_NO_CONTEXT, _SELF_MINT_NO_DRIVER):
+                    _RUN.consecutive_self_failures += 1
+                    if (_RUN.consecutive_self_failures >= _cfg.CF_SELF_MINT_BREAKER
+                            and not _RUN.self_breaker_reason):
+                        _RUN.self_breaker_reason = (
+                            f"{_RUN.consecutive_self_failures} consecutive self-mint failures"
+                        )
+                        print(
+                            f"  cf-solver: self-mint breaker open — {_RUN.self_breaker_reason}",
+                            flush=True,
+                        )
+                _note(page, f"turnstile[{stage}] {source_note}")
+
+    # ② 付费站（自铸没出 token 才走）。
+    data: dict[str, Any] = {}
+    proxy = _cfg.CF_SOLVER_PROXY
+    if not token:
+        if not enabled():
+            return SolverOutcome(
+                "failed", kind, f"turnstile[{stage}] {source_note}; station disabled",
+                elapsed_s=time.monotonic() - started, retryable=True,
+            )
+        skip = _admit(kind)
+        if skip:
+            # 熔断 / 配额用尽要留痕：否则面板上只看到「白鸽没帮忙」，看不出是被闸挡了。
+            _note(page, f"skipped: {skip}")
+            return SolverOutcome("skipped", kind, f"turnstile[{stage}] {source_note}; skipped: {skip}")
+        _RUN.calls += 1
+        print(
+            f"  cf-solver: turnstile[{stage}] → station (sitekey={sitekey[:8]}…, "
+            f"source={widget.get('source')}, proxy={'yes' if proxy else 'node-default'})",
+            flush=True,
+        )
+        try:
+            _charge_begin(page)
+            try:
+                data = await solve(
+                    kind, url, sitekey=sitekey, action=action, cdata=cdata, proxy=proxy,
+                )
+            finally:
+                _charge_end(page)
+        except (CFSolverError, asyncio.TimeoutError) as exc:
+            exc_kind = str(getattr(exc, "kind", "timeout") or "timeout")
+            detail = f"turnstile[{stage}] failed: {exc_kind} {exc}"
+            _note(page, detail)
+            _record_station_failure(exc_kind, detail)
+            return SolverOutcome("failed", kind, detail, retryable=bool(getattr(exc, "retryable", True)))
+
+        token = str(data.get("token") or "")
+        if token:
+            _RUN.consecutive_station_failures = 0
+        elif not data:
+            _record_station_failure("empty_payload", "turnstile returned empty payload")
+
     # 只喂求解时选定的那个 widget（sitekey 是它的）；非挂钩来源没有 seq，走页面级回填。
     wanted = widget.get("seq") if isinstance(widget.get("seq"), int) else 0
     delivery = await _eval(page, TURNSTILE_DELIVER_JS, [token, wanted]) if token else None
@@ -883,10 +1369,15 @@ async def solve_page_turnstile(page, *, stage: str) -> SolverOutcome:
     state.pending_verdict = True
     seq = (delivery or {}).get("seq")
     state.last_seq = seq
-    detail = (
-        f"turnstile[{stage}] solved in {elapsed:.1f}s via {via} "
-        f"({data.get('_base', 'station')}, proxy={'yes' if proxy else 'node-default'})"
-    )
+    if data:
+        # 付费站兜底成功：把自铸那一步的结果附在调用方日志里（备注里已有，这里是给 outcome.detail 的）
+        detail = (
+            f"turnstile[{stage}] solved in {elapsed:.1f}s via {via} "
+            f"({data.get('_base', 'station')}, proxy={'yes' if proxy else 'node-default'})"
+            + (f"; {source_note}" if source_note else "")
+        )
+    else:
+        detail = f"turnstile[{stage}] solved in {elapsed:.1f}s via {via} ({source_note})"
     _note(page, detail)
     return SolverOutcome("solved", kind, detail, elapsed_s=elapsed, seq=seq, via=via)
 
@@ -907,6 +1398,7 @@ def _settle(page, ok: bool) -> None:
             f"{_RUN.consecutive_rejects} consecutive solved tokens rejected (or never confirmed) "
             "by sites — likely exit-IP mismatch: set CF_SOLVER_PROXY"
         )
+        _RUN.reject_breaker = True
         print(f"  cf-solver: breaker open — {_RUN.breaker_reason}", flush=True)
 
 

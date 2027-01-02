@@ -26,6 +26,7 @@ from unittest import mock
 
 import pytest
 
+from checkin_runner import cdp
 from checkin_runner import cf_solver
 from checkin_runner import config as cfg
 from checkin_runner import confirm, dom_helpers, engine, sso
@@ -50,9 +51,21 @@ def solver_env(**knobs):
         "CF_SOLVER_PASSIVE_WAIT_S": 6.0,
         "CF_SOLVER_MAX_CALLS": 40,
         "CF_SOLVER_REJECT_BREAKER": 3,
+        # 自铸默认关：既有用例测的是付费站路径；自铸用例显式打开（TestSelfMint）。
+        "CF_SELF_MINT_ENABLED": False,
+        "CF_SELF_MINT_BUDGET_S": 1.0,
+        "CF_SELF_MINT_SETTLE_S": 0.0,
+        "CF_SELF_MINT_BREAKER": 3,
+        "CF_SELF_MINT_MAX_CALLS": 12,
         **knobs,
     }
-    with mock.patch.dict(os.environ, _KEY), mock.patch.multiple(cfg, **attrs):
+    _MINT_BROWSER.opened_reset()
+    _CLOSED_TABS.clear()
+    with mock.patch.dict(os.environ, _KEY), mock.patch.multiple(cfg, **attrs), \
+            mock.patch.object(cf_solver, "_mint_browser", _fake_mint_browser), \
+            mock.patch.object(cf_solver, "_patchright_factory", lambda: _fake_mint_browser), \
+            mock.patch.object(cf_solver, "_open_mint_page", _fake_open_mint_page), \
+            mock.patch.object(cf_solver, "_close_mint_tab", _fake_close_mint_tab):
         with contextlib.redirect_stdout(io.StringIO()):
             yield
 
@@ -96,6 +109,7 @@ class _HookPage:
         self.delivered: list = []
         self.delivered_args: list = []
         self.init_scripts: list = []
+        self.front = False
         # api.js 加载状态（TURNSTILE_LOADING_JS）与挂钩已记录的 render 次数
         self.loading = loading if loading is not None else {"api": False, "hasApi": False}
         self.hook_seq = len(self.state["widgets"])
@@ -126,6 +140,9 @@ class _HookPage:
     async def add_init_script(self, js):
         self.init_scripts.append(js)
 
+    async def bring_to_front(self):
+        self.front = True
+
 
 def _widget(seq=1, **patch):
     return {"seq": seq, "sitekey": _SITEKEY, "action": "checkin", "cdata": "",
@@ -133,19 +150,27 @@ def _widget(seq=1, **patch):
 
 
 class TestEnabled(unittest.TestCase):
-    def test_disabled_without_station_key(self):
+    def test_station_disabled_without_station_key_but_chain_stays_active(self):
+        """没有打码站 key：付费站关、自铸（默认开）仍让链路 active；两样都关才是 disabled。"""
         cf_solver.reset_run_state()
         env = {k: v for k, v in _KEY.items()}
         env["CAPTCHA_RUN_KEY"] = ""
         with mock.patch.dict(os.environ, env), contextlib.redirect_stdout(io.StringIO()):
             self.assertFalse(cf_solver.enabled())
+            self.assertTrue(cf_solver.self_mint_enabled())
+            self.assertTrue(cf_solver.active())
             page = _HookPage(widgets=[_widget()])
-            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="test"))
+            with mock.patch.object(cfg, "CF_SELF_MINT_ENABLED", False):
+                self.assertFalse(cf_solver.active())
+                outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="test"))
+                self.assertFalse(asyncio.run(cf_solver.arm_turnstile_hook(_HookPage())))
         self.assertEqual((outcome.status, outcome.detail), ("skipped", "disabled"))
 
     def test_enabled_flag_off_forces_disable(self):
-        with solver_env(CF_SOLVER_ENABLED=False):
+        with solver_env(CF_SOLVER_ENABLED=False, CF_SELF_MINT_ENABLED=True):
             self.assertFalse(cf_solver.enabled())
+            self.assertFalse(cf_solver.self_mint_enabled())
+            self.assertFalse(cf_solver.active())
             self.assertFalse(asyncio.run(cf_solver.arm_turnstile_hook(_HookPage())))
 
     def test_enabled_with_station_key(self):
@@ -446,8 +471,496 @@ class TestQuotaGuards(unittest.TestCase):
             self.assertTrue(cf_solver.notes_for(page))
         cf_solver.reset_run_state()
         self.assertEqual(cf_solver.run_stats(),
-                         {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": ""})
+                         {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": "",
+                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": ""})
         self.assertEqual(cf_solver.notes_for(page), [])
+
+
+class _MintMouse:
+    """鼠标 double：记录按下 / 松开时的位置；只把落在 checkbox 区域内的松开算作一次点击
+    （``_mint_click`` 会先在空白处点一下做 user activation，那一下不算）。"""
+
+    def __init__(self, box):
+        self.box = box
+        self.pos = None
+        self.ups: list = []
+        self.downs = 0
+
+    async def move(self, x, y, steps=1):
+        self.pos = (x, y)
+
+    async def down(self):
+        self.downs += 1
+
+    async def up(self):
+        self.ups.append(self.pos)
+
+    @property
+    def clicks(self) -> list:
+        bx, by = float(self.box["x"]), float(self.box["y"])
+        return [p for p in self.ups if p and bx + 14 <= p[0] <= bx + 30 and by + 24 <= p[1] <= by + 40]
+
+
+class _MintPage:
+    """自铸标签页 double：token 立即出现 / 点 N 次后出现 / 永不出现；记录生命周期。"""
+
+    def __init__(self, *, token_now="", token_after_clicks=None, box=None, raise_on=None,
+                 token_during_settle=False):
+        self.box = {"x": 40, "y": 40, "w": 300, "h": 65} if box is None else box
+        self.mouse = _MintMouse(self.box)
+        self.token_now = token_now
+        self.token_after_clicks = token_after_clicks
+        self.token_during_settle = token_during_settle  # iframe 出现后才给 token（非交互 widget）
+        self.raise_on = raise_on or {}
+        self.routes: list = []
+        self.gotos: list = []
+        self.closed = False
+        self.front = False
+
+    async def route(self, url, handler):
+        if "route" in self.raise_on:
+            raise self.raise_on["route"]
+        self.routes.append((url, handler))
+
+    async def goto(self, url, **kwargs):
+        if "goto" in self.raise_on:
+            raise self.raise_on["goto"]
+        self.gotos.append(url)
+
+    async def bring_to_front(self):
+        self.front = True
+
+    def _token(self):
+        if self.token_now:
+            return self.token_now
+        if self.token_after_clicks is not None and len(self.mouse.clicks) >= self.token_after_clicks:
+            return "minted-token"
+        return ""
+
+    async def input_value(self, selector, timeout=None):
+        assert "cf-turnstile-response" in selector
+        return self._token()
+
+    async def query_selector_all(self, selector):
+        assert selector == "iframe"
+        return []  # 让 iframe 查找落到 JS shadow-root 遍历那条路
+
+    async def evaluate(self, js, arg=None):
+        if js is cf_solver._SELF_MINT_TOKEN_JS:
+            return self._token()
+        if js is cf_solver._SELF_MINT_IFRAME_JS:
+            return self.box
+        raise AssertionError(f"unexpected mint evaluate: {js[:40]!r}")
+
+    async def close(self):
+        if "close" in self.raise_on:
+            raise self.raise_on["close"]
+        self.closed = True
+
+
+_LATEST_MINT = None
+
+
+_LATEST_MINT = None
+
+
+class _MintContext:
+    def __init__(self):
+        self.opened = 0
+
+    async def new_page(self):
+        self.opened += 1
+        return _LATEST_MINT
+
+
+class _MintBrowser:
+    """自铸专用 patchright 连接的 browser double（cf_solver._mint_browser 的桩返回它）。"""
+
+    def __init__(self):
+        self.contexts = [_MintContext()]
+        self.closed = False
+
+    def is_connected(self):
+        return not self.closed
+
+    def opened_reset(self):
+        self.contexts[0].opened = 0
+
+    async def close(self):
+        self.closed = True
+
+
+_MINT_BROWSER = _MintBrowser()
+_CLOSED_TABS: list = []
+
+
+async def _fake_mint_browser():
+    return _MINT_BROWSER
+
+
+async def _fake_open_mint_page(browser):
+    """_open_mint_page 桩：模拟 /json/new → 按 target id 附着，返回 (标签页, target id)。"""
+    _MINT_BROWSER.contexts[0].opened += 1
+    return _LATEST_MINT, f"tab-{_MINT_BROWSER.contexts[0].opened}"
+
+
+async def _fake_close_mint_tab(tab_id):
+    _CLOSED_TABS.append(tab_id)
+
+
+def _mint_page(mint, **widget_kw):
+    """登记本次要开的自铸标签页（_open_mint_page 桩会开它），返回站点页 double。"""
+    global _LATEST_MINT
+    _LATEST_MINT = mint
+    return _HookPage(widgets=[_widget(**widget_kw)])
+
+
+class TestSelfMint(unittest.TestCase):
+    """自铸：被动之后、付费站之前，在签到浏览器自己的新标签页里铸 token。"""
+
+    def test_token_is_minted_and_delivered_without_station_key(self):
+        mint = _MintPage(token_after_clicks=2)
+        page = _mint_page(mint)
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_BUDGET_S=4.5), \
+                station([ok_body(token="paid")]) as calls, \
+                mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}), \
+                mock.patch.object(cf_solver, "_SELF_MINT_CLICK_INTERVAL_S", 0.0):
+            self.assertFalse(cf_solver.enabled())
+            self.assertTrue(cf_solver.active())
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+            asyncio.run(cf_solver.settle_if_pending(page, ok=True))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(page.delivered_args, [["minted-token", 1]])
+        self.assertEqual(len(mint.mouse.clicks), 2)
+        self.assertEqual(mint.mouse.downs, 4)  # 每次：空白处一次 user activation + checkbox 一次
+        self.assertEqual(calls, [])  # 没碰付费站
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["self_calls"], stats["self_ok"], stats["calls"]), (1, 1, 0))
+        # 合成页挂在站点 origin 的根路径上；点在 iframe 左上角 checkbox 处（约 +22,+32）
+        self.assertEqual(mint.gotos, ["https://site.example/"])
+        self.assertEqual(mint.routes[0][0], "https://site.example/")
+        x, y = mint.mouse.clicks[0]
+        self.assertTrue(58 <= x <= 66 and 68 <= y <= 76, (x, y))
+        self.assertTrue(mint.front)
+        self.assertTrue(mint.closed)  # 标签页必关
+        self.assertEqual(_CLOSED_TABS, ["tab-1"])  # 且按 target id 兜底关闭
+        self.assertTrue(page.front)  # 铸完把站点页拉回前台
+        self.assertIn("via callback (self-mint, 2 clicks)", outcome.detail)
+        self.assertEqual(len(cf_solver.notes_for(page)), 1)  # 成功只记一条，不重复
+
+    def test_synthetic_html_carries_escaped_sitekey_action_cdata(self):
+        mint = _MintPage(token_now="t")
+        page = _mint_page(mint, sitekey='0x4"A<&', action='ch"eck', cdata="c<d")
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]):
+            asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        # 直接调用 route handler 拿合成页
+        captured = {}
+
+        class _R:
+            async def fulfill(self, **kw):
+                captured.update(kw)
+        asyncio.run(mint.routes[0][1](_R()))
+        html = captured["body"]
+        self.assertEqual(captured["status"], 200)
+        self.assertIn('data-sitekey="0x4&quot;A&lt;&amp;"', html)
+        self.assertIn('data-action="ch&quot;eck"', html)
+        self.assertIn('data-cdata="c&lt;d"', html)
+        self.assertNotIn("__SITEKEY__", html)
+
+    def test_invisible_widget_token_needs_no_click(self):
+        mint = _MintPage(token_now="invisible-token")
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="pre_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(mint.mouse.clicks, [])
+        self.assertIn("(self-mint, invisible)", outcome.detail)
+        self.assertEqual(calls, [])
+
+    def test_failure_falls_back_to_station_and_counts_charged_time(self):
+        mint = _MintPage()
+        page = _mint_page(mint)
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+            asyncio.run(cf_solver.settle_if_pending(page, ok=True))
+            charged = cf_solver.charged_seconds(page)
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(page.delivered, ["paid"])
+        self.assertIn("self-mint failed: no token in 1s", outcome.detail)
+        self.assertTrue(mint.closed)
+        self.assertGreaterEqual(charged, 1.0)  # 自铸耗时从站点 wall clock 里剔除
+        stats = cf_solver.run_stats()
+        self.assertEqual((stats["self_calls"], stats["self_ok"], stats["calls"]), (1, 0, 1))
+        self.assertEqual(stats["self_breaker_reason"], "")
+
+    def test_exception_in_mint_never_propagates_and_closes_tab(self):
+        mint = _MintPage(raise_on={"goto": RuntimeError("target crashed")})
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(mint.closed)
+        self.assertIn("mint error (RuntimeError", outcome.detail)
+
+    def test_without_station_key_failed_mint_is_failed_not_skipped(self):
+        mint = _MintPage()
+        with solver_env(CF_SELF_MINT_ENABLED=True), \
+                mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+            self.assertTrue(cf_solver.self_mint_enabled())
+            self.assertFalse(cf_solver.enabled())
+            self.assertTrue(cf_solver.active())
+        self.assertEqual((outcome.status, outcome.retryable), ("failed", True))
+        self.assertIn("station disabled", outcome.detail)
+        self.assertTrue(mint.closed)
+
+    def test_self_mint_breaker_skips_minting_and_goes_straight_to_station(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_BREAKER=2), station([ok_body(token="paid")]):
+            for _ in range(2):
+                asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+            self.assertIn("2 consecutive self-mint failures", cf_solver.run_stats()["self_breaker_reason"])
+            opened = _MINT_BROWSER.contexts[0].opened
+            mint = _MintPage(token_after_clicks=1)
+            page = _mint_page(mint)
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)  # 熔断后不再开标签页
+        self.assertEqual(page.delivered, ["paid"])
+        self.assertIn("self-mint skipped: self-mint breaker open", outcome.detail)
+        self.assertEqual(_CLOSED_TABS, ["tab-1", "tab-2"])  # 前两次各开各关，第三次没开
+
+    def test_self_mint_success_resets_its_consecutive_failures(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]):
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+            self.assertEqual(cf_solver._RUN.consecutive_self_failures, 2)
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage(token_now="t")), stage="post_click"))
+            self.assertEqual(cf_solver._RUN.consecutive_self_failures, 0)
+            self.assertEqual(cf_solver.run_stats()["self_breaker_reason"], "")
+
+    def test_station_breaker_does_not_block_self_mint(self):
+        # 付费站熔断打开（站端超时两连）后，自铸仍应得到机会
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([fail_body("pigeonw_timeout")]) as calls:
+            for _ in range(2):
+                asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+            self.assertTrue(cf_solver._RUN.breaker_reason)
+            n = len(calls)
+            page = _mint_page(_MintPage(token_now="self-made"))
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), n)  # 付费站被熔断，一次都没再调
+        self.assertEqual(page.delivered, ["self-made"])
+
+    def test_both_blocked_returns_station_skip_without_probing(self):
+        page = _HookPage(widgets=[_widget()])
+        page.evaluate = None  # 若仍去探测页面，这里会炸
+        with solver_env(CF_SELF_MINT_ENABLED=True):
+            cf_solver._RUN.breaker_reason = "3 consecutive solved tokens rejected (or never confirmed) by sites"
+            cf_solver._RUN.reject_breaker = True
+            cf_solver._RUN.self_breaker_reason = "3 consecutive self-mint failures"
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        self.assertEqual(outcome.status, "skipped")
+        self.assertIn("breaker open", outcome.detail)
+        self.assertIn("breaker open", cf_solver.notes_for(page)[0])
+
+    def test_site_reject_breaker_also_blocks_self_mint(self):
+        # 自铸喂进去的 token 连续被站点拒收 → 拒收熔断 → 后续连自铸也不做（问题不在出口/价格）
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls:
+            for _ in range(3):
+                page = _mint_page(_MintPage(token_now="t"))
+                asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+                asyncio.run(cf_solver.settle_if_pending(page, ok=False))
+            self.assertTrue(cf_solver._RUN.reject_breaker)
+            self.assertEqual(len(calls), 0)
+            opened = _MINT_BROWSER.contexts[0].opened
+            page = _mint_page(_MintPage(token_now="t"))
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        self.assertEqual(outcome.status, "skipped")
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)
+        self.assertIn("rejected", outcome.detail)
+
+    def test_self_mint_respects_run_call_cap(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_MAX_CALLS=1), station([ok_body(token="paid")]):
+            asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+            opened = _MINT_BROWSER.contexts[0].opened
+            mint = _MintPage(token_now="t")
+            page = _mint_page(mint)
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(page, stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(opened, 1)
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, opened)
+        self.assertEqual(page.delivered, ["paid"])
+        self.assertIn("self-mint call budget exhausted", outcome.detail)
+
+    def test_lazy_modal_path_needs_no_proxy_when_self_mint_on(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True), mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            self.assertTrue(cf_solver.lazy_modal_enabled())
+        with solver_env(CF_SELF_MINT_ENABLED=False), mock.patch.dict(os.environ, {"CAPTCHA_RUN_KEY": ""}):
+            self.assertFalse(cf_solver.lazy_modal_enabled())
+            self.assertFalse(cf_solver.active())
+        with solver_env(CF_SELF_MINT_ENABLED=False, CF_SOLVER_PROXY="http://p:1"):
+            self.assertTrue(cf_solver.lazy_modal_enabled())  # 旧路径：站 key + 同出口代理
+
+    def test_missing_patchright_is_unavailable_and_not_counted_toward_breaker(self):
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls, \
+                mock.patch.object(cf_solver, "_patchright_factory", lambda: None):
+            self.assertFalse(cf_solver.self_mint_available())
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)  # 直接走付费站
+        self.assertEqual(_MINT_BROWSER.contexts[0].opened, 0)
+        self.assertEqual(cf_solver._RUN.consecutive_self_failures, 0)
+        self.assertEqual(cf_solver.run_stats()["self_calls"], 0)
+        self.assertIn("self-mint unavailable (patchright not installed)", outcome.detail)
+
+    def test_mint_driver_error_falls_back_to_station(self):
+        async def boom():
+            raise RuntimeError("cdp connect failed")
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls, \
+                mock.patch.object(cf_solver, "_mint_browser", boom):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("mint driver error (RuntimeError", outcome.detail)
+
+    def test_mint_browser_starts_driver_once_and_connects_to_runner_cdp(self):
+        """真正走建连路径：factory() → .start() → chromium.connect_over_cdp(CDP_HTTP)；二次调用复用。"""
+        import types
+
+        class _Ctx:
+            def __init__(self, pw): self._pw = pw
+            async def start(self): return self._pw
+
+        class _Pw:
+            def __init__(self, browser):
+                self.chromium = types.SimpleNamespace(
+                    connect_over_cdp=mock.AsyncMock(return_value=browser))
+            async def stop(self): pass
+
+        browser = _MintBrowser()
+        pw = _Pw(browser)
+        # _patchright_factory() 返回的是 async_playwright 这样的函数：调用它得到上下文管理器
+        async_playwright_like = mock.Mock(return_value=_Ctx(pw))
+        def factory():
+            return async_playwright_like
+        cf_solver.reset_run_state()
+        cf_solver._MINT_PW, cf_solver._MINT_BROWSER = None, None
+        try:
+            with mock.patch.object(cf_solver, "_patchright_factory", factory), \
+                    mock.patch.object(cdp, "CDP_HTTP", "http://127.0.0.1:9222"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertIs(asyncio.run(cf_solver._mint_browser()), browser)
+                self.assertIs(asyncio.run(cf_solver._mint_browser()), browser)
+            async_playwright_like.assert_called_once()
+            pw.chromium.connect_over_cdp.assert_awaited_once()
+            self.assertEqual(pw.chromium.connect_over_cdp.await_args.args[0], "http://127.0.0.1:9222")
+            # 连接断了（Chrome 重启）→ 重连
+            browser.closed = True
+            fresh = _MintBrowser()
+            pw.chromium.connect_over_cdp.return_value = fresh
+            with mock.patch.object(cf_solver, "_patchright_factory", factory), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertIs(asyncio.run(cf_solver._mint_browser()), fresh)
+            self.assertEqual(pw.chromium.connect_over_cdp.await_count, 2)
+        finally:
+            cf_solver._MINT_PW, cf_solver._MINT_BROWSER = None, None
+
+    def test_tab_is_closed_by_target_id_even_when_page_close_raises(self):
+        mint = _MintPage(token_now="t", raise_on={"close": RuntimeError("Target closed")})
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)  # 拿到 token 不受收尾影响
+        self.assertFalse(mint.closed)
+        self.assertEqual(_CLOSED_TABS, ["tab-1"])  # /json/close/{id} 兜底
+
+    def test_open_failure_closes_tab_and_falls_back_to_station(self):
+        async def no_attach(browser):
+            _CLOSED_TABS.append("tab-x")
+            raise RuntimeError(cf_solver._SELF_MINT_NO_TAB)
+        with solver_env(CF_SELF_MINT_ENABLED=True), station([ok_body(token="paid")]) as calls, \
+                mock.patch.object(cf_solver, "_open_mint_page", no_attach):
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(_MintPage()), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("mint error (RuntimeError: mint tab not attached", outcome.detail)
+
+    def test_token_during_settle_is_returned_without_clicking(self):
+        # iframe 可见后才出 token（非交互 widget）：settle 轮询里就该返回，不等满、不点击
+        mint = _MintPage(token_during_settle=True)
+        mint._token = lambda: "settled-token" if mint.front else ""
+        with solver_env(CF_SELF_MINT_ENABLED=True, CF_SELF_MINT_SETTLE_S=2.0), station([ok_body(token="paid")]) as calls:
+            outcome = asyncio.run(cf_solver.solve_page_turnstile(_mint_page(mint), stage="post_click"))
+        self.assertTrue(outcome.ok, outcome.detail)
+        self.assertEqual(mint.mouse.clicks, [])
+        self.assertEqual(calls, [])
+        self.assertIn("(self-mint, invisible)", outcome.detail)
+
+    def test_connect_failure_resets_driver_so_next_attempt_rebuilds_it(self):
+        import types
+
+        class _Ctx:
+            def __init__(self, pw): self._pw = pw
+            async def start(self): return self._pw
+
+        class _Pw:
+            def __init__(self):
+                self.chromium = types.SimpleNamespace(connect_over_cdp=mock.AsyncMock(side_effect=RuntimeError("handshake timeout")))
+                self.stopped = 0
+            async def stop(self): self.stopped += 1
+
+        pw = _Pw()
+        async_playwright_like = mock.Mock(return_value=_Ctx(pw))
+        def factory():
+            return async_playwright_like
+        cf_solver._MINT_PW, cf_solver._MINT_BROWSER = None, None
+        try:
+            with mock.patch.object(cf_solver, "_patchright_factory", factory), \
+                    mock.patch.object(cdp, "CDP_HTTP", "http://127.0.0.1:9222"), \
+                    mock.patch.object(cdp, "wake_suspended_cdp_tabs", lambda *a, **k: 0), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    self.assertRaises(RuntimeError):
+                asyncio.run(cf_solver._mint_browser())
+            self.assertIsNone(cf_solver._MINT_PW)  # 连接失败连驱动一起重置
+            self.assertIsNone(cf_solver._MINT_BROWSER)
+            self.assertEqual(pw.stopped, 1)
+            self.assertEqual(async_playwright_like.call_count, 1)
+        finally:
+            cf_solver._MINT_PW, cf_solver._MINT_BROWSER = None, None
+
+    def test_shutdown_stops_driver_without_touching_station(self):
+        pw = mock.AsyncMock()
+        browser = _MintBrowser()
+        cf_solver._MINT_PW, cf_solver._MINT_BROWSER = pw, browser
+        try:
+            asyncio.run(cf_solver.self_mint_shutdown())
+        finally:
+            cf_solver._MINT_PW, cf_solver._MINT_BROWSER = None, None
+        self.assertTrue(browser.closed)
+        pw.stop.assert_awaited_once()
+
+    def test_close_tab_treats_404_as_already_closed_and_logs_other_failures(self):
+        import urllib.error
+        cases = [
+            ("404", urllib.error.HTTPError("u", 404, "Not Found", {}, None), ""),  # page.close() 已关，常态静默
+            ("500", urllib.error.HTTPError("u", 500, "oops", {}, None),
+             "  ! self-mint tab tab-abc1… close via /json/close failed (HTTP 500)\n"),
+            ("oserr", OSError("connection refused"),
+             "  ! self-mint tab tab-abc1… close via /json/close failed (OSError)\n"),
+        ]
+        for label, raised, expected in cases:
+            with self.subTest(label), \
+                    mock.patch.object(cdp, "http_call", mock.Mock(side_effect=raised)), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                asyncio.run(cf_solver._close_mint_tab("tab-abc12345"))
+            self.assertEqual(out.getvalue(), expected)
+        with mock.patch.object(cdp, "http_call", mock.Mock(return_value="Target is closing")) as call, \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            asyncio.run(cf_solver._close_mint_tab("tab-abc12345"))
+        self.assertEqual(out.getvalue(), "")
+        self.assertEqual(call.call_args.args[:2], ("GET", f"{cdp.CDP_HTTP}/json/close/tab-abc12345"))
+        call.reset_mock()
+        asyncio.run(cf_solver._close_mint_tab(""))  # 无 tab id 直接返回，不碰 CDP
+        call.assert_not_called()
 
 
 class TestClearance(unittest.TestCase):
@@ -1982,7 +2495,8 @@ class TestRunLifecycle(unittest.TestCase):
             self.assertTrue(any(cf_solver.run_stats().values()))
         cf_solver.reset_run_state()
         self.assertEqual(cf_solver.run_stats(),
-                         {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": ""})
+                         {"calls": 0, "solved": 0, "rejects": 0, "breaker_reason": "",
+                          "self_calls": 0, "self_ok": 0, "self_breaker_reason": ""})
         self.assertEqual(cf_solver.notes_for(page), [])
 
     def test_site_flow_end_settles_pending_verdict_from_final_result(self):

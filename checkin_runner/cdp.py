@@ -17,12 +17,19 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-from playwright.async_api import async_playwright
 import cdp_launch
 if sys.platform != 'win32':
     import fcntl
 else:
     fcntl = None
+
+
+# 驱动保持原生 playwright。2027-01-02 试过整体切 patchright：Turnstile 自铸确实能过（原生驱动
+# 下 widget 根本不渲染），但 patchright 1.66 在 Chrome 158 上的 page.evaluate / add_init_script
+# 落在隔离世界——window.turnstile 等页面全局不可见、init script 不生效，Turnstile 挂钩与依赖
+# 页面全局的站点适配器会静默失效。所以：站点页继续用原生，Turnstile 自铸另起一条独立的
+# patchright 连接（见 cf_solver._mint_browser；同进程双连接实测互不干扰）。
+from playwright.async_api import async_playwright
 
 from checkin_runner.config import (
     CDP_CALL_TIMEOUT_S,

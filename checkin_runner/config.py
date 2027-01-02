@@ -120,6 +120,21 @@ def _cf_solver_knobs() -> dict[str, object]:
         # 配额保护：每轮（进程）最多调用次数；连续 N 次 token 被站点拒收即熔断本轮。
         "CF_SOLVER_MAX_CALLS": int(os.environ.get("CF_SOLVER_MAX_CALLS", "40")),
         "CF_SOLVER_REJECT_BREAKER": int(os.environ.get("CF_SOLVER_REJECT_BREAKER", "3")),
+        # 自铸（2027-01-02）：在签到浏览器自己里新开标签页、于站点域名的合成页上渲染 Turnstile
+        # 取 token——同 profile / 同 Cookie / 同出口，天然满足 siteverify 的 remoteip 绑定，不花钱、
+        # 不需要打码站 key，也不需要 CF_SOLVER_PROXY。真实 Chrome 能过而 patchright/Camoufox 等
+        # 自动化浏览器被 Turnstile 判高风险（同出口 A/B 实测），所以放在 runner 侧而非打码站。
+        # CF_SELF_MINT_ENABLED=0 关闭（回到「被动 → 付费」旧链路）。
+        "CF_SELF_MINT_ENABLED": _flag("CF_SELF_MINT_ENABLED", True),
+        # 单次自铸预算（含合成页加载 + 控件渲染 + 点击轮询）。
+        "CF_SELF_MINT_BUDGET_S": float(os.environ.get("CF_SELF_MINT_BUDGET_S", "60")),
+        # 控件 iframe 出现后先等这么久再点（内部挑战脚本要初始化；太早点会被忽略；
+        # 非交互 widget 往往在这段里自己出 token）。
+        "CF_SELF_MINT_SETTLE_S": float(os.environ.get("CF_SELF_MINT_SETTLE_S", "6")),
+        # 连续 N 次自铸无 token 即本轮停用自铸（直接走付费站，避免每站白等一个预算）。
+        "CF_SELF_MINT_BREAKER": int(os.environ.get("CF_SELF_MINT_BREAKER", "3")),
+        # 每轮自铸次数上限（兜底：成败交替时熔断器不会触发，用总量封顶批次的额外耗时）。
+        "CF_SELF_MINT_MAX_CALLS": int(os.environ.get("CF_SELF_MINT_MAX_CALLS", "12")),
     }
 
 

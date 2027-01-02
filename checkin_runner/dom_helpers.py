@@ -85,7 +85,7 @@ async def wait_turnstile_token(page, max_s: float = TURNSTILE_TOKEN_WAIT_S) -> b
         return True  # 'none' (no widget) and 'ready' are both safe to click
     await try_click_turnstile_start_button(page)
     started = time.monotonic()
-    if cf_solver.enabled():
+    if cf_solver.active():
         # 被动优先：先给本机 widget 一个自愈窗口（成功即计费，不轻易调白鸽）。
         if await _poll_turnstile_ready(page, started, min(max_s, _cfg.CF_SOLVER_PASSIVE_WAIT_S)):
             return True
